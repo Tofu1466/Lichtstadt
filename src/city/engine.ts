@@ -3,6 +3,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { EngineAudio } from './audio';
 import { createPlayerCar, PlayerCar } from './carBuilder';
 import { generateCity, GeneratedCity } from './cityGenerator';
@@ -72,12 +73,6 @@ export class CityDriveEngine {
   private traffic: TrafficSystem;
   private car: PlayerCar;
   private audio: EngineAudio;
-
-  // Atmosphere particles (rain & golden dust motes)
-  private rainLines: THREE.LineSegments;
-  private rainPositions: Float32Array;
-  private dustPoints: THREE.Points;
-  private dustPositions: Float32Array;
 
   // Current state
   private mood: LightingMood;
@@ -225,55 +220,6 @@ export class CityDriveEngine {
     this.scene.add(this.car.root);
     this.resetCarToSpawn();
 
-    // Rain streaks (visible in regennacht)
-    const rainCount = 1200;
-    this.rainPositions = new Float32Array(rainCount * 6);
-    for (let i = 0; i < rainCount; i++) {
-      const rx = (Math.random() - 0.5) * 90;
-      const ry = Math.random() * 44;
-      const rz = (Math.random() - 0.5) * 90;
-      this.rainPositions[i * 6] = rx;
-      this.rainPositions[i * 6 + 1] = ry;
-      this.rainPositions[i * 6 + 2] = rz;
-      this.rainPositions[i * 6 + 3] = rx + 0.15;
-      this.rainPositions[i * 6 + 4] = ry - 1.9;
-      this.rainPositions[i * 6 + 5] = rz + 0.2;
-    }
-    const rainGeo = new THREE.BufferGeometry();
-    rainGeo.setAttribute('position', new THREE.BufferAttribute(this.rainPositions, 3));
-    const rainMat = new THREE.LineBasicMaterial({
-      color: 0xaad0ff,
-      transparent: true,
-      opacity: 0.34,
-      depthWrite: false,
-    });
-    this.rainLines = new THREE.LineSegments(rainGeo, rainMat);
-    this.rainLines.visible = this.mood.hasRain;
-    this.rainLines.frustumCulled = false;
-    this.scene.add(this.rainLines);
-
-    // Floating sunlit dust motes (visible in Abendrot / Goldene Stunde / Morgennebel)
-    const dustCount = 320;
-    this.dustPositions = new Float32Array(dustCount * 3);
-    for (let i = 0; i < dustCount; i++) {
-      this.dustPositions[i * 3] = (Math.random() - 0.5) * 85;
-      this.dustPositions[i * 3 + 1] = 1 + Math.random() * 22;
-      this.dustPositions[i * 3 + 2] = (Math.random() - 0.5) * 85;
-    }
-    const dustGeo = new THREE.BufferGeometry();
-    dustGeo.setAttribute('position', new THREE.BufferAttribute(this.dustPositions, 3));
-    const dustMat = new THREE.PointsMaterial({
-      color: this.mood.dustTint,
-      size: 0.28,
-      transparent: true,
-      opacity: this.mood.dustOpacity,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    });
-    this.dustPoints = new THREE.Points(dustGeo, dustMat);
-    this.dustPoints.frustumCulled = false;
-    this.scene.add(this.dustPoints);
-
     // Optional Bloom Post-Processing on hardware GPUs only (software WebGL skips multi-pass)
     if (!this.isSoftwareGl) {
       this.composer = new EffectComposer(this.renderer);
@@ -281,10 +227,11 @@ export class CityDriveEngine {
       this.bloomPass = new UnrealBloomPass(
         new THREE.Vector2(Math.max(1, width / 2), Math.max(1, height / 2)),
         this.mood.bloomStrength,
-        0.48,
+        0.38,
         this.mood.bloomThreshold
       );
       this.composer.addPass(this.bloomPass);
+      this.composer.addPass(new OutputPass());
     }
 
     this.audio = new EngineAudio();
@@ -385,12 +332,6 @@ export class CityDriveEngine {
     this.fillLight.intensity = next.fillIntensity;
     this.rimLight.color.setHex(next.rimColor);
     this.rimLight.intensity = next.rimIntensity;
-
-    this.rainLines.visible = next.hasRain;
-    const dustMat = this.dustPoints.material as THREE.PointsMaterial;
-    dustMat.color.setHex(next.dustTint);
-    dustMat.opacity = next.dustOpacity;
-    this.dustPoints.visible = next.dustOpacity > 0.01;
 
     if (this.bloomPass) {
       this.bloomPass.strength = next.bloomStrength;
@@ -646,9 +587,6 @@ export class CityDriveEngine {
     const isDrifting = handbrake && speedAbs > 6;
     this.audio.update(speedAbs, isDrifting, boosting);
 
-    // Update atmosphere particles centered on player
-    this.updateAtmosphereParticles(dt);
-
     // Push throttled HUD updates
     const now = performance.now();
     if (now - this.lastHudPush > 65) {
@@ -670,33 +608,6 @@ export class CityDriveEngine {
         drifting: isDrifting,
         headlightsOn: this.headlightsOn,
       });
-    }
-  }
-
-  private updateAtmosphereParticles(dt: number) {
-    if (this.rainLines.visible) {
-      const arr = this.rainPositions;
-      for (let i = 0; i < arr.length; i += 6) {
-        arr[i + 1] -= 32 * dt;
-        arr[i + 4] -= 32 * dt;
-        if (arr[i + 1] < 0) {
-          const rx = this.carX + (Math.random() - 0.5) * 90;
-          const ry = 28 + Math.random() * 18;
-          const rz = this.carZ + (Math.random() - 0.5) * 90;
-          arr[i] = rx;
-          arr[i + 1] = ry;
-          arr[i + 2] = rz;
-          arr[i + 3] = rx + 0.14;
-          arr[i + 4] = ry - 2.0;
-          arr[i + 5] = rz + 0.22;
-        }
-      }
-      this.rainLines.geometry.attributes.position.needsUpdate = true;
-    }
-
-    if (this.dustPoints.visible) {
-      this.dustPoints.position.set(this.carX * 0.92, Math.sin(this.elapsed * 0.4) * 0.6, this.carZ * 0.92);
-      this.dustPoints.rotation.y = this.elapsed * 0.015;
     }
   }
 
@@ -815,10 +726,6 @@ export class CityDriveEngine {
     this.car.dispose();
     this.sky.dispose();
     this.atlas.dispose();
-    this.rainLines.geometry.dispose();
-    (this.rainLines.material as THREE.Material).dispose();
-    this.dustPoints.geometry.dispose();
-    (this.dustPoints.material as THREE.Material).dispose();
     this.audio.dispose();
 
     if (this.composer) {

@@ -72,37 +72,37 @@ function buildAsphalt(anisotropy: number) {
   ctxC.fillStyle = '#1f232b';
   ctxC.fillRect(0, 0, size, size);
 
-  ctxR.fillStyle = '#b4b4b4';
+  ctxR.fillStyle = '#d4d4d4';
   ctxR.fillRect(0, 0, size, size);
 
   // Subtle aggregate grain
   for (let i = 0; i < 11000; i++) {
     const x = rng() * size;
     const y = rng() * size;
-    const v = 24 + Math.floor(rng() * 24);
-    ctxC.fillStyle = `rgb(${v},${v + 2},${v + 6})`;
+    const v = 22 + Math.floor(rng() * 20);
+    ctxC.fillStyle = `rgb(${v},${v + 2},${v + 5})`;
     ctxC.fillRect(x, y, 2, 2);
 
-    const rv = 150 + Math.floor(rng() * 65);
+    const rv = 185 + Math.floor(rng() * 50);
     ctxR.fillStyle = `rgb(${rv},${rv},${rv})`;
     ctxR.fillRect(x, y, 3, 3);
   }
 
-  // Smooth damp puddle patches (dark low roughness)
+  // Smooth damp puddle patches (soft sheen, never mirror-zero roughness!)
   for (let i = 0; i < 20; i++) {
     const px = rng() * size;
     const py = rng() * size;
     const r = 34 + rng() * 66;
     const gC = ctxC.createRadialGradient(px, py, 2, px, py, r);
-    gC.addColorStop(0, 'rgba(14, 17, 24, 0.34)');
-    gC.addColorStop(1, 'rgba(14, 17, 24, 0)');
+    gC.addColorStop(0, 'rgba(12, 15, 22, 0.36)');
+    gC.addColorStop(1, 'rgba(12, 15, 22, 0)');
     ctxC.fillStyle = gC;
     ctxC.fillRect(px - r, py - r, r * 2, r * 2);
 
     const gR = ctxR.createRadialGradient(px, py, 2, px, py, r);
-    gR.addColorStop(0, 'rgba(30, 30, 30, 0.85)');
-    gR.addColorStop(0.55, 'rgba(70, 70, 70, 0.45)');
-    gR.addColorStop(1, 'rgba(180, 180, 180, 0)');
+    gR.addColorStop(0, 'rgba(118, 118, 118, 0.72)');
+    gR.addColorStop(0.55, 'rgba(155, 155, 155, 0.38)');
+    gR.addColorStop(1, 'rgba(212, 212, 212, 0)');
     ctxR.fillStyle = gR;
     ctxR.fillRect(px - r, py - r, r * 2, r * 2);
   }
@@ -111,7 +111,7 @@ function buildAsphalt(anisotropy: number) {
   for (const lane of [0.24, 0.37, 0.63, 0.76]) {
     ctxC.fillStyle = 'rgba(10, 12, 16, 0.14)';
     ctxC.fillRect(size * lane - 14, 0, 28, size);
-    ctxR.fillStyle = 'rgba(95, 95, 95, 0.25)';
+    ctxR.fillStyle = 'rgba(150, 150, 150, 0.22)';
     ctxR.fillRect(size * lane - 14, 0, 28, size);
   }
 
@@ -213,20 +213,59 @@ function buildRadialGlow(inner: string, mid: string, outer: string, size = 256) 
 }
 
 function buildHeadlightPool() {
-  const [c, ctx] = makeCanvas(256, 512);
-  ctx.clearRect(0, 0, 256, 512);
-  const g = ctx.createRadialGradient(128, 495, 8, 128, 220, 260);
-  g.addColorStop(0, 'rgba(255, 248, 226, 0.72)');
-  g.addColorStop(0.4, 'rgba(255, 240, 200, 0.28)');
-  g.addColorStop(1, 'rgba(255, 235, 190, 0)');
-  ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.moveTo(96, 512);
-  ctx.lineTo(160, 512);
-  ctx.lineTo(256, 0);
-  ctx.lineTo(0, 0);
-  ctx.closePath();
-  ctx.fill();
+  const w = 256;
+  const h = 256;
+  const [c, ctx] = makeCanvas(w, h);
+  const img = ctx.createImageData(w, h);
+  const data = img.data;
+
+  const smoothstep = (e0: number, e1: number, x: number) => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+
+  for (let py = 0; py < h; py++) {
+    // v = 0 at bumper (bottom row), v = 1 at far tip (top row)
+    const v = 1 - py / (h - 1);
+    const entry = smoothstep(0.0, 0.06, v);
+    const edgeV = 1 - smoothstep(0.65, 1.0, v);
+    const lengthFade = Math.pow(Math.max(0, 1 - v), 1.45);
+
+    // Smooth automotive low-beam fan: narrow at lamps (v=0), flaring outward ahead
+    const flare = Math.pow(v, 0.72);
+    const centerOffset = 0.12 + flare * 0.27;
+    const sigma = 0.07 + flare * 0.41;
+    const invSigmaSq = 1 / (sigma * sigma);
+
+    // Gentle center bridge fades in past the bumper so twin beams merge naturally with zero X-seam
+    const bridgeStrength = smoothstep(0.04, 0.34, v) * 0.38;
+    const bridgeSigma = 0.16 + flare * 0.46;
+    const invBridgeSq = 1 / (bridgeSigma * bridgeSigma);
+
+    for (let px = 0; px < w; px++) {
+      const x = (px / (w - 1)) * 2 - 1; // -1 left .. +1 right
+      const edgeH = 1 - smoothstep(0.56, 1.0, Math.abs(x));
+
+      const dl = x + centerOffset;
+      const dr = x - centerOffset;
+      const gL = Math.exp(-dl * dl * invSigmaSq * 1.35);
+      const gR = Math.exp(-dr * dr * invSigmaSq * 1.35);
+      const bridge = Math.exp(-x * x * invBridgeSq * 1.45) * bridgeStrength;
+
+      const raw = gL * 0.9 + gR * 0.9 + bridge;
+      const beam = 1 - Math.exp(-raw * 1.05);
+      const alpha = Math.max(0, Math.min(1, beam * entry * edgeV * lengthFade * edgeH * 0.92));
+
+      const idx = (py * w + px) * 4;
+      data[idx] = 255;
+      data[idx + 1] = Math.round(246 - v * 16);
+      data[idx + 2] = Math.round(224 - v * 36);
+      data[idx + 3] = Math.round(alpha * 255);
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+
   return configureTexture(c, {
     isColor: true,
     anisotropy: 4,
@@ -353,8 +392,8 @@ function buildFacadeSet(recipe: FacadeRecipe, anisotropy: number): FacadeTexture
       ctxC.fillStyle = glassTone;
       ctxC.fillRect(wx, wy, ww, wh);
 
-      // Glossy glass roughness
-      ctxR.fillStyle = recipe.glassy ? 'rgb(28,28,28)' : 'rgb(45,45,45)';
+      // Satin glass roughness (prevents harsh mirror blowout against sun/moon/studio env)
+      ctxR.fillStyle = recipe.glassy ? 'rgb(112,112,112)' : 'rgb(128,128,128)';
       ctxR.fillRect(wx, wy, ww, wh);
 
       // Mullion crossbars for realism
@@ -448,8 +487,8 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
         warmPalette: warm,
         coolPalette: cool,
         glassy: true,
-        baseRoughness: 0.48,
-        metalness: 0.68,
+        baseRoughness: 0.72,
+        metalness: 0.38,
         emissiveColor: 0xffffff,
         horizontalBands: true,
       },
@@ -459,8 +498,8 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
       {
         name: 'limestone_mid',
         seed: 22,
-        wallColor: '#7a7268',
-        trimColor: '#5c554c',
+        wallColor: '#665f56',
+        trimColor: '#4c463e',
         cols: 8,
         rows: 10,
         padX: 10,
@@ -469,8 +508,8 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
         warmPalette: warm,
         coolPalette: ['#e6e9ef', '#d4e2f2'],
         glassy: false,
-        baseRoughness: 0.9,
-        metalness: 0.08,
+        baseRoughness: 0.92,
+        metalness: 0.05,
         emissiveColor: 0xffffff,
         horizontalBands: true,
       },
@@ -480,8 +519,8 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
       {
         name: 'dark_steel',
         seed: 33,
-        wallColor: '#232730',
-        trimColor: '#434b5c',
+        wallColor: '#1e222b',
+        trimColor: '#363d4c',
         cols: 10,
         rows: 14,
         padX: 5,
@@ -490,8 +529,8 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
         warmPalette: warm,
         coolPalette: cool,
         glassy: true,
-        baseRoughness: 0.56,
-        metalness: 0.55,
+        baseRoughness: 0.74,
+        metalness: 0.34,
         emissiveColor: 0xffffff,
         horizontalBands: false,
       },
@@ -501,8 +540,8 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
       {
         name: 'terracotta_city',
         seed: 44,
-        wallColor: '#6d4c41',
-        trimColor: '#4e352c',
+        wallColor: '#5c3f36',
+        trimColor: '#422c25',
         cols: 7,
         rows: 9,
         padX: 12,
@@ -511,8 +550,8 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
         warmPalette: ['#ffcf88', '#ffb766', '#ffe3b3'],
         coolPalette: ['#d8e2ec'],
         glassy: false,
-        baseRoughness: 0.94,
-        metalness: 0.05,
+        baseRoughness: 0.95,
+        metalness: 0.04,
         emissiveColor: 0xffffff,
         horizontalBands: true,
       },
@@ -522,8 +561,8 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
       {
         name: 'silver_modern',
         seed: 55,
-        wallColor: '#5c6674',
-        trimColor: '#7a8696',
+        wallColor: '#4b5461',
+        trimColor: '#667282',
         cols: 12,
         rows: 12,
         padX: 4,
@@ -532,8 +571,8 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
         warmPalette: warm,
         coolPalette: cool,
         glassy: true,
-        baseRoughness: 0.52,
-        metalness: 0.62,
+        baseRoughness: 0.74,
+        metalness: 0.36,
         emissiveColor: 0xffffff,
         horizontalBands: true,
       },

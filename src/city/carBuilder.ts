@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { CityTextureAtlas } from './textures';
+import { createVolumetricConeMaterial } from './volumetricLight';
 
 export interface PlayerCar {
   root: THREE.Group;
@@ -239,47 +240,47 @@ export function createPlayerCar(atlas: CityTextureAtlas, initialColorHex: number
   brakeGlow.position.set(0, 0.05, 3.1);
   root.add(brakeGlow);
 
-  // 8. Real SpotLight headlights + additive volumetric headlight beams + road projection pool
+  // 8. Real SpotLight headlights + Fresnel-faded volumetric headlight beams + subtle road sheen pool
   const headlightSpots: THREE.SpotLight[] = [];
   const headlightCones: THREE.Mesh[] = [];
-  const coneGeo = trackGeo(new THREE.ConeGeometry(1.65, 13, 16, 1, true));
+  const coneGeo = trackGeo(new THREE.ConeGeometry(2.35, 22, 24, 1, true));
   coneGeo.rotateX(Math.PI / 2);
-  coneGeo.translate(0, 0, -6.5);
+  coneGeo.translate(0, 0, -11);
   const coneMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      color: 0xfff0c8,
-      alphaMap: atlas.coneFadeMap,
-      transparent: true,
-      opacity: 0.06,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
+    createVolumetricConeMaterial({
+      color: 0xffefc9,
+      opacity: 0.14,
+      edgePower: 2.9,
+      falloff: 1.7,
     })
   );
 
   for (const sx of [-0.66, 0.66]) {
-    const spot = new THREE.SpotLight(0xfff1d0, 5.2, 54, Math.PI / 5.8, 0.72, 1.7);
-    spot.position.set(sx, 0.62, -2.35);
+    // Raised slightly & given wider soft fan so illumination wraps seamlessly over curbs onto sidewalks & walls
+    const spot = new THREE.SpotLight(0xfff2d4, 68, 95, Math.PI / 4.0, 0.92, 1.44);
+    spot.position.set(sx, 0.96, -2.28);
     const target = new THREE.Object3D();
-    target.position.set(sx * 0.4, 0.0, -24);
+    target.position.set(sx * 1.45, 0.22, -26);
     bodyPivot.add(target);
     spot.target = target;
     bodyPivot.add(spot);
     headlightSpots.push(spot);
 
     const cone = new THREE.Mesh(coneGeo, coneMat);
-    cone.position.set(sx, 0.56, -2.32);
-    cone.rotation.x = 0.06;
+    cone.position.set(sx, 0.6, -2.26);
+    cone.rotation.x = 0.028;
+    cone.rotation.y = sx < 0 ? 0.045 : -0.045;
     bodyPivot.add(cone);
     headlightCones.push(cone);
   }
 
-  const hlPoolGeo = trackGeo(new THREE.PlaneGeometry(9.6, 20));
+  // Subtle wet-asphalt glow sheen matched tightly to headlamps at bumper (0.12 * 5.5 = 0.66m), fanning gently outward
+  const hlPoolGeo = trackGeo(new THREE.PlaneGeometry(11.0, 30));
   const hlPoolMat = trackMat(
     new THREE.MeshBasicMaterial({
       map: atlas.headlightPoolMap,
       transparent: true,
-      opacity: 0.3,
+      opacity: 0.24,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       polygonOffset: true,
@@ -289,7 +290,7 @@ export function createPlayerCar(atlas: CityTextureAtlas, initialColorHex: number
   );
   const headlightPool = new THREE.Mesh(hlPoolGeo, hlPoolMat);
   headlightPool.rotation.x = -Math.PI / 2;
-  headlightPool.position.set(0, 0.055, -13.1);
+  headlightPool.position.set(0, 0.06, -16.9);
   root.add(headlightPool);
 
   // 9. Four articulated wheels (tire + metallic multi-spoke rim + disc + caliper)

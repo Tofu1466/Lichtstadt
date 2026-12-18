@@ -87,16 +87,16 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
       sky = mix(uHorizonColor, uGroundColor, smoothstep(0.0, -0.25, y));
     }
 
-    // Sun / moon glow and disc
+    // Sun / moon glow and disc (calibrated for ACES tone mapping + subtle bloom)
     vec3 sunDir = normalize(uSunDir);
     float sunDot = max(dot(dir, sunDir), 0.0);
-    float wideHalo = pow(sunDot, 5.0) * 0.42;
-    float tightGlow = pow(sunDot, 48.0) * 0.72;
+    float wideHalo = pow(sunDot, 5.0) * 0.24;
+    float tightGlow = pow(sunDot, 48.0) * 0.34;
     float disc = smoothstep(cos(uSunDiscSize * 1.18), cos(uSunDiscSize * 0.82), sunDot);
 
-    float horizonBoost = pow(1.0 - abs(y), 4.0) * pow(sunDot, 2.5) * 0.45;
+    float horizonBoost = pow(1.0 - abs(y), 4.0) * pow(sunDot, 2.5) * 0.26;
     sky += uSunGlowColor * (wideHalo + horizonBoost);
-    sky += uSunColor * (tightGlow + disc * 1.85);
+    sky += uSunColor * (tightGlow + disc * 0.88);
 
     // Subtle drifting atmospheric clouds above horizon
     if (y > 0.02 && uCloudOpacity > 0.01) {
@@ -104,7 +104,7 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
       float n = fbm(cuv);
       float cloud = smoothstep(0.46, 0.78, n);
       float cloudFade = smoothstep(0.02, 0.2, y) * smoothstep(0.95, 0.35, y);
-      vec3 litCloud = mix(uCloudTint * 0.72, uSunGlowColor * 1.15, pow(sunDot, 3.0));
+      vec3 litCloud = mix(uCloudTint * 0.68, uSunGlowColor * 0.95, pow(sunDot, 3.0));
       sky = mix(sky, litCloud, cloud * cloudFade * uCloudOpacity);
     }
 
@@ -115,10 +115,12 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
       if (s > 0.9965) {
         float twinkle = 0.65 + 0.35 * sin(uTime * 2.2 + s * 900.0);
         float starMask = smoothstep(0.08, 0.38, y) * uStarVisibility * twinkle;
-        sky += vec3(0.85, 0.92, 1.0) * starMask * 0.9;
+        sky += vec3(0.75, 0.85, 1.0) * starMask * 0.7;
       }
     }
 
+    // Hard-cap sky HDR output so sun/horizon never triggers bloom explosions or mirror whiteout
+    sky = clamp(sky, vec3(0.0), vec3(0.95));
     gl_FragColor = vec4(sky, 1.0);
   }
 `;

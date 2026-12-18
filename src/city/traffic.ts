@@ -57,7 +57,7 @@ export function createTrafficSystem(
   wheelGeo.rotateZ(Math.PI / 2);
   const hlGeo = trackGeo(new THREE.BoxGeometry(0.38, 0.14, 0.08));
   const tlGeo = trackGeo(new THREE.BoxGeometry(1.48, 0.12, 0.08));
-  const poolGeo = trackGeo(new THREE.PlaneGeometry(5.5, 9.5));
+  const poolGeo = trackGeo(new THREE.PlaneGeometry(9.6, 14.5));
   const shadowGeo = trackGeo(new THREE.PlaneGeometry(2.8, 5.1));
 
   const glassMat = trackMat(
@@ -76,7 +76,7 @@ export function createTrafficSystem(
     new THREE.MeshBasicMaterial({
       map: atlas.headlightPoolMap,
       transparent: true,
-      opacity: lightsInitiallyOn ? 0.32 : 0,
+      opacity: lightsInitiallyOn ? 0.42 : 0,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       polygonOffset: true,
@@ -141,7 +141,7 @@ export function createTrafficSystem(
 
     const hlPool = new THREE.Mesh(poolGeo, hlPoolMat);
     hlPool.rotation.x = -Math.PI / 2;
-    hlPool.position.set(0, 0.045, -6.4);
+    hlPool.position.set(0, 0.045, -8.85);
 
     const sh = new THREE.Mesh(shadowGeo, shadowMat);
     sh.rotation.x = -Math.PI / 2;
@@ -188,7 +188,7 @@ export function createTrafficSystem(
     setLightsIntensity: (on: boolean) => {
       hlMat.color.setHex(on ? 0xfff3d1 : 0x8e96a3);
       tlMat.color.setHex(on ? 0xff3b30 : 0x7a1c1c);
-      hlPoolMat.opacity = on ? 0.34 : 0;
+      hlPoolMat.opacity = on ? 0.42 : 0;
     },
     checkCollision: (carX: number, carZ: number, radius: number) => {
       for (const v of vehicles) {

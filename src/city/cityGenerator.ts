@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { createSeededRandom, pick, randInt, randRange } from './random';
 import { CityTextureAtlas } from './textures';
+import { createVolumetricConeMaterial } from './volumetricLight';
 import {
   CityCollider,
   LightingMood,
@@ -165,17 +166,17 @@ export function generateCity(
   // Shared materials
   const groundMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x171b24,
-      roughness: 0.94,
-      metalness: 0.05,
+      color: 0x151920,
+      roughness: 0.96,
+      metalness: 0.02,
     })
   );
 
-  // Outer world ground plane extending to horizon fog (no floating box!)
-  const horizonGroundGeo = trackGeo(new THREE.PlaneGeometry(2000, 2000));
+  // Outer world ground plane extending seamlessly to horizon fog
+  const horizonGroundGeo = trackGeo(new THREE.PlaneGeometry(2400, 2400));
   const horizonGround = new THREE.Mesh(horizonGroundGeo, groundMat);
   horizonGround.rotation.x = -Math.PI / 2;
-  horizonGround.position.y = -0.15;
+  horizonGround.position.y = -0.14;
   horizonGround.receiveShadow = true;
   group.add(horizonGround);
 
@@ -195,63 +196,98 @@ export function generateCity(
       map: roadAsphaltTex,
       roughnessMap: roadRoughTex,
       roughness: initialMood.roadRoughness,
-      metalness: 0.12,
-      color: 0x9aa2b0,
+      metalness: 0.04,
+      color: 0x626a78,
     })
   );
 
-  const roadBaseGeo = trackGeo(new THREE.PlaneGeometry(totalSize + 140, totalSize + 140));
+  const roadBaseGeo = trackGeo(new THREE.PlaneGeometry(totalSize + 18, totalSize + 18));
   const roadBase = new THREE.Mesh(roadBaseGeo, roadMat);
   roadBase.rotation.x = -Math.PI / 2;
   roadBase.position.y = 0;
   roadBase.receiveShadow = true;
   group.add(roadBase);
 
+  // Seamless approach roads extending outward from the grid into horizon fog
+  const extRoadLen = 280;
+  const extRoadMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x1d222b,
+      roughness: Math.min(1, initialMood.roadRoughness + 0.14),
+      metalness: 0.03,
+    })
+  );
+  for (let i = 0; i < roadCenters.length; i++) {
+    const rc = roadCenters[i];
+    const rw = roadWidths[i];
+    const nsGeo = trackGeo(new THREE.PlaneGeometry(rw, extRoadLen));
+    const nRoad = new THREE.Mesh(nsGeo, extRoadMat);
+    nRoad.rotation.x = -Math.PI / 2;
+    nRoad.position.set(rc, -0.02, -halfTotal - extRoadLen * 0.5 + 1);
+    group.add(nRoad);
+    const sRoad = new THREE.Mesh(nsGeo, extRoadMat);
+    sRoad.rotation.x = -Math.PI / 2;
+    sRoad.position.set(rc, -0.02, halfTotal + extRoadLen * 0.5 - 1);
+    group.add(sRoad);
+
+    const ewGeo = trackGeo(new THREE.PlaneGeometry(extRoadLen, rw));
+    const wRoad = new THREE.Mesh(ewGeo, extRoadMat);
+    wRoad.rotation.x = -Math.PI / 2;
+    wRoad.position.set(-halfTotal - extRoadLen * 0.5 + 1, -0.02, rc);
+    group.add(wRoad);
+    const eRoad = new THREE.Mesh(ewGeo, extRoadMat);
+    eRoad.rotation.x = -Math.PI / 2;
+    eRoad.position.set(halfTotal + extRoadLen * 0.5 - 1, -0.02, rc);
+    group.add(eRoad);
+  }
+
   // Shared sidewalk, curb, roof, trim, and emissive materials
   const sidewalkMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: atlas.sidewalkMap,
       roughnessMap: atlas.sidewalkRoughness,
-      roughness: 0.88,
-      metalness: 0.04,
-      color: 0xbfc5ce,
+      roughness: 0.92,
+      metalness: 0.02,
+      color: 0x7b828e,
     })
   );
   const curbMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x6f7682,
-      roughness: 0.9,
-      metalness: 0.05,
+      color: 0x4f5662,
+      roughness: 0.92,
+      metalness: 0.03,
     })
   );
   const roofMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x2a2f38,
-      roughness: 0.92,
-      metalness: 0.1,
+      color: 0x1e222a,
+      roughness: 0.94,
+      metalness: 0.06,
     })
   );
   const metalTrimMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x3b4250,
-      roughness: 0.35,
-      metalness: 0.82,
+      color: 0x282d38,
+      roughness: 0.56,
+      metalness: 0.45,
     })
   );
   const grassMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: atlas.grassMap,
-      roughness: 0.96,
+      roughness: 0.98,
       metalness: 0.0,
+      color: 0x708274,
     })
   );
   const storefrontMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x3f3021,
-      emissive: 0xd98a3c,
-      emissiveIntensity: initialMood.windowGlow * 0.36,
-      roughness: 0.32,
-      metalness: 0.2,
+      color: 0x1b1e26,
+      emissive: 0xc28140,
+      emissiveMap: atlas.facades[1].emissiveMap,
+      emissiveIntensity: initialMood.windowGlow * 0.45,
+      roughness: 0.55,
+      metalness: 0.18,
     })
   );
   const crownGlowMat = trackMat(
@@ -368,42 +404,59 @@ export function generateCity(
     }
   }
 
-  // Crosswalks at intersections
+  // Dashes continuing gracefully along the extended approach roads
+  for (let r = 0; r < roadCenters.length; r++) {
+    const rc = roadCenters[r];
+    for (let t = 8; t < 115; t += 7.5) {
+      _euler.set(-Math.PI / 2, 0, 0);
+      _quat.setFromEuler(_euler);
+      _scale.set(0.26, 2.8, 1);
+      _pos.set(rc, 0.0, -halfTotal - t);
+      _mat.compose(_pos, _quat, _scale);
+      dashMatrices.push(_mat.clone());
+      _pos.set(rc, 0.0, halfTotal + t);
+      _mat.compose(_pos, _quat, _scale);
+      dashMatrices.push(_mat.clone());
+
+      _euler.set(-Math.PI / 2, 0, Math.PI / 2);
+      _quat.setFromEuler(_euler);
+      _pos.set(-halfTotal - t, 0.0, rc);
+      _mat.compose(_pos, _quat, _scale);
+      dashMatrices.push(_mat.clone());
+      _pos.set(halfTotal + t, 0.0, rc);
+      _mat.compose(_pos, _quat, _scale);
+      dashMatrices.push(_mat.clone());
+    }
+  }
+
+  // Crosswalks strictly on inner intersection approaches (never dangling off outer perimeter)
   for (let rx = 0; rx < roadCenters.length; rx++) {
     for (let rz = 0; rz < roadCenters.length; rz++) {
       const x = roadCenters[rx];
       const z = roadCenters[rz];
       const rwx = roadWidths[rx];
       const rwz = roadWidths[rz];
-      if (rz > 0) {
+      if (rz > 0 && rz < roadCenters.length - 1) {
         _euler.set(-Math.PI / 2, 0, 0);
         _quat.setFromEuler(_euler);
         _pos.set(x, 0.025, z - rwz * 0.5 - 2.0);
         _scale.set(rwx - 2.0, 3.2, 1);
         _mat.compose(_pos, _quat, _scale);
         cwMatrices.push(_mat.clone());
-      }
-      if (rz < roadCenters.length - 1) {
-        _euler.set(-Math.PI / 2, 0, 0);
-        _quat.setFromEuler(_euler);
+
         _pos.set(x, 0.025, z + rwz * 0.5 + 2.0);
-        _scale.set(rwx - 2.0, 3.2, 1);
         _mat.compose(_pos, _quat, _scale);
         cwMatrices.push(_mat.clone());
       }
-      if (rx > 0) {
+      if (rx > 0 && rx < roadCenters.length - 1) {
         _euler.set(-Math.PI / 2, 0, Math.PI / 2);
         _quat.setFromEuler(_euler);
         _pos.set(x - rwx * 0.5 - 2.0, 0.025, z);
         _scale.set(rwz - 2.0, 3.2, 1);
         _mat.compose(_pos, _quat, _scale);
         cwMatrices.push(_mat.clone());
-      }
-      if (rx < roadCenters.length - 1) {
-        _euler.set(-Math.PI / 2, 0, Math.PI / 2);
-        _quat.setFromEuler(_euler);
+
         _pos.set(x + rwx * 0.5 + 2.0, 0.025, z);
-        _scale.set(rwz - 2.0, 3.2, 1);
         _mat.compose(_pos, _quat, _scale);
         cwMatrices.push(_mat.clone());
       }
@@ -882,27 +935,24 @@ export function generateCity(
     })
   );
 
-  const lampConeGeo = trackGeo(new THREE.ConeGeometry(3.4, 6.6, 16, 1, true));
-  lampConeGeo.translate(0, -3.3, 0);
+  const lampConeGeo = trackGeo(new THREE.ConeGeometry(3.15, 6.82, 24, 1, true));
+  lampConeGeo.translate(0, -3.41, 0);
   const lampConeMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      color: 0xffbe73,
-      alphaMap: atlas.coneFadeMap,
-      transparent: true,
-      opacity: initialMood.lampConeOpacity,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
+    createVolumetricConeMaterial({
+      color: 0xffc078,
+      opacity: initialMood.lampConeOpacity * 2.2,
+      edgePower: 2.5,
+      falloff: 1.9,
     })
   );
 
-  const lampPoolGeo = trackGeo(new THREE.PlaneGeometry(10.5, 10.5));
+  const lampPoolGeo = trackGeo(new THREE.PlaneGeometry(9.2, 9.2));
   const lampPoolMat = trackMat(
     new THREE.MeshBasicMaterial({
       map: atlas.lampPoolMap,
-      color: 0xffb863,
+      color: 0xffb35c,
       transparent: true,
-      opacity: Math.min(0.46, initialMood.streetLampIntensity * 0.36),
+      opacity: Math.min(0.28, initialMood.streetLampIntensity * 0.24),
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       polygonOffset: true,
@@ -927,6 +977,10 @@ export function generateCity(
       _scale.set(1, 1, 1);
       _mat.compose(lampBulbPos[i], _quat, _scale);
       instBulbs.setMatrixAt(i, _mat);
+
+      // Anchor cone apex directly at underside of luminaire bulb (y = 6.86) so nothing floats
+      _pos.set(lampBulbPos[i].x, lampBulbPos[i].y - 0.09, lampBulbPos[i].z);
+      _mat.compose(_pos, _quat, _scale);
       instCones.setMatrixAt(i, _mat);
 
       _euler.set(-Math.PI / 2, 0, 0);
@@ -1003,31 +1057,73 @@ export function generateCity(
     }
   }
 
-  // Distant silhouette skyline ring so the city stretches dramatically into the horizon fog
+  // Seamless Tier 1 Outer Transition Belt: real textured mid-rise blocks & sidewalks right outside the edge street
+  const outerBlockDepth = 42;
+  const buildOuterBlock = (cx: number, cz: number, bw: number, bd: number) => {
+    const swGeo = trackGeo(new THREE.BoxGeometry(bw, 0.22, bd));
+    const swMesh = new THREE.Mesh(swGeo, sidewalkMat);
+    swMesh.position.set(cx, 0.1, cz);
+    group.add(swMesh);
+
+    const sub = rng() < 0.45 ? 1 : 2;
+    for (let s = 0; s < sub; s++) {
+      const fMat = pick(rng, facadeMaterials);
+      const sx = sub === 1 ? cx : cx + (s === 0 ? -bw * 0.22 : bw * 0.22);
+      const swW = sub === 1 ? bw * randRange(rng, 0.68, 0.84) : bw * randRange(rng, 0.34, 0.42);
+      const swD = bd * randRange(rng, 0.62, 0.82);
+      const h = randRange(rng, 14, 48);
+      const bGeo = trackGeo(new THREE.BoxGeometry(swW, h, swD));
+      scaleBoxUVs(bGeo, swW, h, swD, 16);
+      const bMesh = new THREE.Mesh(bGeo, fMat);
+      bMesh.position.set(sx, 0.22 + h * 0.5, cz);
+      group.add(bMesh);
+
+      const capGeo = trackGeo(new THREE.BoxGeometry(swW + 0.5, 0.7, swD + 0.5));
+      const cap = new THREE.Mesh(capGeo, roofMat);
+      cap.position.set(sx, 0.22 + h + 0.35, cz);
+      group.add(cap);
+    }
+  };
+
+  const outerRingOffset = halfTotal + outerBlockDepth * 0.5 + 1.5;
+  for (let i = 0; i < gridN; i++) {
+    const bc = blockCenters[i];
+    buildOuterBlock(bc, -outerRingOffset, blockSize, outerBlockDepth);
+    buildOuterBlock(bc, outerRingOffset, blockSize, outerBlockDepth);
+    buildOuterBlock(-outerRingOffset, bc, outerBlockDepth, blockSize);
+    buildOuterBlock(outerRingOffset, bc, outerBlockDepth, blockSize);
+  }
+  // Fill the 4 outer corners with landscaped park groves + corner towers
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      buildOuterBlock(
+        sx * outerRingOffset,
+        sz * outerRingOffset,
+        outerBlockDepth,
+        outerBlockDepth
+      );
+    }
+  }
+
+  // Tier 2 Distant lit skyline ring fading gradually into horizon fog
   const outerGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
-  const outerMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x202736,
-      roughness: 0.9,
-      metalness: 0.2,
-    })
-  );
-  const outerCount = 88;
+  const outerMat = trackMat(facadeMaterials[0].clone());
+  const outerCount = 110;
   const outerInst = new THREE.InstancedMesh(outerGeo, outerMat, outerCount);
   const outerColor = new THREE.Color();
   for (let i = 0; i < outerCount; i++) {
-    const angle = (i / outerCount) * Math.PI * 2 + randRange(rng, -0.02, 0.02);
-    const radius = halfTotal + randRange(rng, 48, 175);
-    const w = randRange(rng, 18, 44);
-    const d = randRange(rng, 18, 44);
-    const h = randRange(rng, 18, 92);
-    _euler.set(0, randRange(rng, -0.2, 0.2), 0);
+    const angle = (i / outerCount) * Math.PI * 2 + randRange(rng, -0.025, 0.025);
+    const radius = halfTotal + randRange(rng, 76, 260);
+    const w = randRange(rng, 22, 48);
+    const d = randRange(rng, 22, 48);
+    const h = randRange(rng, 22, 108);
+    _euler.set(0, randRange(rng, -0.35, 0.35), 0);
     _quat.setFromEuler(_euler);
     _pos.set(Math.cos(angle) * radius, h * 0.5 - 0.5, Math.sin(angle) * radius);
     _scale.set(w, h, d);
     _mat.compose(_pos, _quat, _scale);
     outerInst.setMatrixAt(i, _mat);
-    outerColor.setHSL(0.6, 0.14, randRange(rng, 0.12, 0.22));
+    outerColor.setHSL(0.6, 0.14, randRange(rng, 0.55, 0.92));
     outerInst.setColorAt(i, outerColor);
   }
   outerInst.instanceMatrix.needsUpdate = true;
@@ -1035,23 +1131,66 @@ export function generateCity(
   outerInst.computeBoundingSphere();
   group.add(outerInst);
 
-  // Subtle perimeter light bollards marking city drive boundary
+  // Subtle perimeter barrier bollards visually marking the drivable boundary
   const boundHalf = halfTotal - 2;
+  const bollardGeo = trackGeo(new THREE.CylinderGeometry(0.14, 0.17, 1.05, 8));
+  bollardGeo.translate(0, 0.525, 0);
+  const bollardCapGeo = trackGeo(new THREE.CylinderGeometry(0.145, 0.145, 0.16, 8));
+  bollardCapGeo.translate(0, 0.94, 0);
+  const bollardMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x262c36, roughness: 0.5, metalness: 0.7 })
+  );
+  const bollardCapMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xf59e0b }));
+  const bMatrices: THREE.Matrix4[] = [];
+  for (let i = 0; i < roadCenters.length; i++) {
+    const rc = roadCenters[i];
+    const rw = roadWidths[i];
+    for (let k = -rw * 0.42; k <= rw * 0.42; k += 2.6) {
+      for (const s of [-1, 1]) {
+        _euler.set(0, 0, 0);
+        _quat.setFromEuler(_euler);
+        _scale.set(1, 1, 1);
+        _pos.set(rc + k, 0, s * (halfTotal + 0.5));
+        _mat.compose(_pos, _quat, _scale);
+        bMatrices.push(_mat.clone());
+
+        _pos.set(s * (halfTotal + 0.5), 0, rc + k);
+        _mat.compose(_pos, _quat, _scale);
+        bMatrices.push(_mat.clone());
+      }
+    }
+  }
+  if (bMatrices.length > 0) {
+    const instBol = new THREE.InstancedMesh(bollardGeo, bollardMat, bMatrices.length);
+    const instCap = new THREE.InstancedMesh(bollardCapGeo, bollardCapMat, bMatrices.length);
+    for (let i = 0; i < bMatrices.length; i++) {
+      instBol.setMatrixAt(i, bMatrices[i]);
+      instCap.setMatrixAt(i, bMatrices[i]);
+    }
+    instBol.instanceMatrix.needsUpdate = true;
+    instCap.instanceMatrix.needsUpdate = true;
+    instBol.computeBoundingSphere();
+    instCap.computeBoundingSphere();
+    group.add(instBol, instCap);
+  }
+
   const updateLighting = (mood: LightingMood) => {
     roadMat.roughness = mood.roadRoughness;
+    extRoadMat.roughness = mood.roadRoughness + 0.12;
     for (const fm of facadeMaterials) {
       fm.emissiveIntensity = mood.windowGlow;
     }
-    storefrontMat.emissiveIntensity = mood.windowGlow * 0.36;
-    crownGlowMat.opacity = Math.min(0.65, 0.1 + mood.windowGlow * 0.38);
+    outerMat.emissiveIntensity = mood.windowGlow * 0.65;
+    storefrontMat.emissiveIntensity = mood.windowGlow * 0.45;
+    crownGlowMat.opacity = Math.min(0.65, 0.1 + mood.windowGlow * 0.36);
     for (const bm of billboardMats) {
-      bm.emissiveIntensity = 0.24 + mood.windowGlow * 0.34;
+      bm.emissiveIntensity = 0.24 + mood.windowGlow * 0.32;
     }
-    lampConeMat.opacity = mood.lampConeOpacity;
+    lampConeMat.uniforms.uOpacity.value = mood.lampConeOpacity * 2.2;
     lampConeMat.visible = mood.lampConeOpacity > 0.01;
-    lampPoolMat.opacity = Math.min(0.46, mood.streetLampIntensity * 0.36);
+    lampPoolMat.opacity = Math.min(0.28, mood.streetLampIntensity * 0.24);
     lampPoolMat.visible = mood.streetLampIntensity > 0.05;
-    bulbMat.color.setHex(mood.streetLampIntensity > 0.4 ? 0xffd599 : 0xaeb6c2);
+    bulbMat.color.setHex(mood.streetLampIntensity > 0.35 ? 0xf5c98a : 0x9aa4b2);
   };
 
   const updateAnimation = (elapsed: number) => {
