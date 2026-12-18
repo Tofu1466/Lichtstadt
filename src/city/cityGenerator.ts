@@ -247,18 +247,18 @@ export function generateCity(
   );
   const storefrontMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xffdca8,
-      emissive: 0xffb866,
-      emissiveIntensity: initialMood.windowGlow * 0.85,
-      roughness: 0.25,
+      color: 0x3f3021,
+      emissive: 0xd98a3c,
+      emissiveIntensity: initialMood.windowGlow * 0.36,
+      roughness: 0.32,
       metalness: 0.2,
     })
   );
   const crownGlowMat = trackMat(
     new THREE.MeshBasicMaterial({
-      color: 0xffcfa0,
+      color: 0xffd2a0,
       transparent: true,
-      opacity: Math.min(1, 0.25 + initialMood.windowGlow * 0.55),
+      opacity: Math.min(0.65, 0.14 + initialMood.windowGlow * 0.38),
     })
   );
   const beaconMat = trackMat(
@@ -882,11 +882,12 @@ export function generateCity(
     })
   );
 
-  const lampConeGeo = trackGeo(new THREE.ConeGeometry(4.4, 6.9, 14, 1, true));
-  lampConeGeo.translate(0, -3.45, 0);
+  const lampConeGeo = trackGeo(new THREE.ConeGeometry(3.4, 6.6, 16, 1, true));
+  lampConeGeo.translate(0, -3.3, 0);
   const lampConeMat = trackMat(
     new THREE.MeshBasicMaterial({
-      color: 0xffbd70,
+      color: 0xffbe73,
+      alphaMap: atlas.coneFadeMap,
       transparent: true,
       opacity: initialMood.lampConeOpacity,
       depthWrite: false,
@@ -895,13 +896,13 @@ export function generateCity(
     })
   );
 
-  const lampPoolGeo = trackGeo(new THREE.PlaneGeometry(13.5, 13.5));
+  const lampPoolGeo = trackGeo(new THREE.PlaneGeometry(10.5, 10.5));
   const lampPoolMat = trackMat(
     new THREE.MeshBasicMaterial({
       map: atlas.lampPoolMap,
-      color: 0xffbc68,
+      color: 0xffb863,
       transparent: true,
-      opacity: Math.min(0.85, initialMood.streetLampIntensity * 0.56),
+      opacity: Math.min(0.46, initialMood.streetLampIntensity * 0.36),
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       polygonOffset: true,
@@ -1041,14 +1042,14 @@ export function generateCity(
     for (const fm of facadeMaterials) {
       fm.emissiveIntensity = mood.windowGlow;
     }
-    storefrontMat.emissiveIntensity = mood.windowGlow * 0.9;
-    crownGlowMat.opacity = Math.min(1, 0.15 + mood.windowGlow * 0.58);
+    storefrontMat.emissiveIntensity = mood.windowGlow * 0.36;
+    crownGlowMat.opacity = Math.min(0.65, 0.1 + mood.windowGlow * 0.38);
     for (const bm of billboardMats) {
-      bm.emissiveIntensity = 0.28 + mood.windowGlow * 0.52;
+      bm.emissiveIntensity = 0.24 + mood.windowGlow * 0.34;
     }
     lampConeMat.opacity = mood.lampConeOpacity;
     lampConeMat.visible = mood.lampConeOpacity > 0.01;
-    lampPoolMat.opacity = Math.min(0.88, mood.streetLampIntensity * 0.56);
+    lampPoolMat.opacity = Math.min(0.46, mood.streetLampIntensity * 0.36);
     lampPoolMat.visible = mood.streetLampIntensity > 0.05;
     bulbMat.color.setHex(mood.streetLampIntensity > 0.4 ? 0xffd599 : 0xaeb6c2);
   };

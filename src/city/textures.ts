@@ -22,6 +22,7 @@ export interface CityTextureAtlas {
   crosswalkMap: THREE.CanvasTexture;
   lampPoolMap: THREE.CanvasTexture;
   headlightPoolMap: THREE.CanvasTexture;
+  coneFadeMap: THREE.CanvasTexture;
   contactShadowMap: THREE.CanvasTexture;
   billboardMaps: THREE.CanvasTexture[];
   facades: FacadeTextureSet[];
@@ -233,6 +234,22 @@ function buildHeadlightPool() {
   });
 }
 
+function buildConeFade() {
+  const [c, ctx] = makeCanvas(64, 256);
+  const g = ctx.createLinearGradient(0, 0, 0, 256);
+  g.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
+  g.addColorStop(0.28, 'rgba(255, 255, 255, 0.36)');
+  g.addColorStop(0.7, 'rgba(255, 255, 255, 0.08)');
+  g.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 64, 256);
+  return configureTexture(c, {
+    isColor: false,
+    anisotropy: 1,
+    wrap: THREE.ClampToEdgeWrapping,
+  });
+}
+
 function buildBillboard(
   anisotropy: number,
   bgTop: string,
@@ -399,6 +416,7 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
     'rgba(255, 140, 60, 0)'
   );
   const headlightPoolMap = buildHeadlightPool();
+  const coneFadeMap = buildConeFade();
   const contactShadowMap = buildRadialGlow(
     'rgba(0, 0, 0, 0.76)',
     'rgba(0, 0, 0, 0.36)',
@@ -532,6 +550,7 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
     crosswalkMap,
     lampPoolMap,
     headlightPoolMap,
+    coneFadeMap,
     contactShadowMap,
     ...billboardMaps,
     ...facades.flatMap((f) => [f.map, f.emissiveMap, f.roughnessMap]),
@@ -546,6 +565,7 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
     crosswalkMap,
     lampPoolMap,
     headlightPoolMap,
+    coneFadeMap,
     contactShadowMap,
     billboardMaps,
     facades,

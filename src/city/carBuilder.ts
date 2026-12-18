@@ -242,14 +242,15 @@ export function createPlayerCar(atlas: CityTextureAtlas, initialColorHex: number
   // 8. Real SpotLight headlights + additive volumetric headlight beams + road projection pool
   const headlightSpots: THREE.SpotLight[] = [];
   const headlightCones: THREE.Mesh[] = [];
-  const coneGeo = trackGeo(new THREE.ConeGeometry(2.6, 15, 16, 1, true));
+  const coneGeo = trackGeo(new THREE.ConeGeometry(1.65, 13, 16, 1, true));
   coneGeo.rotateX(Math.PI / 2);
-  coneGeo.translate(0, 0, -7.5);
+  coneGeo.translate(0, 0, -6.5);
   const coneMat = trackMat(
     new THREE.MeshBasicMaterial({
       color: 0xfff0c8,
+      alphaMap: atlas.coneFadeMap,
       transparent: true,
-      opacity: 0.14,
+      opacity: 0.06,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
@@ -257,7 +258,7 @@ export function createPlayerCar(atlas: CityTextureAtlas, initialColorHex: number
   );
 
   for (const sx of [-0.66, 0.66]) {
-    const spot = new THREE.SpotLight(0xfff1d0, 8.5, 58, Math.PI / 5.4, 0.65, 1.6);
+    const spot = new THREE.SpotLight(0xfff1d0, 5.2, 54, Math.PI / 5.8, 0.72, 1.7);
     spot.position.set(sx, 0.62, -2.35);
     const target = new THREE.Object3D();
     target.position.set(sx * 0.4, 0.0, -24);
@@ -273,12 +274,12 @@ export function createPlayerCar(atlas: CityTextureAtlas, initialColorHex: number
     headlightCones.push(cone);
   }
 
-  const hlPoolGeo = trackGeo(new THREE.PlaneGeometry(11.5, 22));
+  const hlPoolGeo = trackGeo(new THREE.PlaneGeometry(9.6, 20));
   const hlPoolMat = trackMat(
     new THREE.MeshBasicMaterial({
       map: atlas.headlightPoolMap,
       transparent: true,
-      opacity: 0.52,
+      opacity: 0.3,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       polygonOffset: true,
