@@ -1,6 +1,6 @@
 import { Minus, Plus, RotateCcw, X } from 'lucide-react';
 import { useRef, useState } from 'react';
-import { MapTrafficDot, MiniMapData, Point2D } from '../city/types';
+import { MapTrafficDot, MiniMapData, PlayerMode, Point2D } from '../city/types';
 
 interface FullMapModalProps {
   open: boolean;
@@ -9,6 +9,7 @@ interface FullMapModalProps {
   carX: number;
   carZ: number;
   headingRad: number;
+  playerMode?: PlayerMode;
   elevation: number;
   offroad: boolean;
   surfaceKind?: 'road' | 'gravel' | 'forest' | 'offroad' | 'tunnel';
@@ -45,6 +46,7 @@ export function FullMapModal({
   carX,
   carZ,
   headingRad,
+  playerMode = 'car',
   elevation,
   offroad,
   surfaceKind,
@@ -145,7 +147,7 @@ export function FullMapModal({
             <p className="font-mono-tech text-[11px] text-slate-300">
               <span>Höhe {elevation} m</span>
               <span className="mx-1.5 opacity-50" aria-hidden="true">·</span>
-              <span>{surfaceLabel(surfaceKind, offroad)}</span>
+              <span>{playerMode === 'plane' ? 'Im Flug' : surfaceLabel(surfaceKind, offroad)}</span>
               <span className="mx-1.5 opacity-50" aria-hidden="true">·</span>
               <span>Schließen mit {mapKeyLabel} oder Esc</span>
             </p>
@@ -374,6 +376,68 @@ export function FullMapModal({
               </g>
             )}
 
+            {/* West Harbor Marker */}
+            {data?.westHarbor && (
+              <g>
+                <rect
+                  x={sx(data.westHarbor.x) - 5.5}
+                  y={sz(data.westHarbor.z) - 5.5}
+                  width={11}
+                  height={11}
+                  rx={2}
+                  fill="#94a3b8"
+                  stroke="#0f172a"
+                  strokeWidth="1.2"
+                />
+                <text
+                  x={sx(data.westHarbor.x)}
+                  y={sz(data.westHarbor.z) + 19}
+                  textAnchor="middle"
+                  fill="#cbd5e1"
+                  fontSize="10"
+                  fontFamily="Plus Jakarta Sans, sans-serif"
+                  fontWeight="600"
+                >
+                  {data.westHarbor.label}
+                </text>
+              </g>
+            )}
+
+            {/* Airport Runway & Marker */}
+            {data?.airport && (
+              <g>
+                <line
+                  x1={sx(data.airport.runwayX)}
+                  y1={sz(data.airport.runwayZ0)}
+                  x2={sx(data.airport.runwayX)}
+                  y2={sz(data.airport.runwayZ1)}
+                  stroke="#1e293b"
+                  strokeWidth="7.5"
+                  strokeLinecap="butt"
+                />
+                <line
+                  x1={sx(data.airport.runwayX)}
+                  y1={sz(data.airport.runwayZ0) + 2}
+                  x2={sx(data.airport.runwayX)}
+                  y2={sz(data.airport.runwayZ1) - 2}
+                  stroke="#facc15"
+                  strokeWidth="1.3"
+                  strokeDasharray="4 3"
+                />
+                <text
+                  x={sx(data.airport.runwayX) + 8}
+                  y={sz(data.airport.z) + 4}
+                  textAnchor="start"
+                  fill="#bae6fd"
+                  fontSize="10.5"
+                  fontFamily="Plus Jakarta Sans, sans-serif"
+                  fontWeight="600"
+                >
+                  {data.airport.label}
+                </text>
+              </g>
+            )}
+
             {/* Service Stations (Werkstatt & Tankstellen) */}
             {data?.serviceStations?.map((st) => (
               <g key={st.id}>
@@ -404,10 +468,24 @@ export function FullMapModal({
               </text>
             </g>
 
-            {/* Player Vehicle Arrow */}
+            {/* Player Vehicle / Plane Marker */}
             <g transform={`translate(${px}, ${py}) rotate(${deg})`}>
-              <polygon points="0,-8 10,-28 -10,-28" fill="rgba(245,158,11,0.2)" />
-              <polygon points="0,-9.5 7,7 0,3.2 -7,7" fill="#f59e0b" stroke="#091522" strokeWidth="1.6" />
+              {playerMode === 'plane' ? (
+                <>
+                  <polygon points="0,-8 10,-28 -10,-28" fill="rgba(56,189,248,0.22)" />
+                  <path
+                    d="M0,-10.5 L2,-3.8 L10.2,1 L10.2,3.4 L2,1 L1.5,7 L4.6,9.2 L4.6,10.8 L0,9.4 L-4.6,10.8 L-4.6,9.2 L-1.5,7 L-2,1 L-10.2,3.4 L-10.2,1 L-2,-3.8 Z"
+                    fill="#38bdf8"
+                    stroke="#091522"
+                    strokeWidth="1.3"
+                  />
+                </>
+              ) : (
+                <>
+                  <polygon points="0,-8 10,-28 -10,-28" fill="rgba(245,158,11,0.2)" />
+                  <polygon points="0,-9.5 7,7 0,3.2 -7,7" fill="#f59e0b" stroke="#091522" strokeWidth="1.6" />
+                </>
+              )}
             </g>
           </svg>
         </div>

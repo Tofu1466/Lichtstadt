@@ -1,6 +1,9 @@
 import * as THREE from 'three';
 import { createSeededRandom, pick, randRange } from './random';
 import {
+  AIRPORT_APRON,
+  AIRPORT_CENTER,
+  AIRPORT_RUNWAY,
   CITY_BLOCKS,
   CITY_Y,
   CityBlockRect,
@@ -21,6 +24,7 @@ import {
   VILLAGE_CENTER_X,
   VILLAGE_ROAD_W,
   VILLAGE_Y,
+  WEST_HARBOR_CENTER,
 } from './islandTerrain';
 import { CityTextureAtlas } from './textures';
 import { CityCollider, LightingMood } from './types';
@@ -301,11 +305,16 @@ export function buildIslandArchitecture(
   const sCrownGeo = trackGeo(new THREE.PlaneGeometry(3.8, 3.8));
 
   const beaconMeshes: THREE.Mesh[] = [];
+  const airportBeacons: THREE.Object3D[] = [];
+  const radarDishes: THREE.Object3D[] = [];
+  const windsocks: THREE.Object3D[] = [];
   const fountainRings: THREE.Mesh[] = [];
   const mooredBoats: THREE.Group[] = [];
 
   interface AnimatedCrane {
+    baseX: number;
     baseZ: number;
+    reachDir: 1 | -1;
     trolley: THREE.Group;
     cableL: THREE.Mesh;
     cableR: THREE.Mesh;
@@ -319,15 +328,16 @@ export function buildIslandArchitecture(
   interface ActiveShip {
     group: THREE.Group;
     wake: THREE.Mesh;
+    wakeMat: THREE.MeshBasicMaterial;
+    wakeTex: THREE.CanvasTexture;
+    bowWake: THREE.Mesh;
+    bowWakeMat: THREE.MeshBasicMaterial;
     activeSlot: THREE.Mesh;
-    craneIdx: number;
-    startX: number;
-    dockX: number;
-    endX: number;
-    z: number;
     phase: number;
     cycleDur: number;
-    dir: 1 | -1;
+    curve: THREE.CatmullRomCurve3;
+    uCity: number;
+    uWest: number;
   }
   const animatedCranes: AnimatedCrane[] = [];
   const activeShips: ActiveShip[] = [];
@@ -1287,7 +1297,9 @@ export function buildIslandArchitecture(
 
       group.add(trolley);
       animatedCranes.push({
+        baseX: craneX,
         baseZ: craneZ,
+        reachDir: 1,
         trolley,
         cableL,
         cableR,
@@ -1300,8 +1312,8 @@ export function buildIslandArchitecture(
       });
     };
     const southCraneZ = hz + halfD - 10;
-    addGantryCrane(hx - 20, southCraneZ, 0, 3, 29);
-    addGantryCrane(hx + 30, southCraneZ, 2, 1, 41);
+    addGantryCrane(hx + 2, southCraneZ, 0, 3, 29);
+    addGantryCrane(hx + 30, southCraneZ, 2, 1, 29);
 
     // Warm harbor floodlight masts lighting up the apron
     const mastPoleGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.28, 13, 8));
@@ -1320,13 +1332,122 @@ export function buildIslandArchitecture(
       group.add(head);
     }
 
-    // Two moored boats gently bobbing in the harbor water beside the quay
+    // Two moored boats & looping ocean freighters with flush extruded bows & animated Kelvin V-wakes!
     const hullDarkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x243447, roughness: 0.62, metalness: 0.2 }));
     const hullRedMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x8f2d28, roughness: 0.65, metalness: 0.15 }));
+    const deckTealMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2d4854, roughness: 0.78, metalness: 0.12 }));
     const cabinWhiteMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xdce1e6, roughness: 0.6, metalness: 0.08 }));
     const cabinWinMat = trackMat(
       new THREE.MeshBasicMaterial({ color: 0xffe2a3, transparent: true, opacity: 0.85 })
     );
+
+    const createShipBowGeo = (beam: number, height: number, bowLen: number) => {
+      const hw = beam * 0.5;
+      const shape = new THREE.Shape();
+      shape.moveTo(-hw, 0);
+      shape.quadraticCurveTo(-hw * 0.64, bowLen * 0.58, 0, bowLen);
+      shape.quadraticCurveTo(hw * 0.64, bowLen * 0.58, hw, 0);
+      shape.closePath();
+      const geo = trackGeo(new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false }));
+      // Map shape +Y -> world +Z and depth +Z -> world -Y, centered vertically at Y=0
+      geo.rotateX(Math.PI / 2);
+      geo.translate(0, height * 0.5, 0);
+      geo.computeVertexNormals();
+      return geo;
+    };
+
+    const createWakeTexture = (isBow = false) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = isBow ? 192 : 512;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        const W = canvas.width;
+        const H = canvas.height;
+        if (isBow) {
+          // Delicate feathery bow spray V-crest opening aft (from top center to left/right bottom)
+          for (const side of [-1, 1]) {
+            const g = ctx.createLinearGradient(W * 0.5, 16, W * 0.5 + side * W * 0.42, H * 0.88);
+            g.addColorStop(0.0, 'rgba(232,248,255,0.0)');
+            g.addColorStop(0.22, 'rgba(236,249,255,0.72)');
+            g.addColorStop(0.65, 'rgba(210,238,252,0.32)');
+            g.addColorStop(1.0, 'rgba(200,232,250,0.0)');
+            ctx.strokeStyle = g;
+            ctx.lineCap = 'round';
+            for (let k = 0; k < 3; k++) {
+              ctx.lineWidth = 10 - k * 2.5;
+              ctx.beginPath();
+              ctx.moveTo(W * 0.5, 14 + k * 8);
+              ctx.quadraticCurveTo(
+                W * 0.5 + side * (W * 0.24 - k * 10),
+                H * 0.48,
+                W * 0.5 + side * (W * 0.44 - k * 14),
+                H * 0.92
+              );
+              ctx.stroke();
+            }
+          }
+        } else {
+          // Dynamic feathered Kelvin V-wake + frothy stern prop-wash (NO sharp rectangle border!)
+          const sternWash = ctx.createRadialGradient(W * 0.5, H * 0.14, 4, W * 0.5, H * 0.34, H * 0.44);
+          sternWash.addColorStop(0, 'rgba(238, 250, 255, 0.78)');
+          sternWash.addColorStop(0.35, 'rgba(212, 238, 250, 0.42)');
+          sternWash.addColorStop(0.75, 'rgba(185, 224, 245, 0.14)');
+          sternWash.addColorStop(1, 'rgba(185, 224, 245, 0.0)');
+          ctx.fillStyle = sternWash;
+          ctx.beginPath();
+          ctx.moveTo(W * 0.44, 6);
+          ctx.lineTo(W * 0.56, 6);
+          ctx.lineTo(W * 0.86, H * 0.96);
+          ctx.lineTo(W * 0.14, H * 0.96);
+          ctx.closePath();
+          ctx.fill();
+
+          // Diverging frothy Kelvin arms with organic turbulent droplets
+          for (const side of [-1, 1]) {
+            const armGrad = ctx.createLinearGradient(W * 0.5, 10, W * 0.5 + side * W * 0.46, H * 0.96);
+            armGrad.addColorStop(0, 'rgba(244, 252, 255, 0.85)');
+            armGrad.addColorStop(0.45, 'rgba(220, 242, 255, 0.5)');
+            armGrad.addColorStop(0.85, 'rgba(195, 230, 248, 0.14)');
+            armGrad.addColorStop(1, 'rgba(195, 230, 248, 0.0)');
+            ctx.strokeStyle = armGrad;
+            ctx.lineCap = 'round';
+            ctx.lineWidth = 14;
+            ctx.beginPath();
+            ctx.moveTo(W * 0.5 + side * 12, 12);
+            ctx.quadraticCurveTo(W * 0.5 + side * W * 0.25, H * 0.45, W * 0.5 + side * W * 0.45, H * 0.94);
+            ctx.stroke();
+
+            ctx.lineWidth = 6;
+            ctx.beginPath();
+            ctx.moveTo(W * 0.5 + side * 6, 22);
+            ctx.quadraticCurveTo(W * 0.5 + side * W * 0.16, H * 0.52, W * 0.5 + side * W * 0.30, H * 0.90);
+            ctx.stroke();
+          }
+
+          // Subtle diagonal trailing foam wavelets inside the V
+          for (let i = 0; i < 24; i++) {
+            const f = (i + 0.5) / 24;
+            const y = 26 + f * (H - 56);
+            const halfSpan = (12 + f * (W * 0.36)) * (0.78 + ((i * 37) % 10) * 0.03);
+            const alpha = (1 - f) * 0.42;
+            ctx.strokeStyle = `rgba(242, 252, 255, ${alpha.toFixed(3)})`;
+            ctx.lineWidth = 3.2 - f * 1.8;
+            ctx.beginPath();
+            ctx.moveTo(W * 0.5 - halfSpan * 0.72, y + 6);
+            ctx.quadraticCurveTo(W * 0.5, y - 8, W * 0.5 + halfSpan * 0.72, y + 6);
+            ctx.stroke();
+          }
+        }
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.ClampToEdgeWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      disposables.push(tex);
+      return tex;
+    };
 
     const buildMooredBoat = (
       bx: number,
@@ -1344,17 +1465,23 @@ export function buildIslandArchitecture(
       lower.position.y = 0.2;
       boat.add(lower);
 
+      const lowerBow = new THREE.Mesh(createShipBowGeo(beam, 1.8, length * 0.22), hullRedMat);
+      lowerBow.position.set(0, 0.2, length * 0.43);
+      boat.add(lowerBow);
+
       const hull = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(beam + 0.4, 2.2, length)), hullDarkMat);
       hull.position.y = 1.9;
       hull.castShadow = true;
       boat.add(hull);
 
-      const bow = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(beam * 0.56, length * 0.26, 4)), hullDarkMat);
-      bow.rotation.x = Math.PI / 2;
-      bow.rotation.y = Math.PI / 4;
-      bow.scale.set(1.0, 1.0, 0.65);
-      bow.position.set(0, 1.8, length * 0.58);
+      const bow = new THREE.Mesh(createShipBowGeo(beam + 0.4, 2.2, length * 0.24), hullDarkMat);
+      bow.position.set(0, 1.9, length * 0.5);
+      bow.castShadow = true;
       boat.add(bow);
+
+      const deck = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(beam * 0.88, 0.12, length * 0.94)), deckTealMat);
+      deck.position.set(0, 3.04, 0);
+      boat.add(deck);
 
       const cabinLen = length * (withCargo ? 0.22 : 0.34);
       const cabinH = withCargo ? 5.2 : 3.4;
@@ -1391,21 +1518,211 @@ export function buildIslandArchitecture(
       mooredBoats.push(boat);
     };
 
-    const wakeMat = trackMat(
-      new THREE.MeshBasicMaterial({
-        color: 0xd8eef8,
-        transparent: true,
-        opacity: 0.36,
-        depthWrite: false,
-      })
-    );
+    // Build West Harbor (Westhafen) along the western bay between North Tunnel and Quarry!
+    {
+      const whx = WEST_HARBOR_CENTER.x;
+      const whz = WEST_HARBOR_CENTER.z;
+      const whW = WEST_HARBOR_CENTER.w;
+      const whD = WEST_HARBOR_CENTER.d;
+      const wdy = WEST_HARBOR_CENTER.y;
+
+      const wDeck = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(whW, 8.8, whD)),
+        stoneBaseMat
+      );
+      wDeck.position.set(whx, wdy - 4.35, whz);
+      wDeck.receiveShadow = true;
+      wDeck.castShadow = true;
+      group.add(wDeck);
+
+      const wCurbH = 0.55;
+      const addWestCurb = (ex: number, ez: number, cw: number, cd: number) => {
+        const curb = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(cw, wCurbH, cd)), stoneBaseMat);
+        curb.position.set(ex, wdy + wCurbH * 0.5, ez);
+        curb.receiveShadow = true;
+        group.add(curb);
+        registerBoxCollider(ex, ez, cw, cd, 0, 'container');
+      };
+      // Coping along West, North (quay), and South water edges; leave East road entrance clear!
+      addWestCurb(whx - whW * 0.5 + 0.6, whz, 1.2, whD);
+      addWestCurb(whx, whz - whD * 0.5 + 0.6, whW, 1.2);
+      addWestCurb(whx, whz + whD * 0.5 - 0.6, whW, 1.2);
+
+      // Mooring bollards along West Harbor North quay
+      const bGeo = trackGeo(new THREE.CylinderGeometry(0.3, 0.4, 0.85, 8));
+      for (let bx = whx - whW * 0.42; bx <= whx + whW * 0.42; bx += 14) {
+        const boll = new THREE.Mesh(bGeo, trimMat);
+        boll.position.set(bx, wdy + 0.42, whz - whD * 0.5 + 2.1);
+        group.add(boll);
+      }
+
+      // Coastal depot warehouse on SW corner of West Harbor
+      const whBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(20, 7.2, 16)), warehouseMat);
+      whBody.position.set(whx - 16, wdy + 3.6, whz + 17);
+      whBody.castShadow = true;
+      whBody.receiveShadow = true;
+      group.add(whBody);
+      const whRoof = new THREE.Mesh(trackGeo(createGableRoofGeo(21.4, 2.6, 17.4)), roofSlateMat);
+      whRoof.position.set(whx - 16, wdy + 7.2, whz + 17);
+      whRoof.castShadow = true;
+      group.add(whRoof);
+      registerBoxCollider(whx - 16, whz + 17, 20.5, 16.5, 0, 'building');
+
+      // Containers stacked neatly beside depot
+      const wContGeo = trackGeo(new THREE.BoxGeometry(7.8, 2.6, 2.9));
+      for (const [cx, cz, levels, cIdx] of [
+        [whx + 12, whz + 18, 2, 1],
+        [whx + 21, whz + 18, 2, 4],
+        [whx + 16, whz + 11, 1, 2],
+      ]) {
+        for (let lv = 0; lv < levels; lv++) {
+          const cm = new THREE.Mesh(wContGeo, containerMats[(cIdx + lv) % containerMats.length]);
+          cm.position.set(cx, wdy + 1.3 + lv * 2.65, cz);
+          cm.castShadow = true;
+          group.add(cm);
+        }
+        registerBoxCollider(cx, cz, 8.0, 3.1, 0, 'container');
+      }
+
+      // Floodlight masts for West Harbor
+      for (const [fx, fz] of [
+        [whx - 24, whz - 22],
+        [whx + 22, whz - 22],
+      ]) {
+        const pole = new THREE.Mesh(mastPoleGeo, trimMat);
+        pole.position.set(fx, wdy + 6.5, fz);
+        group.add(pole);
+        const head = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.2, 0.55, 0.85)), floodBulbMat);
+        head.position.set(fx, wdy + 13.1, fz);
+        group.add(head);
+      }
+
+      // West Harbor North Quay Gantry Crane (facing North = -Z over Westhafen berth at z = -464!)
+      const wcX = whx;
+      const wcZ = whz - whD * 0.5 + 8; // z = -435 -> berth at -464 is 29m North!
+      const wImportMat = containerMats[3];
+      const wExportMat = containerMats[0];
+      const wLegGeo = trackGeo(new THREE.BoxGeometry(1.1, 27, 1.1));
+      for (const dx of [-5.0, 5.0]) {
+        for (const dz of [-4.0, 4.0]) {
+          const leg = new THREE.Mesh(wLegGeo, craneMat);
+          leg.position.set(wcX + dx, wdy + 13.5, wcZ + dz);
+          leg.castShadow = true;
+          group.add(leg);
+          registerBoxCollider(wcX + dx, wcZ + dz, 1.2, 1.2, 0, 'pylon');
+        }
+      }
+      const wGirder = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(11.6, 1.7, 9.6)), craneMat);
+      wGirder.position.set(wcX, wdy + 26.5, wcZ);
+      wGirder.castShadow = true;
+      group.add(wGirder);
+      const wBoom = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.0, 1.7, 46)), craneMat);
+      wBoom.position.set(wcX, wdy + 27.5, wcZ - 8);
+      wBoom.castShadow = true;
+      group.add(wBoom);
+
+      const wExportSlot = new THREE.Mesh(quayContainerGeo, wExportMat);
+      wExportSlot.position.set(wcX, wdy + 1.3, wcZ + 8.5);
+      wExportSlot.castShadow = true;
+      group.add(wExportSlot);
+
+      const wImportSlot = new THREE.Mesh(quayContainerGeo, wImportMat);
+      wImportSlot.position.set(wcX, wdy + 1.3, wcZ + 12.8);
+      wImportSlot.castShadow = true;
+      wImportSlot.visible = false;
+      group.add(wImportSlot);
+
+      const wTrolley = new THREE.Group();
+      wTrolley.position.set(wcX, wdy + 26.0, wcZ + 8.5);
+      wTrolley.add(new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.0, 1.5, 3.4)), trimMat));
+      const wCableGeo = trackGeo(new THREE.CylinderGeometry(0.08, 0.08, 1, 5));
+      const wCableL = new THREE.Mesh(wCableGeo, cableDarkMat);
+      wCableL.position.set(-2.4, -3.5, 0);
+      const wCableR = new THREE.Mesh(wCableGeo, cableDarkMat);
+      wCableR.position.set(2.4, -3.5, 0);
+      wTrolley.add(wCableL, wCableR);
+
+      const wSpreader = new THREE.Group();
+      wSpreader.position.set(0, -7, 0);
+      wSpreader.add(new THREE.Mesh(trackGeo(new THREE.BoxGeometry(8.1, 0.55, 3.2)), craneMat));
+      const wHangingCargo = new THREE.Mesh(quayContainerGeo, wImportMat);
+      wHangingCargo.position.y = -1.6;
+      wHangingCargo.visible = false;
+      wSpreader.add(wHangingCargo);
+      wTrolley.add(wSpreader);
+      group.add(wTrolley);
+
+      animatedCranes.push({
+        baseX: wcX,
+        baseZ: wcZ,
+        reachDir: -1,
+        trolley: wTrolley,
+        cableL: wCableL,
+        cableR: wCableR,
+        spreader: wSpreader,
+        hangingCargo: wHangingCargo,
+        quayExportSlot: wExportSlot,
+        quayImportSlot: wImportSlot,
+        importMat: wImportMat,
+        exportMat: wExportMat,
+      });
+
+      // Small coastal workboat moored at West Harbor western corner
+      buildMooredBoat(whx - whW * 0.5 - 12, whz + 4, Math.PI, 20, 5.4, false);
+    }
+
+    // Closed deep-water ocean circumnavigation route connecting City Harbor (Sudhafen) <-> West Harbor (Westhafen)
+    const southBerthZ = hz + halfD + 14; // z = 303
+    const westBerthZ = WEST_HARBOR_CENTER.z - WEST_HARBOR_CENTER.d * 0.5 - 21; // z = -464
+    const loopPts = [
+      new THREE.Vector3(-45, 0.15, southBerthZ),
+      new THREE.Vector3(34, 0.15, southBerthZ), // City Harbor dock
+      new THREE.Vector3(145, 0.15, southBerthZ),
+      new THREE.Vector3(418, 0.15, 345),
+      new THREE.Vector3(860, 0.15, 360),
+      new THREE.Vector3(1190, 0.15, 180),
+      new THREE.Vector3(1220, 0.15, -260),
+      new THREE.Vector3(1120, 0.15, -760),
+      new THREE.Vector3(840, 0.15, -1160),
+      new THREE.Vector3(260, 0.15, -1310),
+      new THREE.Vector3(-560, 0.15, -1300),
+      new THREE.Vector3(-1240, 0.15, -1120),
+      new THREE.Vector3(-1395, 0.15, -800),
+      new THREE.Vector3(-1348, 0.15, -560),
+      new THREE.Vector3(WEST_HARBOR_CENTER.x, 0.15, westBerthZ), // Westhafen dock (-1336, -464)
+      new THREE.Vector3(-1385, 0.15, westBerthZ),
+      new THREE.Vector3(-1490, 0.15, -508),
+      new THREE.Vector3(-1660, 0.15, -605),
+      new THREE.Vector3(-2120, 0.15, -620),
+      new THREE.Vector3(-2400, 0.15, -360),
+      new THREE.Vector3(-2420, 0.15, 140),
+      new THREE.Vector3(-2160, 0.15, 620),
+      new THREE.Vector3(-1480, 0.15, 760),
+      new THREE.Vector3(-740, 0.15, 580),
+      new THREE.Vector3(-260, 0.15, 360),
+    ];
+    const shipLoopCurve = new THREE.CatmullRomCurve3(loopPts, true, 'catmullrom', 0.45);
+
+    const findClosestCurveU = (tx: number, tz: number) => {
+      let bestU = 0;
+      let bestD2 = Infinity;
+      const samples = 600;
+      const tmp = new THREE.Vector3();
+      for (let i = 0; i < samples; i++) {
+        const u = i / samples;
+        shipLoopCurve.getPointAt(u, tmp);
+        const d2 = (tmp.x - tx) * (tmp.x - tx) + (tmp.z - tz) * (tmp.z - tz);
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestU = u;
+        }
+      }
+      return bestU;
+    };
+    const uCityDock = findClosestCurveU(hx + 30, southBerthZ);
+    const uWestDock = findClosestCurveU(WEST_HARBOR_CENTER.x, westBerthZ);
+
     const buildActiveFreighter = (
-      craneIdx: number,
-      startX: number,
-      dockX: number,
-      endX: number,
-      z: number,
-      dir: 1 | -1,
       phase: number,
       cycleDur: number,
       length: number,
@@ -1413,24 +1730,29 @@ export function buildIslandArchitecture(
       importColorIdx: number
     ) => {
       const boat = new THREE.Group();
-      boat.position.set(dockX, 0.15, z);
-      boat.rotation.y = dir === 1 ? Math.PI / 2 : -Math.PI / 2;
+      boat.position.set(hx + 30, 0.15, southBerthZ);
 
       const lower = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(beam, 1.8, length * 0.86)), hullRedMat);
       lower.position.y = 0.2;
       boat.add(lower);
+
+      const lowerBow = new THREE.Mesh(createShipBowGeo(beam, 1.8, length * 0.22), hullRedMat);
+      lowerBow.position.set(0, 0.2, length * 0.43);
+      boat.add(lowerBow);
 
       const hull = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(beam + 0.4, 2.2, length)), hullDarkMat);
       hull.position.y = 1.9;
       hull.castShadow = true;
       boat.add(hull);
 
-      const bow = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(beam * 0.56, length * 0.26, 4)), hullDarkMat);
-      bow.rotation.x = Math.PI / 2;
-      bow.rotation.y = Math.PI / 4;
-      bow.scale.set(1.0, 1.0, 0.65);
-      bow.position.set(0, 1.8, length * 0.58);
+      const bow = new THREE.Mesh(createShipBowGeo(beam + 0.4, 2.2, length * 0.24), hullDarkMat);
+      bow.position.set(0, 1.9, length * 0.5);
+      bow.castShadow = true;
       boat.add(bow);
+
+      const deck = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(beam * 0.88, 0.12, length * 0.94)), deckTealMat);
+      deck.position.set(0, 3.04, 0);
+      boat.add(deck);
 
       const cabinLen = length * 0.22;
       const cabinH = 5.4;
@@ -1441,17 +1763,21 @@ export function buildIslandArchitecture(
       boat.add(cabin);
 
       const winStrip = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(beam * 0.75, 0.9, cabinLen * 0.78)),
+        trackGeo(new THREE.BoxGeometry(beam * 0.75, 0.95, cabinLen * 0.78)),
         cabinWinMat
       );
-      winStrip.position.set(0, 3.0 + cabinH * 0.72, cabinZ + 0.15);
+      winStrip.position.set(0, 3.0 + cabinH * 0.74, cabinZ + 0.2);
       boat.add(winStrip);
 
+      const funnel = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.65, 0.85, 2.4, 8)), hullRedMat);
+      funnel.position.set(0, 3.0 + cabinH + 1.0, cabinZ - cabinLen * 0.18);
+      boat.add(funnel);
+
       const mast = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.12, 0.22, 6.4, 6)), cabinWhiteMat);
-      mast.position.set(0, 3.0 + cabinH + 2.8, cabinZ);
+      mast.position.set(0, 3.0 + cabinH + 2.8, cabinZ + 0.6);
       boat.add(mast);
 
-      // Center cargo slot (localZ = 0) is actively unloaded & reloaded by the gantry crane!
+      // Center cargo slot (localZ = 0) actively unloaded & reloaded by gantry cranes!
       const activeSlot = new THREE.Mesh(
         trackGeo(new THREE.BoxGeometry(3.0, 2.6, 7.8)),
         containerMats[importColorIdx % containerMats.length]
@@ -1471,34 +1797,356 @@ export function buildIslandArchitecture(
         boat.add(cargo);
       }
 
-      // Subtle trailing foam wake when moving
-      const wake = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(beam * 1.15, 22)), wakeMat);
+      // Dynamic animated Kelvin V-wake + frothy stern prop-wash (no harsh rectangular border!)
+      const wakeTex = createWakeTexture(false);
+      const wakeMat = trackMat(
+        new THREE.MeshBasicMaterial({
+          map: wakeTex,
+          transparent: true,
+          opacity: 0.0,
+          depthWrite: false,
+        })
+      );
+      const wakeLen = 48;
+      const wakeGeo = trackGeo(new THREE.PlaneGeometry(beam * 2.9, wakeLen));
+      wakeGeo.translate(0, -wakeLen * 0.5, 0); // local +Y sits at stern edge, extends aft along -Y
+      const wake = new THREE.Mesh(wakeGeo, wakeMat);
       wake.rotation.x = -Math.PI / 2;
-      wake.position.set(0, 0.08, -length * 0.72);
+      wake.position.set(0, 0.07, -length * 0.44);
       boat.add(wake);
+
+      // Soft feathered bow spray crest opening aft from the prow stem
+      const bowWakeTex = createWakeTexture(true);
+      const bowWakeMat = trackMat(
+        new THREE.MeshBasicMaterial({
+          map: bowWakeTex,
+          transparent: true,
+          opacity: 0.0,
+          depthWrite: false,
+        })
+      );
+      const bowWakeLen = 18;
+      const bowWakeGeo = trackGeo(new THREE.PlaneGeometry(beam * 1.9, bowWakeLen));
+      bowWakeGeo.translate(0, -bowWakeLen * 0.5, 0);
+      const bowWake = new THREE.Mesh(bowWakeGeo, bowWakeMat);
+      bowWake.rotation.x = -Math.PI / 2;
+      bowWake.position.set(0, 0.09, length * 0.72);
+      boat.add(bowWake);
 
       group.add(boat);
       activeShips.push({
         group: boat,
         wake,
+        wakeMat,
+        wakeTex,
+        bowWake,
+        bowWakeMat,
         activeSlot,
-        craneIdx,
-        startX,
-        dockX,
-        endX,
-        z,
         phase,
         cycleDur,
-        dir,
+        curve: shipLoopCurve,
+        uCity: uCityDock,
+        uWest: uWestDock,
       });
     };
 
-    // Both cargo freighters berth directly beneath their gantry cranes along the south quay!
-    const shipBerthZ = hz + halfD + 14;
-    buildActiveFreighter(0, hx - 460, hx - 20, hx + 460, shipBerthZ, 1, 0.25, 68, 38, 9.2, 0);
-    buildActiveFreighter(1, hx + 480, hx + 30, hx - 480, shipBerthZ + 12, -1, 0.75, 68, 38, 9.2, 2);
+    // Two ocean cargo freighters sailing smoothly in continuous circular rotation between Sudhafen & Westhafen!
+    buildActiveFreighter(0.0, 150, 38, 9.2, 0);
+    buildActiveFreighter(0.5, 150, 38, 9.2, 2);
     // Coastal trawler moored along the east quay
     buildMooredBoat(hx + halfW + 13, hz + 6, 0, 26, 6.2, false);
+  }
+
+  // --- 3b. Northeast Forest Regional Airport (Flughafen Nordost) ---
+  {
+    const ax = AIRPORT_CENTER.x;
+    const az = AIRPORT_CENTER.z;
+    const ay = AIRPORT_CENTER.y;
+    const rwX = AIRPORT_RUNWAY.x;
+    const rwLen = AIRPORT_RUNWAY.zMax - AIRPORT_RUNWAY.zMin;
+    const rwCenterZ = (AIRPORT_RUNWAY.zMin + AIRPORT_RUNWAY.zMax) * 0.5;
+    const rwW = AIRPORT_RUNWAY.width;
+
+    const asphaltDarkMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x262b33, roughness: 0.88, metalness: 0.06 })
+    );
+    const apronConcreteMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x626973, roughness: 0.86, metalness: 0.08 })
+    );
+    const hangarMetalMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x86929e, roughness: 0.58, metalness: 0.36 })
+    );
+    const stripeWhiteMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xf1f5f9,
+        transparent: true,
+        opacity: 0.92,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      })
+    );
+    const taxiYellowMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xfbbf24,
+        transparent: true,
+        opacity: 0.88,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      })
+    );
+
+    // Main Runway slab + shoulders
+    const runwayMesh = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(rwW, 0.32, rwLen + 16)),
+      asphaltDarkMat
+    );
+    runwayMesh.position.set(rwX, ay - 0.10, rwCenterZ);
+    runwayMesh.receiveShadow = true;
+    group.add(runwayMesh);
+
+    // Apron & two perpendicular taxiways connecting runway <-> aircraft stand / terminal
+    const apW = AIRPORT_APRON.maxX - AIRPORT_APRON.minX;
+    const apD = AIRPORT_APRON.maxZ - AIRPORT_APRON.minZ;
+    const apCx = (AIRPORT_APRON.minX + AIRPORT_APRON.maxX) * 0.5;
+    const apCz = (AIRPORT_APRON.minZ + AIRPORT_APRON.maxZ) * 0.5;
+    const apronSlab = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(apW + 16, 0.3, apD + 26)),
+      apronConcreteMat
+    );
+    apronSlab.position.set(apCx - 4, ay - 0.10, apCz);
+    apronSlab.receiveShadow = true;
+    group.add(apronSlab);
+
+    for (const tz of [-845, -635]) {
+      const txWay = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(rwX - AIRPORT_APRON.maxX + 12, 0.3, 16)),
+        asphaltDarkMat
+      );
+      txWay.position.set((rwX + AIRPORT_APRON.maxX) * 0.5 - 3, ay - 0.10, tz);
+      txWay.receiveShadow = true;
+      group.add(txWay);
+
+      const yLine = new THREE.Mesh(
+        trackGeo(new THREE.PlaneGeometry(rwX - AIRPORT_APRON.maxX + 12, 0.36)),
+        taxiYellowMat
+      );
+      yLine.rotation.x = -Math.PI / 2;
+      yLine.position.set((rwX + AIRPORT_APRON.maxX) * 0.5 - 3, ay + 0.08, tz);
+      group.add(yLine);
+    }
+
+    // Runway white edge lines, centerline dashes & threshold piano keys
+    for (const sx of [-rwW * 0.5 + 0.85, rwW * 0.5 - 0.85]) {
+      const edge = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.45, rwLen)), stripeWhiteMat);
+      edge.rotation.x = -Math.PI / 2;
+      edge.position.set(rwX + sx, ay + 0.08, rwCenterZ);
+      group.add(edge);
+    }
+    const dashGeo = trackGeo(new THREE.PlaneGeometry(0.65, 11));
+    for (let z = AIRPORT_RUNWAY.zMin + 24; z <= AIRPORT_RUNWAY.zMax - 24; z += 22) {
+      const dash = new THREE.Mesh(dashGeo, stripeWhiteMat);
+      dash.rotation.x = -Math.PI / 2;
+      dash.position.set(rwX, ay + 0.08, z);
+      group.add(dash);
+    }
+    const keyGeo = trackGeo(new THREE.PlaneGeometry(1.1, 10));
+    for (const endZ of [AIRPORT_RUNWAY.zMin + 8, AIRPORT_RUNWAY.zMax - 8]) {
+      for (const kx of [-8.5, -5.5, -2.5, 2.5, 5.5, 8.5]) {
+        const key = new THREE.Mesh(keyGeo, stripeWhiteMat);
+        key.rotation.x = -Math.PI / 2;
+        key.position.set(rwX + kx, ay + 0.08, endZ);
+        group.add(key);
+      }
+    }
+
+    // Runway edge lights & green threshold markers
+    const rwEdgeLightMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xffeba8 }));
+    const rwGreenMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x34d399 }));
+    const rwLightGeo = trackGeo(new THREE.CylinderGeometry(0.24, 0.28, 0.35, 6));
+    for (let z = AIRPORT_RUNWAY.zMin; z <= AIRPORT_RUNWAY.zMax; z += 26) {
+      for (const sx of [-rwW * 0.5 - 0.6, rwW * 0.5 + 0.6]) {
+        const l = new THREE.Mesh(rwLightGeo, rwEdgeLightMat);
+        l.position.set(rwX + sx, ay + 0.22, z);
+        group.add(l);
+      }
+    }
+    for (const endZ of [AIRPORT_RUNWAY.zMin - 2, AIRPORT_RUNWAY.zMax + 2]) {
+      for (let kx = -9; kx <= 9; kx += 4.5) {
+        const l = new THREE.Mesh(rwLightGeo, rwGreenMat);
+        l.position.set(rwX + kx, ay + 0.22, endZ);
+        group.add(l);
+      }
+    }
+
+    // Hangar on the apron edge (x = 316, z = -788)
+    {
+      const hxPos = 316;
+      const hzPos = -788;
+      const hW = 24;
+      const hD = 26;
+      const hH = 9.2;
+      const hangar = new THREE.Group();
+      hangar.position.set(hxPos, ay, hzPos);
+
+      const hBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(hW, hH, hD)), hangarMetalMat);
+      hBody.position.y = hH * 0.5;
+      hBody.castShadow = true;
+      hBody.receiveShadow = true;
+      hangar.add(hBody);
+
+      const hRoof = new THREE.Mesh(trackGeo(createGableRoofGeo(hW + 1.2, 3.2, hD + 1.2)), roofSlateMat);
+      hRoof.position.y = hH;
+      hRoof.castShadow = true;
+      hangar.add(hRoof);
+
+      const hangarDoorMat = trackMat(
+        new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.7, metalness: 0.28 })
+      );
+      const hDoor = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.4, 6.8, 18)), hangarDoorMat);
+      hDoor.position.set(hW * 0.5 + 0.1, 3.4, 0);
+      hangar.add(hDoor);
+
+      const hSignMat = trackMat(
+        new THREE.MeshBasicMaterial({ map: createSignTexture('FLUGHAFEN', '#0f172a', '#f8fafc', '#38bdf8') })
+      );
+      const hSign = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.3, 2.2, 13)), hSignMat);
+      hSign.position.set(hW * 0.5 + 0.2, 8.2, 0);
+      hangar.add(hSign);
+
+      group.add(hangar);
+      registerBoxCollider(hxPos, hzPos, hW + 0.8, hD + 0.8, 0, 'building');
+    }
+
+    // Modern Regional Terminal Building facing airport_road & apron (x = 314, z = -742)
+    {
+      const txPos = 314;
+      const tzPos = -742;
+      const tW = 16;
+      const tD = 26;
+      const tH = 6.4;
+      const term = new THREE.Group();
+      term.position.set(txPos, ay, tzPos);
+
+      const tBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(tW, tH, tD)), facadeMaterials[2]);
+      tBody.position.y = tH * 0.5;
+      tBody.castShadow = true;
+      tBody.receiveShadow = true;
+      term.add(tBody);
+
+      const tRoof = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(tW + 2.4, 0.7, tD + 2.4)), concreteMat);
+      tRoof.position.y = tH + 0.35;
+      tRoof.castShadow = true;
+      term.add(tRoof);
+
+      const canopy = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.2, 0.35, 16)), trimMat);
+      canopy.position.set(-tW * 0.5 - 1.8, 3.8, 0);
+      term.add(canopy);
+
+      const glassStrip = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(tW + 0.2, 3.2, 20)), storefrontMat);
+      glassStrip.position.y = 2.6;
+      term.add(glassStrip);
+
+      group.add(term);
+      registerBoxCollider(txPos, tzPos, tW + 0.8, tD + 0.8, 0, 'building');
+    }
+
+    // Airport Control Tower with illuminated glass cab, rotating radar dish & green/white beacon!
+    {
+      const twX = 318;
+      const twZ = -690;
+      const tw = new THREE.Group();
+      tw.position.set(twX, ay, twZ);
+
+      const shaft = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(2.6, 3.4, 19, 10)), concreteMat);
+      shaft.position.y = 9.5;
+      shaft.castShadow = true;
+      tw.add(shaft);
+
+      const collar = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(4.4, 2.8, 1.4, 12)), trimMat);
+      collar.position.y = 19.6;
+      tw.add(collar);
+
+      const cab = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(5.0, 4.3, 3.6, 12)),
+        trackMat(new THREE.MeshBasicMaterial({ color: 0xa7f3d0, transparent: true, opacity: 0.82 }))
+      );
+      cab.position.y = 22.0;
+      tw.add(cab);
+
+      const cabRoof = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(5.2, 5.4, 0.8, 12)), roofSlateMat);
+      cabRoof.position.y = 24.2;
+      cabRoof.castShadow = true;
+      tw.add(cabRoof);
+
+      // Rotating radar bar
+      const apWhiteMat = trackMat(
+        new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.55 })
+      );
+      const radar = new THREE.Group();
+      radar.position.set(0, 25.4, 0);
+      radar.add(new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.4, 0.45, 0.5)), apWhiteMat));
+      tw.add(radar);
+      radarDishes.push(radar);
+
+      // Rotating airport beacon (white + emerald green lenses)
+      const aBeacon = new THREE.Group();
+      aBeacon.position.set(1.6, 25.3, 0);
+      const bWhite = new THREE.Mesh(
+        trackGeo(new THREE.SphereGeometry(0.32, 8, 6)),
+        trackMat(new THREE.MeshBasicMaterial({ color: 0xf8fafc }))
+      );
+      bWhite.position.x = 0.45;
+      const bGreen = new THREE.Mesh(
+        trackGeo(new THREE.SphereGeometry(0.32, 8, 6)),
+        trackMat(new THREE.MeshBasicMaterial({ color: 0x34d399 }))
+      );
+      bGreen.position.x = -0.45;
+      aBeacon.add(bWhite, bGreen);
+      tw.add(aBeacon);
+      airportBeacons.push(aBeacon);
+
+      group.add(tw);
+      registerBoxCollider(twX, twZ, 7.2, 7.2, 0, 'building');
+    }
+
+    // Orange striped airport windsock beside runway
+    {
+      const wsX = 362;
+      const wsZ = -660;
+      const wsPole = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.1, 0.14, 7.2, 6)),
+        trackMat(new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.6 }))
+      );
+      wsPole.position.set(wsX, ay + 3.6, wsZ);
+      group.add(wsPole);
+
+      const sockPivot = new THREE.Group();
+      sockPivot.position.set(wsX, ay + 7.1, wsZ);
+      const sockMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.72 }));
+      const sockGeo = trackGeo(new THREE.ConeGeometry(0.45, 2.5, 8));
+      sockGeo.rotateZ(-Math.PI / 2);
+      sockGeo.translate(1.25, 0, 0);
+      sockPivot.add(new THREE.Mesh(sockGeo, sockMat));
+      group.add(sockPivot);
+      windsocks.push(sockPivot);
+    }
+
+    // Subtle AIRPORT apron floodlight masts
+    const apMastGeo = trackGeo(new THREE.CylinderGeometry(0.16, 0.24, 13.0, 6));
+    const apFloodMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xfff3d6 }));
+    for (const [fx, fz] of [
+      [325, -805],
+      [325, -675],
+    ]) {
+      const pole = new THREE.Mesh(apMastGeo, trimMat);
+      pole.position.set(fx, ay + 6.5, fz);
+      group.add(pole);
+      const head = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.2, 0.55, 0.85)), apFloodMat);
+      head.position.set(fx, ay + 13.1, fz);
+      group.add(head);
+    }
   }
 
   // --- 4. East Peninsula Coastal Village — Straight Sidewalks & Street-Facing Houses! ---
@@ -1956,8 +2604,17 @@ export function buildIslandArchitecture(
     if (lighthouseBeam) lighthouseBeam.visible = mood.autoHeadlights;
   };
 
+  const _shipPos = new THREE.Vector3();
+  const _shipTan = new THREE.Vector3();
+
   const updateAnimation = (elapsed: number) => {
     beaconMat.color.setHex(Math.sin(elapsed * 3.1) > 0.2 ? 0xff3b30 : 0x451212);
+    for (const r of radarDishes) r.rotation.y = elapsed * 1.65;
+    for (const ab of airportBeacons) ab.rotation.y = elapsed * 2.4;
+    for (const ws of windsocks) {
+      ws.rotation.y = 0.65 + Math.sin(elapsed * 0.7) * 0.22;
+      ws.rotation.z = -0.18 + Math.sin(elapsed * 2.9) * 0.08;
+    }
     if (lighthouseBeam) lighthouseBeam.rotation.y = elapsed * 0.55;
     for (let i = 0; i < fountainRings.length; i++) {
       const r = fountainRings[i];
@@ -1972,136 +2629,197 @@ export function buildIslandArchitecture(
       boat.rotation.z = Math.sin(elapsed * 0.95 + i * 1.7) * 0.024;
     }
 
-    // Synchronized Harbor Ships + Gantry Cranes (real container UNLOAD & LOAD state machine!)
+    // Smooth closed-loop ship circumnavigation between Sudhafen & Westhafen + crane synchronization!
     const smooth = (t: number) => t * t * (3 - 2 * t);
+    // Track dock state per crane (0..2) so whichever freighter is berthed animates the local gantry crane cleanly
+    const craneState = animatedCranes.map((c) => ({
+      tz: c.reachDir * -8.5,
+      drop: 6.5,
+      hangingVisible: false,
+      hangingMat: c.importMat,
+      quayExportVisible: true,
+      quayImportVisible: false,
+    }));
+
     for (let i = 0; i < activeShips.length; i++) {
       const s = activeShips[i];
       const p = (elapsed / s.cycleDur + s.phase) % 1;
-      const c = animatedCranes[s.craneIdx];
-      let wx = s.dockX;
-      let moving = false;
 
-      // Default parked crane state over quay
-      let tz = -8.5;
-      let drop = 6.5;
+      // Timeline per ship cycle (ZERO jumps, continuous circular progress!):
+      // [0.00..0.14): Docked at Sudhafen (finish loading & depart)
+      // [0.14..0.52): Cruise around East Cape & North Sea to Westhafen
+      // [0.52..0.66): Docked at Westhafen (unload import + load export)
+      // [0.66..0.96): Cruise around West Coast & South Beach to Sudhafen
+      // [0.96..1.00): Docked at Sudhafen (start unloading)
+      const dockCityStart = 0.96;
+      const dockCityEnd = 0.14;
+      const dockWestStart = 0.52;
+      const dockWestEnd = 0.66;
+
+      let u = s.uCity;
+      let speedNorm = 0;
       let shipSlotVisible = true;
-      let shipSlotMat = c.importMat;
-      let quayExportVisible = true;
-      let quayImportVisible = false;
-      let hangingVisible = false;
-      let hangingMat = c.importMat;
-      const shipTargetZ = s.z - c.baseZ; // exact world offset from crane center to ship deck center!
+      let shipSlotMat = animatedCranes[0]?.importMat ?? s.activeSlot.material;
 
-      if (p < 0.22) {
-        // 1. Ship arrives from open sea with import container aboard
-        const t = p / 0.22;
-        const ease = 1 - Math.pow(1 - t, 2);
-        wx = THREE.MathUtils.lerp(s.startX, s.dockX, ease);
-        moving = t < 0.96;
-      } else if (p < 0.50) {
-        // 2. DOCKED — UNLOAD import container from ship onto quay slot
-        wx = s.dockX;
-        const u = (p - 0.22) / 0.28; // 0..1 unload phase
-        if (u < 0.18) {
-          tz = THREE.MathUtils.lerp(-8.5, shipTargetZ, smooth(u / 0.18));
-          drop = 6.5;
-        } else if (u < 0.34) {
-          tz = shipTargetZ;
-          drop = THREE.MathUtils.lerp(6.5, 25.95, (u - 0.18) / 0.16);
-        } else if (u < 0.52) {
-          tz = shipTargetZ;
-          drop = THREE.MathUtils.lerp(25.95, 6.5, (u - 0.34) / 0.18);
-          shipSlotVisible = false;
-          hangingVisible = true;
-          hangingMat = c.importMat;
-        } else if (u < 0.72) {
-          tz = THREE.MathUtils.lerp(shipTargetZ, -12.8, smooth((u - 0.52) / 0.20));
-          drop = 6.5;
-          shipSlotVisible = false;
-          hangingVisible = true;
-          hangingMat = c.importMat;
-        } else if (u < 0.88) {
-          tz = -12.8;
-          drop = THREE.MathUtils.lerp(6.5, 25.1, (u - 0.72) / 0.16);
-          shipSlotVisible = false;
-          hangingVisible = true;
-          hangingMat = c.importMat;
-        } else {
-          tz = -12.8;
-          drop = THREE.MathUtils.lerp(25.1, 6.5, (u - 0.88) / 0.12);
-          shipSlotVisible = false;
-          quayImportVisible = true;
-        }
-      } else if (p < 0.78) {
-        // 3. DOCKED — LOAD waiting export container from quay onto ship deck
-        wx = s.dockX;
-        const u = (p - 0.50) / 0.28; // 0..1 load phase
-        shipSlotVisible = false;
-        quayImportVisible = true;
-        if (u < 0.16) {
-          tz = THREE.MathUtils.lerp(-12.8, -8.5, smooth(u / 0.16));
-          drop = 6.5;
-        } else if (u < 0.32) {
-          tz = -8.5;
-          drop = THREE.MathUtils.lerp(6.5, 25.1, (u - 0.16) / 0.16);
-        } else if (u < 0.50) {
-          tz = -8.5;
-          drop = THREE.MathUtils.lerp(25.1, 6.5, (u - 0.32) / 0.18);
-          quayExportVisible = false;
-          hangingVisible = true;
-          hangingMat = c.exportMat;
-        } else if (u < 0.70) {
-          tz = THREE.MathUtils.lerp(-8.5, shipTargetZ, smooth((u - 0.50) / 0.20));
-          drop = 6.5;
-          quayExportVisible = false;
-          hangingVisible = true;
-          hangingMat = c.exportMat;
-        } else if (u < 0.86) {
-          tz = shipTargetZ;
-          drop = THREE.MathUtils.lerp(6.5, 25.95, (u - 0.70) / 0.16);
-          quayExportVisible = false;
-          hangingVisible = true;
-          hangingMat = c.exportMat;
-        } else {
-          tz = shipTargetZ;
-          drop = THREE.MathUtils.lerp(25.95, 6.5, (u - 0.86) / 0.14);
-          quayExportVisible = false;
-          shipSlotVisible = true;
-          shipSlotMat = c.exportMat;
-        }
-      } else {
-        // 4. Depart out into open water carrying newly loaded export container!
-        const t = (p - 0.78) / 0.22;
-        const ease = t * t;
-        wx = THREE.MathUtils.lerp(s.dockX, s.endX, ease);
-        moving = true;
+      if (p >= dockCityEnd && p < dockWestStart) {
+        // Leg 1: Sudhafen -> Westhafen
+        const t = (p - dockCityEnd) / (dockWestStart - dockCityEnd);
+        const eased = smooth(t);
+        u = s.uCity + (s.uWest - s.uCity) * eased;
+        // Derivative of 3t^2 - 2t^3 is 6t(1-t), peaking cleanly in open water
+        speedNorm = Math.min(1, 6 * t * (1 - t) * 1.15);
         shipSlotVisible = true;
-        shipSlotMat = c.exportMat;
-        quayExportVisible = false;
-        quayImportVisible = true;
-        tz = THREE.MathUtils.lerp(shipTargetZ, -8.5, smooth(Math.min(1, t * 2.5)));
-        drop = 6.5;
+        shipSlotMat = animatedCranes[0]?.exportMat ?? shipSlotMat;
+      } else if (p >= dockWestStart && p < dockWestEnd) {
+        // Docked at Westhafen (Crane index 2)
+        u = s.uWest;
+        speedNorm = 0;
+        const wcIdx = animatedCranes.length - 1;
+        const wc = animatedCranes[wcIdx];
+        const st = craneState[wcIdx];
+        const dP = (p - dockWestStart) / (dockWestEnd - dockWestStart); // 0..1
+        const targetZ = wc.reachDir * 29;
+        if (dP < 0.5) {
+          const v = dP * 2;
+          if (v < 0.25) {
+            st.tz = THREE.MathUtils.lerp(wc.reachDir * -8.5, targetZ, smooth(v / 0.25));
+          } else if (v < 0.5) {
+            st.tz = targetZ;
+            st.drop = THREE.MathUtils.lerp(6.5, 24.5, (v - 0.25) / 0.25);
+          } else if (v < 0.78) {
+            st.tz = targetZ;
+            st.drop = THREE.MathUtils.lerp(24.5, 6.5, (v - 0.5) / 0.28);
+            shipSlotVisible = false;
+            st.hangingVisible = true;
+            st.hangingMat = wc.importMat;
+          } else {
+            st.tz = THREE.MathUtils.lerp(targetZ, wc.reachDir * -12.8, smooth((v - 0.78) / 0.22));
+            shipSlotVisible = false;
+            st.quayImportVisible = true;
+          }
+          shipSlotMat = wc.importMat;
+        } else {
+          const v = (dP - 0.5) * 2;
+          st.quayImportVisible = true;
+          shipSlotVisible = false;
+          if (v < 0.28) {
+            st.tz = THREE.MathUtils.lerp(wc.reachDir * -12.8, wc.reachDir * -8.5, smooth(v / 0.28));
+          } else if (v < 0.55) {
+            st.tz = wc.reachDir * -8.5;
+            st.drop = THREE.MathUtils.lerp(6.5, 24.0, (v - 0.28) / 0.27);
+          } else if (v < 0.82) {
+            st.tz = THREE.MathUtils.lerp(wc.reachDir * -8.5, targetZ, smooth((v - 0.55) / 0.27));
+            st.drop = 6.5;
+            st.quayExportVisible = false;
+            st.hangingVisible = true;
+            st.hangingMat = wc.exportMat;
+          } else {
+            st.tz = targetZ;
+            st.drop = THREE.MathUtils.lerp(24.5, 6.5, (v - 0.82) / 0.18);
+            st.quayExportVisible = false;
+            shipSlotVisible = true;
+            shipSlotMat = wc.exportMat;
+          }
+        }
+      } else if (p >= dockWestEnd && p < dockCityStart) {
+        // Leg 2: Westhafen -> Sudhafen around West Coast
+        const t = (p - dockWestEnd) / (dockCityStart - dockWestEnd);
+        const eased = smooth(t);
+        u = (s.uWest + (s.uCity + 1.0 - s.uWest) * eased) % 1;
+        speedNorm = Math.min(1, 6 * t * (1 - t) * 1.15);
+        shipSlotVisible = true;
+        shipSlotMat = animatedCranes[1]?.importMat ?? shipSlotMat;
+      } else {
+        // Docked at Sudhafen (Crane index 1 aligned at x = 64 -> uCity)
+        u = s.uCity;
+        speedNorm = 0;
+        const scIdx = animatedCranes.length > 1 ? 1 : 0;
+        const sc = animatedCranes[scIdx];
+        const st = craneState[scIdx];
+        const dP = p >= dockCityStart ? (p - dockCityStart) / 0.18 : (p + (1 - dockCityStart)) / 0.18;
+        const targetZ = sc.reachDir * 29;
+        if (dP < 0.5) {
+          const v = dP * 2;
+          if (v < 0.25) {
+            st.tz = THREE.MathUtils.lerp(sc.reachDir * -8.5, targetZ, smooth(v / 0.25));
+          } else if (v < 0.5) {
+            st.tz = targetZ;
+            st.drop = THREE.MathUtils.lerp(6.5, 25.5, (v - 0.25) / 0.25);
+          } else if (v < 0.78) {
+            st.tz = targetZ;
+            st.drop = THREE.MathUtils.lerp(25.5, 6.5, (v - 0.5) / 0.28);
+            shipSlotVisible = false;
+            st.hangingVisible = true;
+            st.hangingMat = sc.importMat;
+          } else {
+            st.tz = THREE.MathUtils.lerp(targetZ, sc.reachDir * -12.8, smooth((v - 0.78) / 0.22));
+            shipSlotVisible = false;
+            st.quayImportVisible = true;
+          }
+          shipSlotMat = sc.importMat;
+        } else {
+          const v = (dP - 0.5) * 2;
+          st.quayImportVisible = true;
+          shipSlotVisible = false;
+          if (v < 0.28) {
+            st.tz = THREE.MathUtils.lerp(sc.reachDir * -12.8, sc.reachDir * -8.5, smooth(v / 0.28));
+          } else if (v < 0.55) {
+            st.tz = sc.reachDir * -8.5;
+            st.drop = THREE.MathUtils.lerp(6.5, 25.0, (v - 0.28) / 0.27);
+          } else if (v < 0.82) {
+            st.tz = THREE.MathUtils.lerp(sc.reachDir * -8.5, targetZ, smooth((v - 0.55) / 0.27));
+            st.drop = 6.5;
+            st.quayExportVisible = false;
+            st.hangingVisible = true;
+            st.hangingMat = sc.exportMat;
+          } else {
+            st.tz = targetZ;
+            st.drop = THREE.MathUtils.lerp(25.5, 6.5, (v - 0.82) / 0.18);
+            st.quayExportVisible = false;
+            shipSlotVisible = true;
+            shipSlotMat = sc.exportMat;
+          }
+        }
       }
 
-      // Apply ship transform & cargo slot
-      s.group.position.x = wx;
-      s.group.position.y = 0.15 + Math.sin(elapsed * 1.15 + i * 2.4) * 0.18;
+      // Position & align ship cleanly along closed water spline tangent (+Z local bow)
+      s.curve.getPointAt(u, _shipPos);
+      s.curve.getTangentAt(u, _shipTan);
+      const bobY = 0.15 + Math.sin(elapsed * 1.15 + i * 2.4) * 0.18;
+      s.group.position.set(_shipPos.x, bobY, _shipPos.z);
+      s.group.rotation.y = Math.atan2(_shipTan.x, _shipTan.z);
       s.group.rotation.z = Math.sin(elapsed * 0.85 + i * 1.9) * 0.018;
-      s.wake.visible = moving;
+      s.group.rotation.x = -speedNorm * 0.012; // subtle bow lift at speed
+
+      // Dynamic velocity-scaled Kelvin V-wake & bow crest!
+      const wakeActive = speedNorm > 0.04;
+      s.wake.visible = wakeActive;
+      s.bowWake.visible = wakeActive;
+      if (wakeActive) {
+        s.wakeMat.opacity = 0.58 * speedNorm;
+        s.wake.scale.set(0.85 + 0.35 * speedNorm, 0.35 + 0.72 * speedNorm, 1);
+        s.wakeTex.offset.y = -elapsed * (0.28 + 0.55 * speedNorm);
+        s.bowWakeMat.opacity = 0.42 * speedNorm;
+        s.bowWake.scale.set(0.8 + 0.28 * speedNorm, 0.55 + 0.55 * speedNorm, 1);
+      }
+
       s.activeSlot.visible = shipSlotVisible;
       if (s.activeSlot.material !== shipSlotMat) s.activeSlot.material = shipSlotMat;
+    }
 
-      // Apply crane trolley, hoist cables, spreader & quay slot visibility
-      c.trolley.position.z = c.baseZ + tz;
-      c.cableL.scale.y = Math.max(0.5, drop);
-      c.cableR.scale.y = Math.max(0.5, drop);
-      c.cableL.position.y = -drop * 0.5;
-      c.cableR.position.y = -drop * 0.5;
-      c.spreader.position.y = -drop;
-      c.hangingCargo.visible = hangingVisible;
-      if (c.hangingCargo.material !== hangingMat) c.hangingCargo.material = hangingMat;
-      c.quayExportSlot.visible = quayExportVisible;
-      c.quayImportSlot.visible = quayImportVisible;
+    for (let ci = 0; ci < animatedCranes.length; ci++) {
+      const c = animatedCranes[ci];
+      const st = craneState[ci];
+      c.trolley.position.z = c.baseZ + st.tz;
+      c.cableL.scale.y = Math.max(0.5, st.drop);
+      c.cableR.scale.y = Math.max(0.5, st.drop);
+      c.cableL.position.y = -st.drop * 0.5;
+      c.cableR.position.y = -st.drop * 0.5;
+      c.spreader.position.y = -st.drop;
+      c.hangingCargo.visible = st.hangingVisible;
+      if (c.hangingCargo.material !== st.hangingMat) c.hangingCargo.material = st.hangingMat;
+      c.quayExportSlot.visible = st.quayExportVisible;
+      c.quayImportSlot.visible = st.quayImportVisible;
     }
   };
 

@@ -81,6 +81,39 @@ export const HARBOR_DECK_W = 118;
 export const HARBOR_DECK_D = 114;
 export const HARBOR_DECK_Y = 4.0;
 
+// Secondary West Harbor between North Tunnel and Quarry on the western coastal bay
+export const WEST_HARBOR_CENTER = {
+  x: -1336,
+  z: -412,
+  w: 68,
+  d: 62,
+  y: HARBOR_DECK_Y,
+  label: 'Westhafen',
+};
+
+// Northeast Forest Regional Airport (Flughafen) & flyable light aircraft start
+export const AIRPORT_CENTER = { x: 355, z: -745, y: 8.0, label: 'Flughafen' };
+export const AIRPORT_RUNWAY = {
+  x: 386,
+  zMin: -905,
+  zMax: -585,
+  width: 24,
+  y: AIRPORT_CENTER.y,
+};
+export const AIRPORT_APRON = {
+  minX: 288,
+  maxX: 374,
+  minZ: -815,
+  maxZ: -665,
+  y: AIRPORT_CENTER.y,
+};
+export const AIRPORT_PLANE_SPAWN = {
+  x: AIRPORT_RUNWAY.x,
+  y: AIRPORT_CENTER.y + 0.06,
+  z: -622,
+  heading: 0, // Facing North (-Z) straight down the runway
+};
+
 export const CITY_NS_ROADS = [
   { id: 'west_avenue', x: -162, width: 11.5 },
   { id: 'west_inner_st', x: -92, width: 11.0 },
@@ -319,6 +352,8 @@ const FLAT_PLATEAUS: PlateauRect[] = [
   { minX: -168, maxX: 152, minZ: -170, maxZ: 168, feather: 46, y: CITY_Y - 0.16 },
   // East Village + Lighthouse Street + Parking + Lighthouse Terrace (one unified flat coastal headland!)
   { minX: 676, maxX: 890, minZ: -134, maxZ: 132, feather: 42, y: VILLAGE_Y - 0.16 },
+  // Northeast Forest Airport runway, apron & terminal compound
+  { minX: 268, maxX: 432, minZ: -938, maxZ: -556, feather: 54, y: AIRPORT_CENTER.y - 0.16 },
 ];
 
 function plateauInfluence(x: number, z: number, p: PlateauRect): number {
@@ -345,7 +380,8 @@ function computeRawLandHeight(x: number, z: number): number {
   const farWestCoast = lobe(wx, wz, -1820, -180, 420, 440, -0.18);
   const nwTunnelRidge = lobe(wx, wz, -960, -500, 440, 360, 0.08);
   const northForestWest = lobe(wx, wz, -420, -680, 620, 420, -0.05);
-  const northForestEast = lobe(wx, wz, 165, -660, 520, 410, 0.06);
+  const northForestEast = lobe(wx, wz, 215, -690, 540, 420, 0.05);
+  const airportHeadland = lobe(wx, wz, 365, -750, 260, 310, 0.02);
   const northCoastCap = lobe(wx, wz, -110, -930, 720, 320, 0.04);
   const swForestSpur = lobe(wx, wz, -1380, 470, 360, 260, -0.10);
 
@@ -361,6 +397,7 @@ function computeRawLandHeight(x: number, z: number): number {
     nwTunnelRidge,
     northForestWest,
     northForestEast,
+    airportHeadland,
     northCoastCap,
     swForestSpur
   );
@@ -434,13 +471,13 @@ function computeRawLandHeight(x: number, z: number): number {
   h += (peakBump + ridgeWest) * smoothstep(0.22, 0.58, shaped);
   h = h * (1 - summitFlat * 0.94) + MOUNTAIN_PEAK.y * (summitFlat * 0.94);
 
-  // NEW: Tall Mountain Ridge directly OVER the North Tunnel (-890, -480)
-  const tRidgeDx = (x - (NORTH_TUNNEL.minX + NORTH_TUNNEL.maxX) * 0.5) / 1.08;
+  // Tall Mountain Ridge directly OVER the North Tunnel (-890, -480)
+  const tRidgeDx = (x - (NORTH_TUNNEL.minX + NORTH_TUNNEL.maxX) * 0.5) / 0.96;
   const tRidgeDz = (z - NORTH_TUNNEL.z) / 1.38;
   const tRidgeDist = Math.hypot(tRidgeDx, tRidgeDz);
   const tRidgeBump = Math.exp(-(tRidgeDist * tRidgeDist) / (155 * 155)) * 52.0;
-  // Slightly steeper cliff shoulders right above the portals so the tunnel looks genuinely bored into solid rock!
-  const portalShoulder = Math.exp(-(tRidgeDist * tRidgeDist) / (240 * 240)) * 14.0;
+  // Gentle rock shoulders framing the portals without a sheer cliff wall
+  const portalShoulder = Math.exp(-(tRidgeDist * tRidgeDist) / (240 * 240)) * 12.0;
   h += (tRidgeBump + portalShoulder) * smoothstep(0.2, 0.55, shaped);
 
   // NEW: Stepped Quarry Massif & Excavated Terraced Bowl (Steinbruch)
@@ -493,13 +530,15 @@ function computeRawLandHeight(x: number, z: number): number {
     }
   }
 
-  // Carve flat approach valleys directly in front of the two tunnel portals (West & East)
+  // Carve flat approach valleys with smooth side embankments directly up to both tunnel portals (West & East)
   const carvPortal = (px: number, pz: number, dirX: number) => {
     const ddx = x - px;
     const ddz = z - pz;
-    if (ddx * dirX > -2 && ddx * dirX < 135 && Math.abs(ddz) < 36) {
-      const aw = (1 - smoothstep(11, 36, Math.abs(ddz))) * (1 - smoothstep(45, 135, ddx * dirX));
-      const inner = smoothstep(-2, 10, ddx * dirX);
+    if (ddx * dirX > -4 && ddx * dirX < 140 && Math.abs(ddz) < 42) {
+      const aw =
+        (1 - smoothstep(10, 42, Math.abs(ddz))) *
+        (1 - smoothstep(48, 140, Math.max(0, ddx * dirX)));
+      const inner = smoothstep(-4, 0.5, ddx * dirX);
       h = h * (1 - aw * inner * 0.96) + (NORTH_TUNNEL.floorY - 0.25) * (aw * inner * 0.96);
     }
   };
@@ -513,10 +552,10 @@ function computeRawLandHeight(x: number, z: number): number {
   const neWoodFloor =
     smoothstep(290, 440, -z) *
     smoothstep(-1050, -720, x) *
-    (1 - smoothstep(270, 430, x)) *
+    (1 - smoothstep(420, 560, x)) *
     smoothstep(0.32, 0.56, shaped);
   if (neWoodFloor > 0 && bayCut < 0.2) {
-    h = Math.max(h, 6.2 + neWoodFloor * 1.3);
+    h = Math.max(h, 6.2 + neWoodFloor * 1.4);
   }
 
   if (bayCut < 0.25 && beachOpen < 0.2 && shaped > 0.42 && qDist > 120) {
@@ -673,38 +712,194 @@ class RoadSpatialIndex {
 }
 
 function extractCoastlines(rawHeight: (x: number, z: number) => number): Point2D[][] {
-  const sampleOutline = (
-    cx: number,
-    cz: number,
-    maxR: number,
-    steps: number,
-    filter?: (px: number, pz: number) => boolean
-  ): Point2D[] => {
-    const pts: Point2D[] = [];
-    for (let i = 0; i < steps; i++) {
-      const a = (i / steps) * Math.PI * 2;
-      const dx = Math.cos(a);
-      const dz = Math.sin(a);
-      let r = 0;
-      for (let d = maxR; d >= 10; d -= 16) {
-        const px = cx + dx * d;
-        const pz = cz + dz * d;
-        if (filter && !filter(px, pz)) continue;
-        if (rawHeight(px, pz) > 0.1) {
-          r = d;
+  const minX = -2450;
+  const maxX = 2120;
+  const minZ = -1360;
+  const maxZ = 820;
+  const step = 28;
+  const cols = Math.ceil((maxX - minX) / step);
+  const rows = Math.ceil((maxZ - minZ) / step);
+  const iso = 0.1;
+
+  const field = new Float32Array((cols + 1) * (rows + 1));
+  for (let r = 0; r <= rows; r++) {
+    const z = minZ + r * step;
+    for (let c = 0; c <= cols; c++) {
+      const x = minX + c * step;
+      field[r * (cols + 1) + c] = rawHeight(x, z);
+    }
+  }
+
+  interface Seg {
+    ax: number;
+    az: number;
+    bx: number;
+    bz: number;
+    aKey: string;
+    bKey: string;
+  }
+
+  const segs: Seg[] = [];
+  const adj = new Map<string, number[]>();
+
+  const interpEdge = (
+    x0: number,
+    z0: number,
+    v0: number,
+    x1: number,
+    z1: number,
+    v1: number
+  ): { x: number; z: number; key: string } => {
+    const denom = v1 - v0;
+    const t = Math.abs(denom) < 1e-5 ? 0.5 : clamp((iso - v0) / denom, 0.02, 0.98);
+    const x = x0 + (x1 - x0) * t;
+    const z = z0 + (z1 - z0) * t;
+    return { x, z, key: `${Math.round(x * 4)},${Math.round(z * 4)}` };
+  };
+
+  const addSeg = (p: { x: number; z: number; key: string }, q: { x: number; z: number; key: string }) => {
+    if (p.key === q.key) return;
+    const idx = segs.length;
+    segs.push({ ax: p.x, az: p.z, bx: q.x, bz: q.z, aKey: p.key, bKey: q.key });
+    let la = adj.get(p.key);
+    if (!la) {
+      la = [];
+      adj.set(p.key, la);
+    }
+    la.push(idx);
+    let lb = adj.get(q.key);
+    if (!lb) {
+      lb = [];
+      adj.set(q.key, lb);
+    }
+    lb.push(idx);
+  };
+
+  // Marching squares over grid cells: top-left(tl), top-right(tr), bottom-right(br), bottom-left(bl)
+  for (let r = 0; r < rows; r++) {
+    const z0 = minZ + r * step;
+    const z1 = z0 + step;
+    for (let c = 0; c < cols; c++) {
+      const x0 = minX + c * step;
+      const x1 = x0 + step;
+      const tl = field[r * (cols + 1) + c];
+      const tr = field[r * (cols + 1) + (c + 1)];
+      const br = field[(r + 1) * (cols + 1) + (c + 1)];
+      const bl = field[(r + 1) * (cols + 1) + c];
+
+      const mask =
+        (tl > iso ? 8 : 0) |
+        (tr > iso ? 4 : 0) |
+        (br > iso ? 2 : 0) |
+        (bl > iso ? 1 : 0);
+      if (mask === 0 || mask === 15) continue;
+
+      const top = () => interpEdge(x0, z0, tl, x1, z0, tr);
+      const right = () => interpEdge(x1, z0, tr, x1, z1, br);
+      const bottom = () => interpEdge(x0, z1, bl, x1, z1, br);
+      const left = () => interpEdge(x0, z0, tl, x0, z1, bl);
+
+      switch (mask) {
+        case 1:
+        case 14:
+          addSeg(left(), bottom());
+          break;
+        case 2:
+        case 13:
+          addSeg(bottom(), right());
+          break;
+        case 3:
+        case 12:
+          addSeg(left(), right());
+          break;
+        case 4:
+        case 11:
+          addSeg(top(), right());
+          break;
+        case 5: {
+          const center = (tl + tr + br + bl) * 0.25;
+          if (center > iso) {
+            addSeg(left(), top());
+            addSeg(bottom(), right());
+          } else {
+            addSeg(left(), bottom());
+            addSeg(top(), right());
+          }
+          break;
+        }
+        case 6:
+        case 9:
+          addSeg(top(), bottom());
+          break;
+        case 7:
+        case 8:
+          addSeg(left(), top());
+          break;
+        case 10: {
+          const center = (tl + tr + br + bl) * 0.25;
+          if (center > iso) {
+            addSeg(top(), right());
+            addSeg(left(), bottom());
+          } else {
+            addSeg(left(), top());
+            addSeg(bottom(), right());
+          }
           break;
         }
       }
-      pts.push({ x: cx + dx * r, z: cz + dz * r });
     }
-    return pts;
-  };
+  }
 
-  return [
-    sampleOutline(-760, -240, 1520, 120, (px) => px < 350),
-    sampleOutline(725, -14, 320, 56, (px) => px > 488),
-    sampleOutline(1680, -280, 380, 44, (px) => px > 1180),
-  ];
+  const used = new Uint8Array(segs.length);
+  const loops: Point2D[][] = [];
+
+  for (let i = 0; i < segs.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const first = segs[i];
+    const poly: Point2D[] = [
+      { x: first.ax, z: first.az },
+      { x: first.bx, z: first.bz },
+    ];
+    let currKey = first.bKey;
+    const startKey = first.aKey;
+
+    for (let guard = 0; guard < segs.length; guard++) {
+      if (currKey === startKey) break;
+      const list = adj.get(currKey);
+      if (!list) break;
+      let nextIdx = -1;
+      for (const candidate of list) {
+        if (!used[candidate]) {
+          nextIdx = candidate;
+          break;
+        }
+      }
+      if (nextIdx === -1) break;
+      used[nextIdx] = 1;
+      const seg = segs[nextIdx];
+      if (seg.aKey === currKey) {
+        poly.push({ x: seg.bx, z: seg.bz });
+        currKey = seg.bKey;
+      } else {
+        poly.push({ x: seg.ax, z: seg.az });
+        currKey = seg.aKey;
+      }
+    }
+
+    if (poly.length >= 6) {
+      // Decimate near-collinear points lightly for fast canvas rendering while preserving organic coves
+      const simplified: Point2D[] = [];
+      for (let p = 0; p < poly.length; p++) {
+        if (p % 2 === 0 || poly.length < 36) {
+          simplified.push(poly[p]);
+        }
+      }
+      if (simplified.length >= 5) loops.push(simplified);
+    }
+  }
+
+  return loops;
 }
 
 export function createIslandModel(): IslandModel {
@@ -988,7 +1183,7 @@ export function createIslandModel(): IslandModel {
   const forestLoopRoad = sampleRoadSpline(
     'forest_loop',
     'forest',
-    4.8,
+    5.2,
     false,
     [
       { x: NORTH_TUNNEL.maxX, z: NORTH_TUNNEL.z, y: NORTH_TUNNEL.floorY },
@@ -999,11 +1194,10 @@ export function createIslandModel(): IslandModel {
       { x: -245, z: -805, y: 7.6 },
       { x: FOREST_CLEARING.x, z: FOREST_CLEARING.z, y: 7.4 },
       { x: 15, z: -845, y: 7.8 },
-      { x: 185, z: -765, y: 7.6 },
-      { x: 265, z: -625, y: 7.0 },
-      { x: 205, z: -480, y: 6.4 },
-      { x: 105, z: -365, y: 5.6 },
-      { x: 64, z: -260, y: 4.9 },
+      { x: 155, z: -755, y: 7.8 },
+      { x: 172, z: -585, y: 7.4 },
+      { x: 122, z: -420, y: 6.2 },
+      { x: 76, z: -270, y: 5.1 },
       { x: 64, z: -171.7, y: CITY_Y },
     ],
     6.5
@@ -1027,6 +1221,41 @@ export function createIslandModel(): IslandModel {
     6.5
   );
 
+  // Paved two-lane Airport Avenue connecting East Avenue / North Boulevard cleanly up to the Northeast Forest Airport
+  const airportRoad = sampleRoadSpline(
+    'airport_road',
+    'city',
+    10.4,
+    false,
+    [
+      { x: 144, z: -171.7, y: CITY_Y },
+      { x: 144, z: -210, y: CITY_Y + 0.1 },
+      { x: 178, z: -325, y: 5.8 },
+      { x: 222, z: -465, y: 7.0 },
+      { x: 256, z: -600, y: 7.6 },
+      { x: 268, z: -700, y: AIRPORT_CENTER.y },
+      { x: 274, z: -745, y: AIRPORT_CENTER.y },
+      { x: 282, z: -745, y: AIRPORT_CENTER.y },
+    ],
+    6.0
+  );
+
+  // Paved/gravel access spur branching off quarry_gravel down to the West Harbor quay (Westhafen)
+  const westHarborRoad = sampleRoadSpline(
+    'west_harbor_road',
+    'gravel',
+    9.4,
+    false,
+    [
+      { x: -1219.8, z: -376.8, y: 10.0 },
+      { x: -1242, z: -392, y: 8.4 },
+      { x: -1272, z: -404, y: 5.8 },
+      { x: -1302, z: -410, y: WEST_HARBOR_CENTER.y },
+      { x: WEST_HARBOR_CENTER.x + WEST_HARBOR_CENTER.w * 0.5 - 6, z: WEST_HARBOR_CENTER.z, y: WEST_HARBOR_CENTER.y },
+    ],
+    5.5
+  );
+
   const roads: RoadDefinition[] = [
     mainHighway,
     roundaboutRoad,
@@ -1048,6 +1277,8 @@ export function createIslandModel(): IslandModel {
     northTunnelRoad,
     forestLoopRoad,
     forestSpurRoad,
+    airportRoad,
+    westHarborRoad,
   ];
 
   // --- 6. Flared Intersections, Smart Crosswalks & Right-Lane Stop Lines ---
@@ -1165,6 +1396,7 @@ export function createIslandModel(): IslandModel {
   addCityTee('n_harbor', -20, -164, 1, 0, 15.5, 0, 1, 12.5, true, 'yield');
   addCityTee('n_east_in', 64, -164, 1, 0, 15.5, 0, 1, 11.0, true, 'yield');
   addCityTee('n_east_ave', 144, -164, 1, 0, 15.5, 0, 1, 11.5, false, 'stop');
+  addCityTee('n_airport_entry', 144, -164, 1, 0, 15.5, 0, -1, 10.4, false, 'yield', 6.0);
 
   // West & East Avenue inner T-junctions
   addCityTee('w_north_x', -162, -84, 0, 1, 11.5, 1, 0, 11.0, true, null);
@@ -1311,6 +1543,18 @@ export function createIslandModel(): IslandModel {
         const s = roads[c.roadIdx].samples[c.sampleIdx];
         // Never carve/flatten the mountain ridge above the tunnel or beneath bridges!
         if (s.isBridge || s.kind === 'tunnel') continue;
+        // Do not let approach roads flatten the mountain ridge inside the tunnel footprint!
+        let tunnelApproachFade = 1;
+        if (
+          (s.kind === 'gravel' || s.kind === 'forest') &&
+          Math.abs(z - NORTH_TUNNEL.z) < 52 &&
+          x > NORTH_TUNNEL.minX - 2 &&
+          x < NORTH_TUNNEL.maxX + 2
+        ) {
+          const edgeDist = Math.min(x - (NORTH_TUNNEL.minX - 2), NORTH_TUNNEL.maxX + 2 - x);
+          tunnelApproachFade = 1 - smoothstep(0, 6, edgeDist);
+          if (tunnelApproachFade <= 0.001) continue;
+        }
         const dist = Math.hypot(x - s.x, z - s.z);
         const innerR =
           s.kind === 'gravel'
@@ -1325,7 +1569,7 @@ export function createIslandModel(): IslandModel {
               ? s.width * 0.5 + 16.0
               : s.width * 0.5 + 20.0;
         if (dist < outerR) {
-          const w = 1 - smoothstep(innerR, outerR, dist);
+          const w = (1 - smoothstep(innerR, outerR, dist)) * tunnelApproachFade;
           const effectiveW = s.kind === 'mountain' || s.kind === 'gravel' || s.kind === 'forest' ? w : Math.max(w, plateauW);
           if (
             effectiveW > bestWeight &&
@@ -1433,6 +1677,50 @@ export function createIslandModel(): IslandModel {
         isBridge: false,
         distFromCenter: 0,
         roadHalfW: HARBOR_DECK_W * 0.5,
+        roadSample: null,
+      };
+    }
+
+    // 1b. Solid drivable West Harbor concrete deck (Westhafen)
+    if (
+      Math.abs(x - WEST_HARBOR_CENTER.x) <= WEST_HARBOR_CENTER.w * 0.5 + 0.5 &&
+      Math.abs(z - WEST_HARBOR_CENTER.z) <= WEST_HARBOR_CENTER.d * 0.5 + 0.5
+    ) {
+      return {
+        y: WEST_HARBOR_CENTER.y + 0.05,
+        nx: 0,
+        ny: 1,
+        nz: 0,
+        onRoad: true,
+        roadKind: 'city',
+        isBridge: false,
+        distFromCenter: 0,
+        roadHalfW: WEST_HARBOR_CENTER.w * 0.5,
+        roadSample: null,
+      };
+    }
+
+    // 1c. Solid flat Northeast Forest Airport runway, taxiways & apron
+    const onRunway =
+      Math.abs(x - AIRPORT_RUNWAY.x) <= AIRPORT_RUNWAY.width * 0.5 + 1.5 &&
+      z >= AIRPORT_RUNWAY.zMin - 8 &&
+      z <= AIRPORT_RUNWAY.zMax + 8;
+    const onApron =
+      x >= AIRPORT_APRON.minX - 18 &&
+      x <= AIRPORT_APRON.maxX + 18 &&
+      z >= AIRPORT_APRON.minZ - 32 &&
+      z <= AIRPORT_APRON.maxZ + 22;
+    if (onRunway || onApron) {
+      return {
+        y: AIRPORT_CENTER.y + 0.06,
+        nx: 0,
+        ny: 1,
+        nz: 0,
+        onRoad: true,
+        roadKind: 'city',
+        isBridge: false,
+        distFromCenter: onRunway ? Math.abs(x - AIRPORT_RUNWAY.x) : 0,
+        roadHalfW: onRunway ? AIRPORT_RUNWAY.width * 0.5 : 42,
         roadSample: null,
       };
     }

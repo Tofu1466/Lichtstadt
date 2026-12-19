@@ -444,6 +444,23 @@ function buildUmbrellaAndLounger(
   return g;
 }
 
+function createYachtBowGeo(beam: number, height: number, bowLen: number): THREE.BufferGeometry {
+  const hw = beam * 0.5;
+  const shape = new THREE.Shape();
+  shape.moveTo(-hw, 0);
+  shape.quadraticCurveTo(-hw * 0.62, bowLen * 0.58, 0, bowLen);
+  shape.quadraticCurveTo(hw * 0.62, bowLen * 0.58, hw, 0);
+  shape.closePath();
+
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false });
+  // Extrude is in XY (Y forward -> bowLen) with depth along +Z -> rotateX(PI/2) maps +Y to +Z; rotateY(PI) points prow cleanly to -Z
+  geo.rotateX(Math.PI / 2);
+  geo.translate(0, height * 0.5, 0);
+  geo.rotateY(Math.PI);
+  geo.computeVertexNormals();
+  return geo;
+}
+
 function buildYacht(
   trackGeo: <T extends THREE.BufferGeometry>(g: T) => T,
   whiteMat: THREE.Material,
@@ -458,13 +475,15 @@ function buildYacht(
   hull.receiveShadow = true;
   g.add(hull);
 
-  const bow = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(2.96, 4.2, 4)), whiteMat);
-  bow.rotation.x = -Math.PI / 2;
-  bow.rotation.y = Math.PI / 4;
-  bow.scale.set(1, 1, 0.56);
-  bow.position.set(0, 0.55, -7.8);
+  const bow = new THREE.Mesh(trackGeo(createYachtBowGeo(4.2, 1.65, 4.4)), whiteMat);
+  bow.position.set(0, 0.55, -5.7);
   bow.castShadow = true;
+  bow.receiveShadow = true;
   g.add(bow);
+
+  const bowStripe = new THREE.Mesh(trackGeo(createYachtBowGeo(4.28, 0.28, 4.46)), stripeMat);
+  bowStripe.position.set(0, 0.22, -5.7);
+  g.add(bowStripe);
 
   const stripe = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.28, 0.28, 11.5)), stripeMat);
   stripe.position.set(0, 0.22, 0);
@@ -729,14 +748,27 @@ export function buildBeachArea(
     new THREE.MeshStandardMaterial({ color: 0x2c343d, roughness: 0.45, metalness: 0.65 })
   );
 
-  // Compute pier anchor first so the boardwalk outer skirt opens cleanly at the pier mouth
-  const pierMidIdx = Math.floor(nLen * 0.48);
+  // Anchor pier squarely at the straightest central beach apex (x ≈ -512, perpendicular to shoreline)
+  let pierMidIdx = Math.floor(nLen * 0.42);
+  let bestApexDist = Infinity;
+  for (let i = Math.floor(nLen * 0.25); i <= Math.floor(nLen * 0.65); i++) {
+    const d = Math.abs(strip[i].x - -512);
+    if (d < bestApexDist) {
+      bestApexDist = d;
+      pierMidIdx = i;
+    }
+  }
+  const sPrev = strip[Math.max(0, pierMidIdx - 1)];
+  const sNext = strip[Math.min(nLen - 1, pierMidIdx + 1)];
+  const chordTx = sNext.x - sPrev.x;
+  const chordTz = sNext.z - sPrev.z;
+  const chordLen = Math.hypot(chordTx, chordTz) || 1;
   const pierAnchor = sampleBeachWorld(pierMidIdx, 16.6);
-  const pierY = pierAnchor.roadY + 0.052;
+  const pierY = pierAnchor.roadY + 0.065;
   const pierLen = 78;
   const pierHalfW = 3.9;
-  const pierDirX = pierAnchor.ox;
-  const pierDirZ = pierAnchor.oz;
+  const pierDirX = -chordTz / chordLen;
+  const pierDirZ = chordTx / chordLen;
   const pierYaw = Math.atan2(pierDirX, pierDirZ);
 
   const bwStartIdx = Math.max(1, Math.floor(nLen * 0.14));
@@ -811,7 +843,7 @@ export function buildBeachArea(
   const pierMat = trackMat(
     new THREE.MeshStandardMaterial({ map: pierTex, roughness: 0.85, metalness: 0.02 })
   );
-  const pierStartZ = -1.8; // overlaps curved boardwalk apron cleanly with zero seam
+  const pierStartZ = -1.2; // overlaps curved boardwalk apron cleanly with zero seam or z-fighting
   const pierFullLen = pierLen - pierStartZ;
   const pierDeck = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(pierHalfW * 2, 0.34, pierFullLen)),
@@ -987,6 +1019,11 @@ export function buildBeachArea(
   ];
   umbrellaSpots.forEach((spot, idx) => {
     const pt = sampleBeachWorld(spot.i, spot.d);
+    const pdx = pt.x - pierAnchor.x;
+    const pdz = pt.z - pierAnchor.z;
+    const pAlong = pdx * pierDirX + pdz * pierDirZ;
+    const pSide = Math.abs(-pdx * pierDirZ + pdz * pierDirX);
+    if (pAlong > -4 && pAlong < pierLen + 10 && pSide < pierHalfW + 5.5) return;
     const col = umbrellaPalette[idx % umbrellaPalette.length];
     const towelCol = umbrellaPalette[(idx + 2) % umbrellaPalette.length];
     const uGroup = buildUmbrellaAndLounger(
@@ -1141,15 +1178,15 @@ export function buildBeachArea(
   );
 
   // --- 10. Fast Surface Height Lookup (for car & walking player on sand, boardwalk, pier!) ---
-  const pierCos = Math.cos(-pierYaw);
-  const pierSin = Math.sin(-pierYaw);
+  const pierCos = Math.cos(pierYaw);
+  const pierSin = Math.sin(pierYaw);
   const getSurfaceY = (x: number, z: number): number | null => {
     // 1. Check wooden pier first (elevated above water & sand)
     const rpx = x - pierAnchor.x;
     const rpz = z - pierAnchor.z;
     const plx = rpx * pierCos - rpz * pierSin;
     const plz = rpx * pierSin + rpz * pierCos;
-    if (plz >= -1.8 && plz <= pierLen + pierEndD && Math.abs(plx) <= pierHalfW + 0.2) {
+    if (plz >= -1.2 && plz <= pierLen + pierEndD && Math.abs(plx) <= pierHalfW + 0.2) {
       return pierY;
     }
     if (

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { CityTextureAtlas } from './textures';
 
-export type VehicleArchetype = 'sedan' | 'coupe' | 'suv' | 'van' | 'compact' | 'tractor';
+export type VehicleArchetype = 'sedan' | 'coupe' | 'suv' | 'van' | 'compact' | 'tractor' | 'truck';
 
 export interface VehicleLightRefs {
   hlMat: THREE.MeshBasicMaterial;
@@ -181,7 +181,7 @@ interface CarDims {
   wheelZRear: number;
 }
 
-const CAR_DIMS: Record<Exclude<VehicleArchetype, 'tractor'>, CarDims> = {
+const CAR_DIMS: Record<Exclude<VehicleArchetype, 'tractor' | 'truck'>, CarDims> = {
   sedan: {
     bodyW: 1.9,
     bodyH: 0.66,
@@ -260,7 +260,7 @@ const CAR_DIMS: Record<Exclude<VehicleArchetype, 'tractor'>, CarDims> = {
 };
 
 export function buildNpcCarModel(
-  archetype: Exclude<VehicleArchetype, 'tractor'>,
+  archetype: Exclude<VehicleArchetype, 'tractor' | 'truck'>,
   paintHex: number,
   shared: SharedTrafficAssets,
   lightsInitiallyOn: boolean,
@@ -773,5 +773,260 @@ export function buildTractorModel(
     halfLength: 2.15,
     halfWidth: 1.15,
     wheelRadius: 0.7,
+  };
+}
+
+/**
+ * European Cab-Over Cargo LKW (7.4m long, 3 axles / 6 wheels, tall painted cab,
+ * insulated box container with livery stripe, amber cab roof markers, and headlights).
+ */
+export function buildTruckModel(
+  cabColorHex: number,
+  shared: SharedTrafficAssets,
+  lightsInitiallyOn: boolean,
+  trackGeo: <T extends THREE.BufferGeometry>(g: T) => T,
+  trackMat: <T extends THREE.Material>(m: T) => T
+): BuiltVehicleModel {
+  const group = new THREE.Group();
+  const wheels: THREE.Object3D[] = [];
+  const frontSteerPivots: THREE.Group[] = [];
+
+  const cabMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: cabColorHex,
+      roughness: 0.32,
+      metalness: 0.55,
+    })
+  );
+  const cargoBoxMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xe6ebf0,
+      roughness: 0.58,
+      metalness: 0.14,
+    })
+  );
+  const stripeMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: cabColorHex,
+      roughness: 0.42,
+      metalness: 0.38,
+    })
+  );
+
+  const hlMat = trackMat(new THREE.MeshBasicMaterial({ color: lightsInitiallyOn ? 0xfff3d1 : 0x8a929e }));
+  const tlMat = trackMat(new THREE.MeshBasicMaterial({ color: lightsInitiallyOn ? 0xb52424 : 0x5c1818 }));
+  const blinkerLeftMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x3f2a08 }));
+  const blinkerRightMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x3f2a08 }));
+  const markerMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xffb320 }));
+
+  // 1. Heavy steel chassis frame rails & bumpers
+  const chassis = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.76, 0.34, 7.05)),
+    shared.tractorChassisMat
+  );
+  chassis.position.set(0, 0.64, 0.05);
+  chassis.castShadow = true;
+  group.add(chassis);
+
+  const frontBumper = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(2.34, 0.42, 0.32)),
+    shared.darkTrimMat
+  );
+  frontBumper.position.set(0, 0.64, -3.52);
+  group.add(frontBumper);
+
+  const rearBar = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(2.26, 0.24, 0.2)),
+    shared.darkTrimMat
+  );
+  rearBar.position.set(0, 0.56, 3.62);
+  group.add(rearBar);
+
+  // Side fuel tanks / toolboxes tucked cleanly between front & rear axles
+  for (const sx of [-0.94, 0.94]) {
+    const tank = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.38, 0.44, 1.45)),
+      shared.chromeMat
+    );
+    tank.position.set(sx, 0.66, -0.35);
+    group.add(tank);
+  }
+
+  // 2. Forward Cab-Over Driver Cabin
+  const cabBody = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(2.32, 2.15, 1.95)),
+    cabMat
+  );
+  cabBody.position.set(0, 1.85, -2.55);
+  cabBody.castShadow = true;
+  cabBody.receiveShadow = true;
+  group.add(cabBody);
+
+  // Aerodynamic roof spoiler fairing tapering toward cargo box
+  const fairing = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(2.22, 0.58, 1.45)),
+    cabMat
+  );
+  fairing.position.set(0, 3.16, -2.25);
+  fairing.rotation.x = -0.2;
+  fairing.castShadow = true;
+  group.add(fairing);
+
+  // Panoramic windshield + cab side windows
+  const windshield = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(2.12, 0.92, 0.08)),
+    shared.glassMat
+  );
+  windshield.position.set(0, 2.32, -3.51);
+  group.add(windshield);
+
+  for (const sx of [-1.14, 1.14]) {
+    const sideWin = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.08, 0.78, 1.25)),
+      shared.glassMat
+    );
+    sideWin.position.set(sx, 2.32, -2.62);
+    group.add(sideWin);
+
+    // Tall wing mirror arm
+    const mirror = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.14, 0.44, 0.16)),
+      shared.darkTrimMat
+    );
+    mirror.position.set(sx * 1.12, 2.25, -3.28);
+    group.add(mirror);
+  }
+
+  // Front radiator grille + sun visor
+  const grille = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.64, 0.68, 0.08)),
+    shared.darkTrimMat
+  );
+  grille.position.set(0, 1.32, -3.52);
+  group.add(grille);
+
+  const visor = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(2.28, 0.14, 0.3)),
+    shared.darkTrimMat
+  );
+  visor.position.set(0, 2.94, -3.6);
+  group.add(visor);
+
+  for (const mx of [-0.72, 0, 0.72]) {
+    const mk = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.16, 0.1, 0.1)), markerMat);
+    mk.position.set(mx, 3.04, -3.48);
+    group.add(mk);
+  }
+
+  // 3. Insulated Cargo Box Body + Livery Band + Roll-up Rear Door
+  const boxLen = 4.92;
+  const boxW = 2.42;
+  const boxH = 2.52;
+  const boxZ = 1.12;
+  const cargoBox = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(boxW, boxH, boxLen)),
+    cargoBoxMat
+  );
+  cargoBox.position.set(0, 2.1, boxZ);
+  cargoBox.castShadow = true;
+  cargoBox.receiveShadow = true;
+  group.add(cargoBox);
+
+  const liveryStripe = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(boxW + 0.04, 0.46, boxLen - 0.12)),
+    stripeMat
+  );
+  liveryStripe.position.set(0, 2.08, boxZ);
+  group.add(liveryStripe);
+
+  const rearDoor = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(boxW - 0.24, boxH - 0.24, 0.08)),
+    shared.rimMat
+  );
+  rearDoor.position.set(0, 2.1, boxZ + boxLen * 0.5 + 0.02);
+  group.add(rearDoor);
+
+  // 4. Heavy Duty Wheels (1 Steerable Front Axle + Tandem Dual-Rear Axles)
+  const wheelR = 0.5;
+  const tireGeo = trackGeo(new THREE.CylinderGeometry(wheelR, wheelR, 0.34, 16));
+  tireGeo.rotateZ(Math.PI / 2);
+  const rimGeo = trackGeo(new THREE.CylinderGeometry(0.28, 0.28, 0.36, 10));
+  rimGeo.rotateZ(Math.PI / 2);
+
+  for (const sx of [-1.06, 1.06]) {
+    const pivot = new THREE.Group();
+    pivot.position.set(sx, wheelR, -2.55);
+    const roller = new THREE.Group();
+    roller.add(new THREE.Mesh(tireGeo, shared.tireMat));
+    roller.add(new THREE.Mesh(rimGeo, shared.rimMat));
+    pivot.add(roller);
+    group.add(pivot);
+    wheels.push(roller);
+    frontSteerPivots.push(pivot);
+  }
+
+  for (const rz of [1.28, 2.48]) {
+    for (const sx of [-1.04, 1.04]) {
+      const roller = new THREE.Group();
+      roller.position.set(sx, wheelR, rz);
+      roller.add(new THREE.Mesh(tireGeo, shared.tireMat));
+      roller.add(new THREE.Mesh(rimGeo, shared.rimMat));
+      group.add(roller);
+      wheels.push(roller);
+    }
+  }
+
+  // 5. Headlights, Taillights, Amber Blinkers & Ground Pools
+  const hlGeo = trackGeo(new THREE.BoxGeometry(0.32, 0.16, 0.08));
+  const tlGeo = trackGeo(new THREE.BoxGeometry(0.34, 0.14, 0.08));
+  const blGeo = trackGeo(new THREE.BoxGeometry(0.18, 0.14, 0.12));
+
+  for (const sx of [-0.88, 0.88]) {
+    const hl = new THREE.Mesh(hlGeo, hlMat);
+    hl.position.set(sx, 0.68, -3.66);
+    group.add(hl);
+
+    const tl = new THREE.Mesh(tlGeo, tlMat);
+    tl.position.set(sx, 0.62, 3.68);
+    group.add(tl);
+  }
+  for (const zPos of [-3.6, 3.64]) {
+    const blL = new THREE.Mesh(blGeo, blinkerLeftMat);
+    blL.position.set(-1.08, 0.68, zPos);
+    const blR = new THREE.Mesh(blGeo, blinkerRightMat);
+    blR.position.set(1.08, 0.68, zPos);
+    group.add(blL, blR);
+  }
+
+  const hlPool = new THREE.Mesh(
+    trackGeo(new THREE.PlaneGeometry(9.6, 13.5)),
+    shared.hlPoolMat
+  );
+  hlPool.rotation.x = -Math.PI / 2;
+  hlPool.position.set(0, 0.05, -9.8);
+  group.add(hlPool);
+
+  const shadow = new THREE.Mesh(
+    trackGeo(new THREE.PlaneGeometry(3.4, 8.2)),
+    shared.shadowMat
+  );
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.set(0, 0.03, 0.05);
+  group.add(shadow);
+
+  return {
+    group,
+    wheels,
+    frontSteerPivots,
+    lights: {
+      hlMat,
+      tlMat,
+      blinkerLeftMat,
+      blinkerRightMat,
+      hlPool,
+    },
+    halfLength: 3.6,
+    halfWidth: 1.22,
+    wheelRadius: wheelR,
   };
 }

@@ -1,4 +1,5 @@
 import {
+  AIRPORT_CENTER,
   CITY_Y,
   IslandModel,
   LIGHTHOUSE_PARKING,
@@ -44,6 +45,7 @@ export type EdgeKind =
   | 'roundabout'
   | 'village'
   | 'lighthouse'
+  | 'airport'
   | 'turn'
   | 'lot_turn';
 
@@ -657,11 +659,115 @@ export function buildTrafficNetwork(island: IslandModel): TrafficNetwork {
   const entryEdge = edges.get(lotEntryEdgeId);
   if (entryEdge) entryEdge.isLotEntry = true;
 
+  // --- 3b. Northeast Forest Airport Road (c_144_-164 <-> Terminal Forecourt) ---
+  const airportRoadDef = island.roads.find((r) => r.id === 'airport_road');
+  const airportInEdgeId = 'ap_c_144_-164__ap_forecourt';
+  const airportOutEdgeId = 'ap_ap_forecourt__c_144_-164';
+  if (airportRoadDef && airportRoadDef.samples.length > 4) {
+    const trimStartDist = hwW * 0.5 + 3.2; // 10.95m North of (144, -164)
+    const apLo = 2.55;
+    const rawCenter = airportRoadDef.samples.filter(
+      (sp) => Math.hypot(sp.x - 144, sp.z - -164) >= trimStartDist
+    );
+    if (rawCenter.length >= 2) {
+      const fwdPts = rawCenter.map((sp) => ({
+        x: sp.x + sp.rx * apLo,
+        y: sp.y + 0.05,
+        z: sp.z + sp.rz * apLo,
+      }));
+      const revPts = rawCenter
+        .slice()
+        .reverse()
+        .map((sp) => ({
+          x: sp.x - sp.rx * apLo,
+          y: sp.y + 0.05,
+          z: sp.z - sp.rz * apLo,
+        }));
+      const fwdGeom = finalizeSamples(fwdPts);
+      const revGeom = finalizeSamples(revPts);
+
+      // Smooth C1 forecourt turnaround loop directly in front of Terminal West canopy
+      const endIn = fwdGeom.samples[fwdGeom.samples.length - 1];
+      const startOut = revGeom.samples[0];
+      const midZ = (endIn.z + startOut.z) * 0.5;
+      const halfSpanZ = Math.max(1.8, (endIn.z - startOut.z) * 0.5);
+      const loopRx = 11.0;
+      const turnPts: Array<{ x: number; y: number; z: number }> = [];
+      const steps = 16;
+      for (let i = 0; i <= steps; i++) {
+        const f = i / steps;
+        const a = Math.PI * 0.5 - f * Math.PI;
+        turnPts.push({
+          x: endIn.x + Math.cos(a) * loopRx,
+          y: AIRPORT_CENTER.y + 0.05,
+          z: midZ + Math.sin(a) * halfSpanZ,
+        });
+      }
+      const turnGeom = finalizeSamples(turnPts);
+      const apTurnId = 'ap_forecourt_loop';
+
+      registerEdge({
+        id: airportInEdgeId,
+        fromNode: 'c_144_-164',
+        toNode: 'ap_forecourt',
+        kind: 'airport',
+        samples: fwdGeom.samples,
+        length: fwdGeom.length,
+        speedLimit: 15.0,
+        width: 10.4,
+        laneOffset: apLo,
+        canOvertake: false,
+        isHighwayLoop: false,
+        oppositeEdgeId: airportOutEdgeId,
+        signalStop: null,
+        outgoing: [{ edgeId: apTurnId, turn: 'left', weight: 1 }],
+      });
+
+      registerEdge({
+        id: apTurnId,
+        fromNode: 'ap_forecourt',
+        toNode: 'ap_forecourt',
+        kind: 'turn',
+        samples: turnGeom.samples,
+        length: turnGeom.length,
+        speedLimit: 6.8,
+        width: 10.4,
+        laneOffset: 0,
+        canOvertake: false,
+        isHighwayLoop: false,
+        oppositeEdgeId: null,
+        signalStop: null,
+        outgoing: [{ edgeId: airportOutEdgeId, turn: 'straight', weight: 1 }],
+      });
+
+      registerEdge({
+        id: airportOutEdgeId,
+        fromNode: 'ap_forecourt',
+        toNode: 'c_144_-164',
+        kind: 'airport',
+        samples: revGeom.samples,
+        length: revGeom.length,
+        speedLimit: 15.0,
+        width: 10.4,
+        laneOffset: apLo,
+        canOvertake: false,
+        isHighwayLoop: false,
+        oppositeEdgeId: airportInEdgeId,
+        signalStop: null,
+        outgoing: [],
+      });
+    }
+  }
+
   // --- 4. Connect All Regular Intersections & T-Junctions with Smooth Quadratic Bézier Curves ---
   const regularNodes = new Set<string>();
   for (const e of edgeList) {
-    if (!e.fromNode.startsWith('rb_') && e.fromNode !== 'lh_lot') regularNodes.add(e.fromNode);
-    if (!e.toNode.startsWith('rb_') && e.toNode !== 'lh_lot') regularNodes.add(e.toNode);
+    if (!e.fromNode.startsWith('rb_') && e.fromNode !== 'lh_lot' && e.fromNode !== 'ap_forecourt') {
+      regularNodes.add(e.fromNode);
+    }
+    if (!e.toNode.startsWith('rb_') && e.toNode !== 'lh_lot' && e.toNode !== 'ap_forecourt') {
+      regularNodes.add(e.toNode);
+    }
   }
 
   for (const nodeId of regularNodes) {
@@ -713,6 +819,7 @@ export function buildTrafficNetwork(island: IslandModel): TrafficNetwork {
         let weight = 1.0;
         if (isHwThrough) weight = 4.2;
         else if (outE.id === lotEntryEdgeId) weight = 2.6; // invite plenty of cars into the village parking lot!
+        else if (outE.id === airportInEdgeId) weight = 1.4;
         else if (inE.kind === 'village' && outE.kind === 'village') weight = 2.2;
         else if (inE.kind === 'city' && outE.kind === 'city' && turn === 'straight') weight = 2.4;
         else if (inE.kind === 'highway' && outE.kind === 'village') weight = 1.8;

@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { createSeededRandom, randRange } from './random';
 import {
+  AIRPORT_APRON,
+  AIRPORT_RUNWAY,
   FOREST_CLEARING,
   HARBOR_PIER_CENTER,
   IslandModel,
@@ -12,6 +14,7 @@ import {
   ROUNDABOUT_OUTER_R,
   TERRAIN_CHUNK_SIZE,
   WATER_LEVEL,
+  WEST_HARBOR_CENTER,
 } from './islandTerrain';
 import { CityTextureAtlas } from './textures';
 import { CityCollider, LightingMood } from './types';
@@ -564,6 +567,22 @@ export function buildIslandNature(
     if (Math.hypot(x - LIGHTHOUSE_POS.x, z - LIGHTHOUSE_POS.z) < 24) return false;
     // Keep expanded harbor pier clear
     if (Math.abs(x - HARBOR_PIER_CENTER.x) < 66 && z > 164 && z < 300) return false;
+    // Keep West Harbor quay & bay shoreline clear
+    if (
+      Math.abs(x - WEST_HARBOR_CENTER.x) < WEST_HARBOR_CENTER.w * 0.5 + 14 &&
+      Math.abs(z - WEST_HARBOR_CENTER.z) < WEST_HARBOR_CENTER.d * 0.5 + 14
+    ) {
+      return false;
+    }
+    // Keep Northeast Forest Airport runway, overrun approaches, apron & buildings clear
+    if (
+      x > AIRPORT_APRON.minX - 24 &&
+      x < AIRPORT_RUNWAY.x + AIRPORT_RUNWAY.width * 0.5 + 24 &&
+      z > AIRPORT_RUNWAY.zMin - 48 &&
+      z < AIRPORT_RUNWAY.zMax + 48
+    ) {
+      return false;
+    }
     // Keep Steinbruch quarry pit, terraced haul yard & approaches clear
     if (Math.hypot(x - QUARRY_CENTER.x, z - QUARRY_CENTER.z) < QUARRY_CENTER.radius * 0.82) return false;
     // Keep forest timber clearing & shelter hut open

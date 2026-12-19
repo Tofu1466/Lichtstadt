@@ -5,6 +5,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { EngineAudio, NpcAudioSource, SpatialAudioEnvironment } from './audio';
+import { createPlayerPlane, PlayerPlane } from './airplaneBuilder';
 import { BenchSpot } from './beachBuilder';
 import { createPlayerCar, PlayerCar } from './carBuilder';
 import {
@@ -15,6 +16,7 @@ import {
 } from './characters';
 import { GeneratedWorld, generateIslandWorld } from './cityGenerator';
 import {
+  AIRPORT_PLANE_SPAWN,
   HARBOR_PIER_CENTER,
   LIGHTHOUSE_POS,
   ROUNDABOUT_CENTER,
@@ -222,9 +224,10 @@ export class CityDriveEngine {
   private waterResetSeq = 0;
   private waterResetCooldown = 0;
 
-  // Playable on-foot character & bench sitting state
+  // Playable on-foot character, bench sitting & flyable light aircraft state
   private playerChar: CharacterRig;
   private charDisposables: Array<{ dispose: () => void }> = [];
+  private plane: PlayerPlane;
   private playerMode: PlayerMode = 'car';
   private charX = 0;
   private charY = 4.6;
@@ -236,6 +239,18 @@ export class CityDriveEngine {
   private sitCamAngle = 0;
   private touchJoyX = 0;
   private touchJoyY = 0;
+
+  private planeX = AIRPORT_PLANE_SPAWN.x;
+  private planeY = AIRPORT_PLANE_SPAWN.y;
+  private planeZ = AIRPORT_PLANE_SPAWN.z;
+  private planeHeading = AIRPORT_PLANE_SPAWN.heading;
+  private planePitch = 0;
+  private planeRoll = 0;
+  private planeSpeed = 0;
+  private planeThrottle = 0;
+  private planeAirborne = false;
+  private propAngle = 0;
+  private propRpm = 0;
 
   // Car-relative camera drag offset (turns WITH the car heading!)
   private camYawOffset = 0;
@@ -430,6 +445,11 @@ export class CityDriveEngine {
     this.playerChar.root.visible = false;
     this.scene.add(this.playerChar.root);
 
+    // Flyable single-propeller light aircraft stationed at NE Forest Airport Runway
+    this.plane = createPlayerPlane(this.atlas, this.headlightsOn);
+    this.resetPlaneToRunway();
+    this.scene.add(this.plane.root);
+
     this.resetCarToSpawn();
 
     // Lightweight drift smoke / offroad dust sprite pool
@@ -570,26 +590,63 @@ export class CityDriveEngine {
     );
   }
 
+  private resetPlaneToRunway() {
+    this.planeX = AIRPORT_PLANE_SPAWN.x;
+    this.planeY = this.world.island.getDriveSurface(AIRPORT_PLANE_SPAWN.x, AIRPORT_PLANE_SPAWN.z, AIRPORT_PLANE_SPAWN.y).y;
+    this.planeZ = AIRPORT_PLANE_SPAWN.z;
+    this.planeHeading = AIRPORT_PLANE_SPAWN.heading;
+    this.planePitch = 0;
+    this.planeRoll = 0;
+    this.planeSpeed = 0;
+    this.planeThrottle = 0;
+    this.planeAirborne = false;
+    this.propRpm = 0;
+    this.plane.root.position.set(this.planeX, this.planeY, this.planeZ);
+    this.plane.root.rotation.set(0, this.planeHeading, 0);
+    this.plane.bodyPivot.rotation.set(0, 0, 0);
+    this.plane.updateVisuals(this.propAngle, 0, this.elapsed, 0);
+  }
+
   private snapCameraImmediate() {
-    const viewHeading = this.carHeading + this.camYawOffset;
-    const backX = Math.sin(viewHeading) * 9.8;
-    const backZ = Math.cos(viewHeading) * 9.8;
+    const refX = this.playerMode === 'plane' ? this.planeX : this.carX;
+    const refY = this.playerMode === 'plane' ? this.planeY : this.carY;
+    const refZ = this.playerMode === 'plane' ? this.planeZ : this.carZ;
+    const refH = this.playerMode === 'plane' ? this.planeHeading : this.carHeading;
+    const viewHeading = refH + this.camYawOffset;
+    const dist = this.playerMode === 'plane' ? 14.5 : 9.8;
+    const backX = Math.sin(viewHeading) * dist;
+    const backZ = Math.cos(viewHeading) * dist;
     this.camera.position.set(
-      this.carX + backX,
-      this.carY + 4.1 + Math.sin(this.camPitchOffset) * 3.0,
-      this.carZ + backZ
+      refX + backX,
+      refY + (this.playerMode === 'plane' ? 4.8 : 4.1) + Math.sin(this.camPitchOffset) * 3.0,
+      refZ + backZ
     );
     this.camera.lookAt(
-      this.carX - Math.sin(viewHeading) * 10,
-      this.carY + 1.6,
-      this.carZ - Math.cos(viewHeading) * 10
+      refX - Math.sin(viewHeading) * 12,
+      refY + 1.6,
+      refZ - Math.cos(viewHeading) * 12
     );
   }
 
   private updateSunPosition() {
-    const px = this.playerMode === 'car' ? this.carX : this.charX;
-    const py = this.playerMode === 'car' ? this.carY : this.charY;
-    const pz = this.playerMode === 'car' ? this.carZ : this.charZ;
+    const px =
+      this.playerMode === 'car'
+        ? this.carX
+        : this.playerMode === 'plane'
+          ? this.planeX
+          : this.charX;
+    const py =
+      this.playerMode === 'car'
+        ? this.carY
+        : this.playerMode === 'plane'
+          ? this.planeY
+          : this.charY;
+    const pz =
+      this.playerMode === 'car'
+        ? this.carZ
+        : this.playerMode === 'plane'
+          ? this.planeZ
+          : this.charZ;
     _sunPos.set(...this.mood.sunDirection).normalize().multiplyScalar(185);
     this.sunLight.position.set(
       px + _sunPos.x,
@@ -633,6 +690,7 @@ export class CityDriveEngine {
     if (this.manualHeadlightOverride === null && this.headlightsOn !== next.autoHeadlights) {
       this.headlightsOn = next.autoHeadlights;
       this.car.setHeadlights(this.headlightsOn);
+      this.plane.setLights(this.headlightsOn);
       this.traffic.setLightsIntensity(this.headlightsOn);
       this.callbacks.onHeadlightsChange(this.headlightsOn);
     }
@@ -652,6 +710,7 @@ export class CityDriveEngine {
     this.applyContinuousMood(sampled);
     this.headlightsOn = sampled.autoHeadlights;
     this.car.setHeadlights(this.headlightsOn);
+    this.plane.setLights(this.headlightsOn);
     this.traffic.setLightsIntensity(this.headlightsOn);
     this.callbacks.onHeadlightsChange(this.headlightsOn);
   }
@@ -696,6 +755,7 @@ export class CityDriveEngine {
     this.headlightsOn = !this.headlightsOn;
     this.manualHeadlightOverride = this.headlightsOn;
     this.car.setHeadlights(this.headlightsOn);
+    this.plane.setLights(this.headlightsOn);
     this.traffic.setLightsIntensity(this.headlightsOn);
     this.callbacks.onHeadlightsChange(this.headlightsOn);
     return this.headlightsOn;
@@ -743,13 +803,17 @@ export class CityDriveEngine {
   }
 
   public resetPosition() {
-    this.playerMode = 'car';
-    this.activeBench = null;
-    this.nearestBench = null;
-    this.playerChar.root.visible = false;
-    this.touchJoyX = 0;
-    this.touchJoyY = 0;
-    this.resetCarToSpawn();
+    if (this.playerMode === 'plane') {
+      this.resetPlaneToRunway();
+    } else {
+      this.playerMode = 'car';
+      this.activeBench = null;
+      this.nearestBench = null;
+      this.playerChar.root.visible = false;
+      this.touchJoyX = 0;
+      this.touchJoyY = 0;
+      this.resetCarToSpawn();
+    }
     this.camYawOffset = 0;
     this.camPitchOffset = 0;
     this.camYawTarget = 0;
@@ -883,14 +947,64 @@ export class CityDriveEngine {
     return true;
   }
 
+  public enterPlane(): boolean {
+    if (this.playerMode !== 'foot') return false;
+    const dist = Math.hypot(this.charX - this.planeX, this.charZ - this.planeZ);
+    if (dist > 6.8) return false;
+    this.playerMode = 'plane';
+    this.activeBench = null;
+    this.nearestBench = null;
+    this.playerChar.root.visible = false;
+    this.touchJoyX = 0;
+    this.touchJoyY = 0;
+    this.camYawTarget = 0;
+    this.camPitchTarget = 0;
+    this.camResetting = true;
+    this.propRpm = Math.max(this.propRpm, 0.16);
+    this.audio.unlock();
+    return true;
+  }
+
+  public exitPlane(): boolean {
+    if (this.playerMode !== 'plane') return false;
+    if (this.planeAirborne || this.planeSpeed > 5.0) return false;
+    const rx = Math.cos(this.planeHeading);
+    const rz = -Math.sin(this.planeHeading);
+    const candX = this.planeX - rx * 2.8;
+    const candZ = this.planeZ - rz * 2.8;
+    const sy = this.sampleWalkY(candX, candZ, this.planeY);
+    this.charX = sy > WATER_LEVEL + 0.15 ? candX : this.planeX + rx * 2.8;
+    this.charZ = sy > WATER_LEVEL + 0.15 ? candZ : this.planeZ + rz * 2.8;
+    this.charY = this.sampleWalkY(this.charX, this.charZ, this.planeY);
+    this.charHeading = this.planeHeading;
+    this.planeThrottle = 0;
+    this.planeSpeed = 0;
+    this.walkPhase = 0;
+    this.playerMode = 'foot';
+    this.playerChar.root.position.set(this.charX, this.charY, this.charZ);
+    this.playerChar.root.rotation.y = this.charHeading;
+    this.playerChar.root.visible = true;
+    animateCharacter(this.playerChar, 'idle', 0);
+    this.camYawTarget = 0;
+    this.camPitchTarget = 0.08;
+    this.audio.unlock();
+    return true;
+  }
+
   public toggleInteract() {
     if (this.playerMode === 'car') {
       this.exitCar();
+    } else if (this.playerMode === 'plane') {
+      this.exitPlane();
     } else if (this.playerMode === 'sitting') {
       this.standUp();
     } else {
+      const distPlane = Math.hypot(this.charX - this.planeX, this.charZ - this.planeZ);
+      const distCar = Math.hypot(this.charX - this.carX, this.charZ - this.carZ);
       if (this.nearestBench) {
         this.sitOnBench();
+      } else if (distPlane <= 6.8 && (distPlane <= distCar || distCar > 5.4)) {
+        this.enterPlane();
       } else {
         this.enterCar();
       }
@@ -2105,6 +2219,7 @@ export class CityDriveEngine {
       this.cachedTrafficDots = this.traffic.getMapDots();
     }
     const nearCar = Math.hypot(this.charX - this.carX, this.charZ - this.carZ) <= 5.4;
+    const nearPlane = Math.hypot(this.charX - this.planeX, this.charZ - this.planeZ) <= 6.8;
     const camOffsetActive =
       Math.abs(this.camYawTarget) > 0.04 || Math.abs(this.camPitchTarget) > 0.04;
     this.callbacks.onHudUpdate({
@@ -2134,9 +2249,234 @@ export class CityDriveEngine {
       playerMode: this.playerMode,
       canExitCar: false,
       nearCar,
+      nearPlane,
+      canExitPlane: false,
       nearBench: this.nearestBench !== null,
       benchLabel: this.activeBench?.label ?? this.nearestBench?.label,
     });
+  }
+
+  private stepFlight(dt: number) {
+    this.updatePuffs(dt);
+    if (this.waterResetCooldown > 0) {
+      this.waterResetCooldown -= dt;
+    }
+
+    const throttleUp = this.keys.forward || this.touchControls.forward;
+    const throttleDown = this.keys.backward || this.touchControls.backward;
+    const steerLeft = this.keys.left || this.touchControls.left;
+    const steerRight = this.keys.right || this.touchControls.right;
+    const climbHeld = this.keys.boost || this.touchControls.boost; // Shift / Steigen
+    const descendHeld = this.keys.brake || this.touchControls.brake; // Space / Sinken
+
+    const steerInput = (steerLeft ? 1 : 0) - (steerRight ? 1 : 0);
+    const pitchInput = (climbHeld ? 1 : 0) - (descendHeld ? 1 : 0);
+
+    // Smooth throttle quadrant
+    if (throttleUp) {
+      this.planeThrottle = Math.min(1, this.planeThrottle + 0.56 * dt);
+    } else if (throttleDown) {
+      this.planeThrottle = Math.max(0, this.planeThrottle - 0.68 * dt);
+    }
+
+    const groundUnderBefore = this.world.island.getDriveSurface(this.planeX, this.planeZ, this.planeY);
+    const roughRolling = !this.planeAirborne && !groundUnderBefore.onRoad;
+
+    // Airspeed acceleration / glide / wheel brakes
+    const minCruiseFloor = this.planeAirborne ? 15.0 : 0;
+    const rawTargetSpeed = Math.max(minCruiseFloor, this.planeThrottle * (roughRolling ? 32 : 58));
+    if (throttleDown && !this.planeAirborne) {
+      this.planeSpeed = Math.max(0, this.planeSpeed - 18.0 * dt);
+    } else if (rawTargetSpeed > this.planeSpeed) {
+      this.planeSpeed = THREE.MathUtils.damp(this.planeSpeed, rawTargetSpeed, 0.95, dt);
+    } else {
+      const dragRate = this.planeAirborne ? 0.38 : 0.72;
+      this.planeSpeed = THREE.MathUtils.damp(this.planeSpeed, rawTargetSpeed, dragRate, dt);
+    }
+
+    // Takeoff rotation & airborne flight attitude
+    if (!this.planeAirborne) {
+      this.planeRoll = THREE.MathUtils.damp(this.planeRoll, 0, 10, dt);
+      const wheelTurn = steerInput * Math.min(1, this.planeSpeed / 6.5) * 1.15 * dt;
+      this.planeHeading += wheelTurn;
+
+      // Smooth takeoff rotation above V_rot (~17.5 m/s with climb, or natural lift-off above ~23.5 m/s)
+      if ((climbHeld && this.planeSpeed >= 17.5) || this.planeSpeed >= 23.5) {
+        this.planeAirborne = true;
+        this.planePitch = 0.17;
+        this.planeY = Math.max(this.planeY + 0.25, groundUnderBefore.y + 0.25);
+      } else {
+        const noseUpGround = climbHeld && this.planeSpeed > 9 ? 0.08 : 0;
+        this.planePitch = THREE.MathUtils.damp(this.planePitch, noseUpGround, 6.0, dt);
+      }
+    } else {
+      // Banked coordinated turns & pitch authority (auto-levels gently when neutral)
+      const targetRoll = steerInput * 0.72;
+      this.planeRoll = THREE.MathUtils.damp(this.planeRoll, targetRoll, 5.2, dt);
+      const turnRate = Math.sin(this.planeRoll) * THREE.MathUtils.clamp(this.planeSpeed / 24, 0.45, 1.35) * 0.88;
+      this.planeHeading += turnRate * dt;
+
+      let targetPitch = pitchInput !== 0 ? (pitchInput > 0 ? 0.42 : -0.38) : 0.015;
+      if (this.planeSpeed < 16.5 && targetPitch > 0) {
+        targetPitch = 0.02;
+      }
+      if (this.planeY > 245 && targetPitch > 0) {
+        targetPitch = 0;
+      }
+      this.planePitch = THREE.MathUtils.damp(this.planePitch, targetPitch, 4.4, dt);
+    }
+
+    // Integrate 3D flight velocity
+    const cosP = Math.cos(this.planePitch);
+    const vx = -Math.sin(this.planeHeading) * cosP * this.planeSpeed;
+    const vz = -Math.cos(this.planeHeading) * cosP * this.planeSpeed;
+    const vy = this.planeAirborne ? Math.sin(this.planePitch) * this.planeSpeed : 0;
+
+    this.planeX += vx * dt;
+    this.planeZ += vz * dt;
+    this.planeY += vy * dt;
+
+    // Soft island airspace geofence turns aircraft gently back toward island center
+    if (this.planeX < -2580 || this.planeX > 2280 || this.planeZ < -1480 || this.planeZ > 980) {
+      const toCenterHeading = Math.atan2(-(this.planeX - 0), -(this.planeZ - -150));
+      let diff = toCenterHeading - this.planeHeading;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      this.planeHeading += diff * Math.min(1, dt * 1.4);
+    }
+
+    // Ground / Runway surface check & soft collider guard
+    const surf = this.world.island.getDriveSurface(this.planeX, this.planeZ, this.planeY);
+    const groundY = surf.y;
+
+    // Collide horizontally only when flying/taxiing near obstacle elevation (buildings, hangars, cliffs)
+    let hitBuilding = false;
+    const planeR = 2.6;
+    for (const c of this.world.colliders) {
+      if (
+        this.planeX + planeR < c.minX ||
+        this.planeX - planeR > c.maxX ||
+        this.planeZ + planeR < c.minZ ||
+        this.planeZ - planeR > c.maxZ
+      ) {
+        continue;
+      }
+      const topH = c.maxY ?? (c.kind === 'pylon' ? 28 : c.kind === 'building' ? 22 : 12);
+      if (this.planeY > groundY + topH) continue;
+      if (c.cx !== undefined && c.cz !== undefined) {
+        const dx = this.planeX - c.cx;
+        const dz = this.planeZ - c.cz;
+        const minR = (c.radius ?? Math.max(c.halfW ?? 2, c.halfD ?? 2)) + planeR;
+        const d = Math.hypot(dx, dz);
+        if (d < minR && d > 0.001) {
+          this.planeX += (dx / d) * (minR - d);
+          this.planeZ += (dz / d) * (minR - d);
+          if (this.planeAirborne && this.planeSpeed > 18) {
+            hitBuilding = true;
+          } else {
+            this.planeSpeed *= 0.45;
+          }
+        }
+      }
+    }
+
+    // Water landing or hard terrain impact -> splash & clean reset on Airport Runway
+    if (
+      (hitBuilding ||
+        (groundY < WATER_LEVEL - 0.12 && this.planeY <= WATER_LEVEL + 0.45)) &&
+      this.waterResetCooldown <= 0
+    ) {
+      this.waterResetCooldown = 1.25;
+      this.waterResetSeq += 1;
+      if (groundY < WATER_LEVEL - 0.12) {
+        this.audio.playSplash();
+      }
+      this.resetPlaneToRunway();
+      this.snapCameraImmediate();
+      return;
+    }
+
+    // Touchdown or rolling along runway / terrain
+    if (this.planeY <= groundY + 0.04) {
+      this.planeY = groundY;
+      this.planeAirborne = false;
+      this.planePitch = THREE.MathUtils.damp(this.planePitch, 0, 12, dt);
+      this.planeRoll = THREE.MathUtils.damp(this.planeRoll, 0, 12, dt);
+    }
+
+    // Update aircraft transform & spinning propeller
+    const targetPropRpm = 0.18 + this.planeThrottle * 0.82;
+    this.propRpm = THREE.MathUtils.damp(this.propRpm, targetPropRpm, 5.5, dt);
+    this.propAngle += dt * (10 + this.propRpm * 66);
+
+    this.plane.root.position.set(this.planeX, this.planeY, this.planeZ);
+    this.plane.root.rotation.set(0, this.planeHeading, 0);
+    this.plane.bodyPivot.rotation.set(this.planePitch, 0, this.planeRoll);
+    this.plane.updateVisuals(this.propAngle, this.propRpm, this.elapsed, Math.max(0, this.planeY - groundY));
+
+    // Spatial audio & propeller sound
+    this.spatialEnv.oceanProximity = Math.max(0.12, 1 - Math.max(0, this.planeY - 12) / 140) * 0.35;
+    this.spatialEnv.cityProximity = Math.max(0, 1 - Math.hypot(this.planeX, this.planeZ) / 380) * 0.35;
+    this.spatialEnv.elevation = this.planeY;
+    this.audio.update(
+      dt,
+      this.planeSpeed,
+      false,
+      false,
+      throttleUp,
+      this.spatialEnv,
+      [],
+      0,
+      this.planeAirborne,
+      this.propRpm,
+      false,
+      1,
+      true
+    );
+
+    // Push HUD update (~25Hz)
+    const now = performance.now();
+    if (now - this.lastHudPush > 40) {
+      this.lastHudPush = now;
+      if (now - this.lastTrafficDotsPush > 320) {
+        this.lastTrafficDotsPush = now;
+        this.cachedTrafficDots = this.traffic.getMapDots();
+      }
+      const camOffsetActive =
+        Math.abs(this.camYawTarget) > 0.04 || Math.abs(this.camPitchTarget) > 0.04;
+      this.callbacks.onHudUpdate({
+        speedKmh: Math.round(this.planeSpeed * 3.6),
+        gear: this.planeAirborne ? 'AIR' : 'GND',
+        rpm: Math.round(700 + this.propRpm * 2000),
+        rpmNorm: this.propRpm,
+        headingRad: this.planeHeading,
+        carX: this.planeX,
+        carZ: this.planeZ,
+        elevation: Math.max(0, Math.round(this.planeY)),
+        boosting: climbHeld,
+        drifting: false,
+        offroad: false,
+        inTunnel: false,
+        surfaceKind: 'road',
+        fuel: 100,
+        dayTimeHours: this.dayTimeHours,
+        dayCycleMode: this.dayCycleMode,
+        nearService: null,
+        upgrades: this.upgrades,
+        airborne: this.planeAirborne,
+        headlightsOn: this.headlightsOn,
+        camOffsetActive,
+        waterResetSeq: this.waterResetSeq,
+        trafficDots: this.cachedTrafficDots,
+        playerMode: 'plane',
+        canExitCar: false,
+        nearCar: false,
+        nearPlane: false,
+        canExitPlane: !this.planeAirborne && this.planeSpeed < 5.0,
+        throttlePct: Math.round(this.planeThrottle * 100),
+        nearBench: false,
+      });
+    }
   }
 
   private updateCamera(dt: number) {
@@ -2213,6 +2553,73 @@ export class CityDriveEngine {
       this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, lambda, dt);
       this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, lambda, dt);
       this.camera.lookAt(_lookTarget);
+      this.sky.mesh.position.copy(this.camera.position);
+      return;
+    }
+
+    // Smooth airborne/runway camera for player aircraft
+    if (this.playerMode === 'plane') {
+      const pViewHeading = this.planeHeading + this.camYawOffset;
+      const pFx = -Math.sin(pViewHeading);
+      const pFz = -Math.cos(pViewHeading);
+      if (this.cameraMode === 'hood') {
+        const noseFx = -Math.sin(this.planeHeading);
+        const noseFz = -Math.cos(this.planeHeading);
+        _camDesired.set(
+          this.planeX + noseFx * 0.45,
+          this.planeY + 1.88,
+          this.planeZ + noseFz * 0.45
+        );
+        _lookTarget.set(
+          _camDesired.x + pFx * 45,
+          _camDesired.y + Math.sin(this.planePitch) * 28 - Math.sin(this.camPitchOffset) * 16,
+          _camDesired.z + pFz * 45
+        );
+        this.camera.position.copy(_camDesired);
+        this.camera.lookAt(_lookTarget);
+      } else if (this.cameraMode === 'cinema') {
+        this.cinemaOrbit += dt * 0.24;
+        const r = 24;
+        const orbitAngle = this.planeHeading + this.cinemaOrbit + this.camYawOffset;
+        const desX = this.planeX + Math.sin(orbitAngle) * r;
+        const desZ = this.planeZ + Math.cos(orbitAngle) * r;
+        const groundAtCam = this.world.island.terrainHeightAt(desX, desZ);
+        _camDesired.set(
+          desX,
+          Math.max(groundAtCam + 3.0, this.planeY + 6.5 + Math.sin(this.camPitchOffset) * 10),
+          desZ
+        );
+        _lookTarget.set(this.planeX, this.planeY + 1.4, this.planeZ);
+        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, 5.5, dt);
+        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, 5.5, dt);
+        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, 5.5, dt);
+        this.camera.lookAt(_lookTarget);
+      } else {
+        const dist = 13.8 + THREE.MathUtils.clamp(this.planeSpeed * 0.08, 0, 3.6);
+        const pitchCos = Math.cos(this.camPitchOffset);
+        const pitchSin = Math.sin(this.camPitchOffset);
+        const desX = this.planeX - pFx * dist * pitchCos;
+        const desZ = this.planeZ - pFz * dist * pitchCos;
+        const groundAtCam = this.world.island.terrainHeightAt(desX, desZ);
+        const desY = Math.max(
+          groundAtCam + 2.0,
+          this.planeY + 4.0 - Math.sin(this.planePitch) * 3.5 + pitchSin * dist * 0.75
+        );
+        _camDesired.set(desX, desY, desZ);
+        const aheadMix = Math.max(0, 1 - Math.abs(this.camYawOffset) / 0.8);
+        const pNoseFx = -Math.sin(this.planeHeading);
+        const pNoseFz = -Math.cos(this.planeHeading);
+        _lookTarget.set(
+          this.planeX + pNoseFx * 8.0 * aheadMix,
+          this.planeY + 1.65 + Math.sin(this.planePitch) * 4.0 * aheadMix,
+          this.planeZ + pNoseFz * 8.0 * aheadMix
+        );
+        const lambda = this.isSoftwareGl ? 14 : 7.8;
+        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, lambda, dt);
+        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, lambda, dt);
+        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, lambda, dt);
+        this.camera.lookAt(_lookTarget);
+      }
       this.sky.mesh.position.copy(this.camera.position);
       return;
     }
@@ -2306,8 +2713,18 @@ export class CityDriveEngine {
 
     if (this.playerMode === 'car') {
       this.stepPhysics(dt);
+    } else if (this.playerMode === 'plane') {
+      this.stepFlight(dt);
     } else {
       this.stepOnFoot(dt);
+    }
+    // Keep parked aircraft strobe & ground shadow updated smoothly when out on foot / driving!
+    if (this.playerMode !== 'plane') {
+      this.propRpm = THREE.MathUtils.damp(this.propRpm, 0, 4.0, dt);
+      if (this.propRpm > 0.01) {
+        this.propAngle += dt * this.propRpm * 28;
+      }
+      this.plane.updateVisuals(this.propAngle, this.propRpm, this.elapsed, 0);
     }
     // Smooth continuous automatic day-night cycle (throttled uniform updates for crisp FPS)
     if (this.dayCycleMode !== 'paused') {
@@ -2320,9 +2737,24 @@ export class CityDriveEngine {
       }
     }
 
-    const px = this.playerMode === 'car' ? this.carX : this.charX;
-    const py = this.playerMode === 'car' ? this.carY : this.charY;
-    const pz = this.playerMode === 'car' ? this.carZ : this.charZ;
+    const px =
+      this.playerMode === 'car'
+        ? this.carX
+        : this.playerMode === 'plane'
+          ? this.planeX
+          : this.charX;
+    const py =
+      this.playerMode === 'car'
+        ? this.carY
+        : this.playerMode === 'plane'
+          ? this.planeY
+          : this.charY;
+    const pz =
+      this.playerMode === 'car'
+        ? this.carZ
+        : this.playerMode === 'plane'
+          ? this.planeZ
+          : this.charZ;
     const pvx = this.playerMode === 'car' ? this.carVx : 0;
     const pvz = this.playerMode === 'car' ? this.carVz : 0;
     this.traffic.update(dt, this.elapsed, px, py, pz, pvx, pvz);
@@ -2371,6 +2803,7 @@ export class CityDriveEngine {
     this.world.dispose();
     this.traffic.dispose();
     this.car.dispose();
+    this.plane.dispose();
     for (const d of this.charDisposables) d.dispose();
     this.sky.dispose();
     this.atlas.dispose();

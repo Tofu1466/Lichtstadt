@@ -12,8 +12,8 @@ export interface SpatialAudioEnvironment {
 
 export interface NpcAudioSource {
   id: number;
-  kind: 'car' | 'tractor';
-  archetype: 'sedan' | 'compact' | 'coupe' | 'suv' | 'van' | 'tractor';
+  kind: 'car' | 'tractor' | 'truck';
+  archetype: 'sedan' | 'compact' | 'coupe' | 'suv' | 'van' | 'tractor' | 'truck';
   dist: number;
   pan: number;
   speed: number;
@@ -761,7 +761,8 @@ export class EngineAudio {
     airborne = false,
     rpmNormOverride?: number,
     shifting = false,
-    driftIntensity = 1
+    driftIntensity = 1,
+    isPlane = false
   ) {
     if (!this.initialized || !this.ctx || this.ctx.state !== 'running') {
       return;
@@ -783,54 +784,71 @@ export class EngineAudio {
       this.turboGain &&
       this.turboFilter
     ) {
-      const speedKmh = speedAbs * 3.6;
-      const gearThresholds = [0, 28, 56, 86, 116, 146, 182];
-      let gear = 1;
-      for (let g = 1; g < gearThresholds.length; g++) {
-        if (speedKmh >= gearThresholds[g]) gear = Math.min(6, g + 1);
+      if (isPlane) {
+        // Warm Lycoming-style flat-4 propeller thrum + rhythmic blade pulse
+        const propNorm = Math.max(0.12, Math.min(1.0, rpmNormOverride ?? 0.25));
+        this.smoothRpm += (propNorm - this.smoothRpm) * Math.min(1, dt * 6.5);
+        const propBase = 29 + this.smoothRpm * 46;
+        this.engSubOsc.frequency.setTargetAtTime(propBase, now, 0.05);
+        this.engMidOsc.frequency.setTargetAtTime(propBase * 2.0, now, 0.05);
+        this.engGrowlOsc.frequency.setTargetAtTime(propBase * 3.0, now, 0.05);
+        const cutoff = 165 + this.smoothRpm * 340;
+        this.engFilterA.frequency.setTargetAtTime(cutoff, now, 0.06);
+        this.engFilterB.frequency.setTargetAtTime(cutoff * 1.45, now, 0.06);
+        this.engGrowlGain.gain.setTargetAtTime(0.12 + this.smoothRpm * 0.14, now, 0.05);
+        this.engGain.gain.setTargetAtTime(0.068 + this.smoothRpm * 0.085, now, 0.06);
+        this.turboFilter.frequency.setTargetAtTime(340 + this.smoothRpm * 520, now, 0.08);
+        this.turboGain.gain.setTargetAtTime(0.025 + this.smoothRpm * 0.065, now, 0.08);
+      } else {
+        const speedKmh = speedAbs * 3.6;
+        const gearThresholds = [0, 28, 56, 86, 116, 146, 182];
+        let gear = 1;
+        for (let g = 1; g < gearThresholds.length; g++) {
+          if (speedKmh >= gearThresholds[g]) gear = Math.min(6, g + 1);
+        }
+        const gLo = gearThresholds[gear - 1];
+        const gHi = gearThresholds[gear];
+        const inGearFrac = Math.max(0, Math.min(1, (speedKmh - gLo) / Math.max(12, gHi - gLo)));
+        const targetRpm =
+          rpmNormOverride !== undefined
+            ? Math.max(0.08, Math.min(1.05, rpmNormOverride))
+            : speedAbs < 0.8
+              ? 0.08
+              : 0.24 + inGearFrac * 0.62 + (throttleActive ? 0.1 : 0) + (boosting ? 0.16 : 0);
+
+        // Faster response when using physics gearbox RPM so upshift drops are crisp & audible!
+        const rpmRate = rpmNormOverride !== undefined ? 18.0 : 7.5;
+        this.smoothRpm += (targetRpm - this.smoothRpm) * Math.min(1, dt * rpmRate);
+
+        const baseFreq = 33 + this.smoothRpm * 58 + (boosting && !shifting ? 10 : 0);
+        this.engSubOsc.frequency.setTargetAtTime(baseFreq, now, 0.035);
+        this.engMidOsc.frequency.setTargetAtTime(baseFreq * 2.0, now, 0.035);
+        this.engGrowlOsc.frequency.setTargetAtTime(baseFreq * 1.5, now, 0.035);
+
+        // Momentarily unload engine tone while clutch is disengaged during a shift
+        const loadFactor = shifting ? 0.28 : boosting ? 1.0 : throttleActive ? 0.84 : 0.42;
+        const cutoff = 110 + this.smoothRpm * 240 * loadFactor + (boosting && !shifting ? 125 : 0);
+        this.engFilterA.frequency.setTargetAtTime(cutoff, now, 0.045);
+        this.engFilterB.frequency.setTargetAtTime(cutoff * 1.55, now, 0.045);
+        this.engGrowlGain.gain.setTargetAtTime(0.07 + loadFactor * 0.1, now, 0.05);
+
+        const targetEngGain =
+          speedAbs < 0.8
+            ? 0.048
+            : (0.062 + normSpeed * 0.055 + (throttleActive ? 0.032 : 0) + (boosting ? 0.032 : 0)) *
+              (shifting ? 0.62 : 1.0);
+        this.engGain.gain.setTargetAtTime(targetEngGain, now, 0.045);
+
+        // Subtle intake/turbo whoosh on acceleration & boost
+        const turboTarget =
+          !shifting && boosting
+            ? 0.075
+            : !shifting && throttleActive && normSpeed > 0.25
+              ? normSpeed * 0.03
+              : 0;
+        this.turboFilter.frequency.setTargetAtTime(520 + normSpeed * 820, now, 0.08);
+        this.turboGain.gain.setTargetAtTime(turboTarget, now, 0.06);
       }
-      const gLo = gearThresholds[gear - 1];
-      const gHi = gearThresholds[gear];
-      const inGearFrac = Math.max(0, Math.min(1, (speedKmh - gLo) / Math.max(12, gHi - gLo)));
-      const targetRpm =
-        rpmNormOverride !== undefined
-          ? Math.max(0.08, Math.min(1.05, rpmNormOverride))
-          : speedAbs < 0.8
-            ? 0.08
-            : 0.24 + inGearFrac * 0.62 + (throttleActive ? 0.1 : 0) + (boosting ? 0.16 : 0);
-
-      // Faster response when using physics gearbox RPM so upshift drops are crisp & audible!
-      const rpmRate = rpmNormOverride !== undefined ? 18.0 : 7.5;
-      this.smoothRpm += (targetRpm - this.smoothRpm) * Math.min(1, dt * rpmRate);
-
-      const baseFreq = 33 + this.smoothRpm * 58 + (boosting && !shifting ? 10 : 0);
-      this.engSubOsc.frequency.setTargetAtTime(baseFreq, now, 0.035);
-      this.engMidOsc.frequency.setTargetAtTime(baseFreq * 2.0, now, 0.035);
-      this.engGrowlOsc.frequency.setTargetAtTime(baseFreq * 1.5, now, 0.035);
-
-      // Momentarily unload engine tone while clutch is disengaged during a shift
-      const loadFactor = shifting ? 0.28 : boosting ? 1.0 : throttleActive ? 0.84 : 0.42;
-      const cutoff = 110 + this.smoothRpm * 240 * loadFactor + (boosting && !shifting ? 125 : 0);
-      this.engFilterA.frequency.setTargetAtTime(cutoff, now, 0.045);
-      this.engFilterB.frequency.setTargetAtTime(cutoff * 1.55, now, 0.045);
-      this.engGrowlGain.gain.setTargetAtTime(0.07 + loadFactor * 0.1, now, 0.05);
-
-      const targetEngGain =
-        speedAbs < 0.8
-          ? 0.048
-          : (0.062 + normSpeed * 0.055 + (throttleActive ? 0.032 : 0) + (boosting ? 0.032 : 0)) *
-            (shifting ? 0.62 : 1.0);
-      this.engGain.gain.setTargetAtTime(targetEngGain, now, 0.045);
-
-      // Subtle intake/turbo whoosh on acceleration & boost
-      const turboTarget =
-        !shifting && boosting
-          ? 0.075
-          : !shifting && throttleActive && normSpeed > 0.25
-            ? normSpeed * 0.03
-            : 0;
-      this.turboFilter.frequency.setTargetAtTime(520 + normSpeed * 820, now, 0.08);
-      this.turboGain.gain.setTargetAtTime(turboTarget, now, 0.06);
     }
 
     // --- 2. Tires & Driving Wind (hushed in mid-air, scaled by actual drift slip!) ---
@@ -919,15 +937,18 @@ export class EngineAudio {
 
       voice.panner.pan.setTargetAtTime(Math.max(-0.9, Math.min(0.9, npc.pan)), now, 0.08);
 
-      if (npc.kind === 'tractor') {
-        const tFreq = (34 + npcNormSpd * 18) * doppler;
+      if (npc.kind === 'tractor' || npc.kind === 'truck') {
+        const isLkw = npc.kind === 'truck';
+        const tFreq = ((isLkw ? 38 : 34) + npcNormSpd * (isLkw ? 24 : 18)) * doppler;
         voice.oscMain.frequency.setTargetAtTime(tFreq, now, 0.08);
         voice.oscSub.frequency.setTargetAtTime(tFreq * 0.5, now, 0.08);
-        voice.chugOsc.frequency.setTargetAtTime(7.5 + npcNormSpd * 6.5, now, 0.1);
-        voice.chugGain.gain.setTargetAtTime(0.065 * att, now, 0.1);
-        voice.filter.frequency.setTargetAtTime(195 + npcNormSpd * 120, now, 0.1);
-        voice.engGain.gain.setTargetAtTime(0.145 * att, now, 0.1);
-        voice.tireGain.gain.setTargetAtTime(0, now, 0.1);
+        voice.chugOsc.frequency.setTargetAtTime((isLkw ? 9.5 : 7.5) + npcNormSpd * 7.5, now, 0.1);
+        voice.chugGain.gain.setTargetAtTime((isLkw ? 0.045 : 0.065) * att, now, 0.1);
+        voice.filter.frequency.setTargetAtTime((isLkw ? 215 : 195) + npcNormSpd * 145, now, 0.1);
+        voice.engGain.gain.setTargetAtTime((isLkw ? 0.125 : 0.145) * att, now, 0.1);
+        const passWhoosh = isLkw && npc.speed > 5 ? Math.min(0.095, (npc.speed / 28) * 0.095 * att) : 0;
+        voice.tireFilter.frequency.setTargetAtTime(340 + npcNormSpd * 420, now, 0.1);
+        voice.tireGain.gain.setTargetAtTime(passWhoosh, now, 0.1);
       } else {
         const archBase =
           npc.archetype === 'coupe'

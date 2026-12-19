@@ -18,6 +18,7 @@ import {
   Map as MapIcon,
   Music,
   Pause,
+  Plane,
   Play,
   RotateCcw,
   SlidersHorizontal,
@@ -431,6 +432,14 @@ export default function App() {
     engineRef.current?.enterCar();
   }, []);
 
+  const handleEnterPlane = useCallback(() => {
+    engineRef.current?.enterPlane();
+  }, []);
+
+  const handleExitPlane = useCallback(() => {
+    engineRef.current?.exitPlane();
+  }, []);
+
   const handleSitOnBench = useCallback(() => {
     engineRef.current?.sitOnBench();
   }, []);
@@ -505,19 +514,31 @@ export default function App() {
           <span>{formatDayTime(hud.dayTimeHours ?? 19.2)}</span>
           <span className="mx-1.5 opacity-60" aria-hidden="true">·</span>
           <span>
-            {hud.inTunnel
-              ? 'Tunnel'
-              : hud.surfaceKind === 'gravel'
-                ? 'Schotter'
-                : hud.surfaceKind === 'forest'
-                  ? 'Waldweg'
-                  : activeMood.label}
+            {hud.playerMode === 'plane'
+              ? hud.airborne
+                ? 'Im Flug'
+                : 'Rollbahn'
+              : hud.inTunnel
+                ? 'Tunnel'
+                : hud.surfaceKind === 'gravel'
+                  ? 'Schotter'
+                  : hud.surfaceKind === 'forest'
+                    ? 'Waldweg'
+                    : activeMood.label}
           </span>
           {hud.playerMode === 'car' && (
             <>
               <span className="mx-1.5 opacity-60" aria-hidden="true">·</span>
               <span className={(hud.fuel ?? 100) < 20 ? 'text-amber-300' : ''}>
                 Tank {hud.fuel ?? 100}%
+              </span>
+            </>
+          )}
+          {hud.playerMode === 'plane' && (
+            <>
+              <span className="mx-1.5 opacity-60" aria-hidden="true">·</span>
+              <span className="text-sky-200">
+                Schub {hud.throttlePct ?? 0}% · {hud.elevation} m
               </span>
             </>
           )}
@@ -556,12 +577,34 @@ export default function App() {
               </div>
             </>
           )}
+          {hud.playerMode === 'plane' && (
+            <div className="flex items-center gap-3 px-1.5 py-0.5 font-mono-tech">
+              <div className="flex flex-col items-center">
+                <span className="text-[10px] uppercase tracking-wider text-slate-400">Tempo</span>
+                <span className="text-lg font-bold text-white sm:text-xl">{hud.speedKmh}</span>
+                <span className="text-[9px] text-slate-400">km/h</span>
+              </div>
+              <div className="h-8 w-px bg-white/10" />
+              <div className="flex flex-col items-center">
+                <span className="text-[10px] uppercase tracking-wider text-slate-400">Höhe</span>
+                <span className="text-lg font-bold text-sky-300 sm:text-xl">{hud.elevation}</span>
+                <span className="text-[9px] text-slate-400">m</span>
+              </div>
+              <div className="h-8 w-px bg-white/10" />
+              <div className="flex flex-col items-center">
+                <span className="text-[10px] uppercase tracking-wider text-slate-400">Schub</span>
+                <span className="text-lg font-bold text-amber-300 sm:text-xl">{hud.throttlePct ?? 0}%</span>
+                <span className="text-[9px] text-slate-400">{hud.airborne ? 'FLUG' : 'BODEN'}</span>
+              </div>
+            </div>
+          )}
           <div className="hidden sm:block">
             <MiniMap
               data={miniMapData}
               carX={hud.carX}
               carZ={hud.carZ}
               headingRad={hud.headingRad}
+              playerMode={hud.playerMode}
               trafficDots={hud.trafficDots}
               onOpen={() => setMapOpen(true)}
               mapKeyLabel={formatKeyCode(keybinds.map)}
@@ -641,7 +684,7 @@ export default function App() {
         </div>
       )}
 
-      {!showTouch && hud.playerMode === 'foot' && (hud.nearBench || hud.nearCar) && (
+      {!showTouch && hud.playerMode === 'foot' && (hud.nearBench || hud.nearCar || hud.nearPlane) && (
         <div className="fixed bottom-24 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2.5">
           {hud.nearBench && (
             <button
@@ -651,6 +694,19 @@ export default function App() {
             >
               <Armchair className="h-4 w-4 text-amber-300" />
               <span>{hud.benchLabel ? `Hinsetzen · ${hud.benchLabel}` : 'Hinsetzen'}</span>
+              <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] text-slate-200">
+                {formatKeyCode(keybinds.interact)}
+              </span>
+            </button>
+          )}
+          {hud.nearPlane && (
+            <button
+              type="button"
+              onClick={handleEnterPlane}
+              className="hud-surface flex items-center gap-2 rounded-xl border border-sky-300/55 bg-sky-500/20 px-4 py-2 text-xs font-semibold text-sky-100 hover:bg-sky-500/30"
+            >
+              <Plane className="h-4 w-4 text-sky-300" />
+              <span>Flugzeug einsteigen</span>
               <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] text-slate-200">
                 {formatKeyCode(keybinds.interact)}
               </span>
@@ -680,6 +736,22 @@ export default function App() {
             className="hud-surface-subtle flex items-center gap-2 rounded-xl border border-white/15 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/15 hover:text-white"
           >
             <Footprints className="h-3.5 w-3.5 text-amber-300" />
+            <span>Aussteigen</span>
+            <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] text-slate-300">
+              {formatKeyCode(keybinds.interact)}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {!showTouch && hud.playerMode === 'plane' && hud.canExitPlane && (
+        <div className="fixed bottom-24 right-5 z-20 hidden lg:block">
+          <button
+            type="button"
+            onClick={handleExitPlane}
+            className="hud-surface-subtle flex items-center gap-2 rounded-xl border border-sky-300/35 px-3 py-1.5 text-xs font-medium text-sky-100 transition-colors hover:bg-white/15 hover:text-white"
+          >
+            <Footprints className="h-3.5 w-3.5 text-sky-300" />
             <span>Aussteigen</span>
             <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] text-slate-300">
               {formatKeyCode(keybinds.interact)}
@@ -775,6 +847,92 @@ export default function App() {
         </>
       )}
 
+      {/* Dedicated Mobile Touch Flight Controls */}
+      {showTouch && hud.playerMode === 'plane' && (
+        <>
+          <div
+            className="fixed bottom-5 left-4 z-30 flex items-end gap-2.5 sm:bottom-6 sm:left-6 sm:gap-3"
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <TouchButton
+              label="Links neigen"
+              control="left"
+              onChange={setTouch}
+              className="h-16 w-16 sm:h-[72px] sm:w-[72px]"
+            >
+              <ChevronLeft className="h-8 w-8" />
+            </TouchButton>
+            <TouchButton
+              label="Rechts neigen"
+              control="right"
+              onChange={setTouch}
+              className="h-16 w-16 sm:h-[72px] sm:w-[72px]"
+            >
+              <ChevronRight className="h-8 w-8" />
+            </TouchButton>
+          </div>
+
+          <div
+            className="fixed bottom-5 right-4 z-30 flex flex-col items-end gap-2 sm:bottom-6 sm:right-6 sm:gap-2.5"
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {hud.canExitPlane && (
+              <button
+                type="button"
+                onClick={handleExitPlane}
+                aria-label="Aussteigen"
+                className="touch-control-btn hud-surface flex h-10 items-center gap-1.5 rounded-xl border border-sky-300/45 px-3 text-[11px] font-semibold text-sky-100 active:scale-95"
+              >
+                <Footprints className="h-3.5 w-3.5" />
+                <span>Aussteigen</span>
+              </button>
+            )}
+            <div className="flex gap-2">
+              <TouchButton
+                label="Sinken"
+                control="brake"
+                onChange={setTouch}
+                activeClassName="bg-rose-500/35 text-rose-100 scale-95 border-rose-300/60"
+                className="h-11 gap-1 px-3 text-[11px] font-semibold text-rose-200"
+              >
+                <ArrowDown className="h-3.5 w-3.5" />
+                Sinken
+              </TouchButton>
+              <TouchButton
+                label="Steigen"
+                control="boost"
+                onChange={setTouch}
+                activeClassName="bg-sky-400/35 text-sky-100 scale-95 border-sky-300/60"
+                className="h-11 gap-1 px-3 text-[11px] font-semibold text-sky-200"
+              >
+                <ArrowUp className="h-3.5 w-3.5" />
+                Steigen
+              </TouchButton>
+            </div>
+            <div className="flex items-end gap-2.5 sm:gap-3">
+              <TouchButton
+                label="Schub reduzieren"
+                control="backward"
+                onChange={setTouch}
+                activeClassName="bg-amber-500/30 text-amber-100 scale-95 border-amber-300/60"
+                className="h-14 w-16 flex-col gap-0.5 text-[10px] font-semibold"
+              >
+                <span>Schub −</span>
+              </TouchButton>
+              <TouchButton
+                label="Schub erhöhen"
+                control="forward"
+                onChange={setTouch}
+                activeClassName="bg-sky-400/45 text-white scale-95 border-sky-300/80"
+                className="h-14 w-16 flex-col gap-0.5 border-sky-400/45 text-[10px] font-semibold text-sky-200"
+              >
+                <span>Schub +</span>
+              </TouchButton>
+            </div>
+          </div>
+        </>
+      )}
+
       {/* Dedicated Mobile Touch Controls when Walking (Virtual Joystick + Contextual Actions!) */}
       {showTouch && hud.playerMode === 'foot' && (
         <>
@@ -795,6 +953,17 @@ export default function App() {
               >
                 <Armchair className="h-4.5 w-4.5" />
                 <span>Hinsetzen</span>
+              </button>
+            )}
+            {hud.nearPlane && (
+              <button
+                type="button"
+                onClick={handleEnterPlane}
+                aria-label="Flugzeug einsteigen"
+                className="touch-control-btn hud-surface flex h-12 items-center gap-2 rounded-2xl border border-sky-300/55 bg-sky-500/25 px-4 text-xs font-semibold text-sky-100 active:scale-95"
+              >
+                <Plane className="h-4.5 w-4.5" />
+                <span>Fliegen</span>
               </button>
             )}
             {hud.nearCar && (
@@ -864,6 +1033,7 @@ export default function App() {
                   carX={hud.carX}
                   carZ={hud.carZ}
                   headingRad={hud.headingRad}
+                  playerMode={hud.playerMode}
                   trafficDots={hud.trafficDots}
                   onOpen={() => setMapOpen(true)}
                   mapKeyLabel={formatKeyCode(keybinds.map)}
@@ -1087,29 +1257,55 @@ export default function App() {
             {/* Subtle dynamic key hint reflecting user's custom keybinds */}
             {!showTouch && (
               <div className="hidden flex-wrap items-center justify-center gap-2 border-t border-white/10 pt-2 text-[11px] text-slate-400 lg:flex">
-                <span>
-                  {formatKeyCode(keybinds.forward)}/{formatKeyCode(keybinds.left)}/{formatKeyCode(keybinds.backward)}/{formatKeyCode(keybinds.right)}: Fahren
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>{formatKeyCode(keybinds.drift)}: Drift</span>
-                <span aria-hidden="true">·</span>
-                <span>{formatKeyCode(keybinds.boost)}: Boost</span>
-                <span aria-hidden="true">·</span>
-                <span>{formatKeyCode(keybinds.map)}: Karte</span>
-                <span aria-hidden="true">·</span>
-                <span>{formatKeyCode(keybinds.camera)}: Kamera</span>
-                <span aria-hidden="true">·</span>
-                <span>{formatKeyCode(keybinds.cameraReset)}: Zentrieren</span>
-                <span aria-hidden="true">·</span>
-                <span>{formatKeyCode(keybinds.headlights)}: Licht</span>
-                <span aria-hidden="true">·</span>
-                <span>{formatKeyCode(keybinds.horn)}: Hupe</span>
-                <span aria-hidden="true">·</span>
-                <span>{formatKeyCode(keybinds.interact)}: Aus-/Einsteigen / Sitzen</span>
-                <span aria-hidden="true">·</span>
-                <span>{formatKeyCode(keybinds.reset)}: Reset</span>
-                <span aria-hidden="true">·</span>
-                <span>Maus/Touch-Ziehen: Kamera</span>
+                {hud.playerMode === 'plane' ? (
+                  <>
+                    <span>
+                      {formatKeyCode(keybinds.forward)}/{formatKeyCode(keybinds.backward)}: Schub
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {formatKeyCode(keybinds.left)}/{formatKeyCode(keybinds.right)}: Rollen / Kurve
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.boost)}: Steigen</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.drift)}: Sinken</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.interact)}: Aussteigen</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.camera)}: Kamera</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.map)}: Karte</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.reset)}: Rollbahn</span>
+                  </>
+                ) : (
+                  <>
+                    <span>
+                      {formatKeyCode(keybinds.forward)}/{formatKeyCode(keybinds.left)}/{formatKeyCode(keybinds.backward)}/{formatKeyCode(keybinds.right)}: Fahren
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.drift)}: Drift</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.boost)}: Boost</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.map)}: Karte</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.camera)}: Kamera</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.cameraReset)}: Zentrieren</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.headlights)}: Licht</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.horn)}: Hupe</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.interact)}: Aus-/Einsteigen / Sitzen</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatKeyCode(keybinds.reset)}: Reset</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Maus/Touch-Ziehen: Kamera</span>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -1245,6 +1441,7 @@ export default function App() {
         carX={hud.carX}
         carZ={hud.carZ}
         headingRad={hud.headingRad}
+        playerMode={hud.playerMode}
         elevation={hud.elevation}
         offroad={hud.offroad}
         surfaceKind={hud.surfaceKind}

@@ -89,23 +89,115 @@ function buildChunkGeometry(
     }
   }
 
-  // Indices for main grid — omit ONLY LOD0 triangles strictly inside the two tunnel portal openings!
+  // Indices for main grid — replace the two 10m LOD0 quads at each tunnel portal with a terrain brow meeting the lintel
   const isLod0 = segs >= 24;
+  const browY = NORTH_TUNNEL.roofY + 1.4;
   const indices: number[] = [];
+  const extraPos: number[] = [];
+  const extraNorm: number[] = [];
+  const extraUv: number[] = [];
+  const addExtraVert = (
+    lx: number,
+    y: number,
+    lz: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    u: number,
+    v: number
+  ): number => {
+    const idx = totalVerts + extraPos.length / 3;
+    extraPos.push(lx, y, lz);
+    extraNorm.push(nx, ny, nz);
+    extraUv.push(u, v);
+    return idx;
+  };
+
   for (let iz = 0; iz < segs; iz++) {
     const quadCz = centerZ - half + (iz + 0.5) * step;
     const inTunnelZ = Math.abs(quadCz - tunnelZ) < tunnelHW;
     for (let ix = 0; ix < segs; ix++) {
-      if (isLod0 && inTunnelZ) {
-        const quadCx = centerX - half + (ix + 0.5) * step;
-        const inWestMouth = quadCx > tunnelMinX + 0.5 && quadCx < tunnelMinX + 18;
-        const inEastMouth = quadCx > tunnelMaxX - 18 && quadCx < tunnelMaxX - 0.5;
-        if (inWestMouth || inEastMouth) continue;
-      }
       const a = iz * stride + ix;
       const b = a + stride;
       const c = b + 1;
       const d = a + 1;
+
+      if (isLod0 && inTunnelZ) {
+        const quadCx = centerX - half + (ix + 0.5) * step;
+        const inWestMouth = quadCx > tunnelMinX && quadCx < tunnelMinX + 10.5;
+        const inEastMouth = quadCx > tunnelMaxX - 10.5 && quadCx < tunnelMaxX;
+        if (inWestMouth) {
+          const yd = positions[d * 3 + 1];
+          const yc = positions[c * 3 + 1];
+          const sx0 = Math.max(0.25, (yd - browY) / step);
+          const sx1 = Math.max(0.25, (yc - browY) / step);
+          const l0 = Math.hypot(sx0, 1);
+          const l1 = Math.hypot(sx1, 1);
+          const aBrow = addExtraVert(
+            positions[a * 3],
+            browY,
+            positions[a * 3 + 2],
+            -sx0 / l0,
+            1 / l0,
+            0,
+            uvs[a * 2],
+            uvs[a * 2 + 1]
+          );
+          const bBrow = addExtraVert(
+            positions[b * 3],
+            browY,
+            positions[b * 3 + 2],
+            -sx1 / l1,
+            1 / l1,
+            0,
+            uvs[b * 2],
+            uvs[b * 2 + 1]
+          );
+          indices.push(aBrow, bBrow, d, bBrow, c, d);
+          if (quadCz < tunnelZ) {
+            indices.push(a, d, aBrow, a, aBrow, d);
+          } else {
+            indices.push(b, bBrow, c, b, c, bBrow);
+          }
+          continue;
+        }
+        if (inEastMouth) {
+          const ya = positions[a * 3 + 1];
+          const yb = positions[b * 3 + 1];
+          const sx0 = Math.max(0.25, (ya - browY) / step);
+          const sx1 = Math.max(0.25, (yb - browY) / step);
+          const l0 = Math.hypot(sx0, 1);
+          const l1 = Math.hypot(sx1, 1);
+          const cBrow = addExtraVert(
+            positions[c * 3],
+            browY,
+            positions[c * 3 + 2],
+            sx1 / l1,
+            1 / l1,
+            0,
+            uvs[c * 2],
+            uvs[c * 2 + 1]
+          );
+          const dBrow = addExtraVert(
+            positions[d * 3],
+            browY,
+            positions[d * 3 + 2],
+            sx0 / l0,
+            1 / l0,
+            0,
+            uvs[d * 2],
+            uvs[d * 2 + 1]
+          );
+          indices.push(a, b, dBrow, b, cBrow, dBrow);
+          if (quadCz < tunnelZ) {
+            indices.push(a, d, dBrow, a, dBrow, d);
+          } else {
+            indices.push(b, cBrow, c, b, c, cBrow);
+          }
+          continue;
+        }
+      }
+
       indices.push(a, b, d, b, c, d);
     }
   }
@@ -131,7 +223,7 @@ function buildChunkGeometry(
       const t1 = edgeIndices[i + 1];
       const midWx = centerX + (positions[t0 * 3] + positions[t1 * 3]) * 0.5;
       const midWz = centerZ + (positions[t0 * 3 + 2] + positions[t1 * 3 + 2]) * 0.5;
-      // Never emit downward chunk skirts across the z=-480 mountain tunnel bore/mouth seam
+      // Never emit downward chunk skirts across the z=-480 mountain tunnel bore/mouth seams
       if (
         Math.abs(midWz - tunnelZ) < 16 &&
         midWx >= tunnelMinX - 24 &&
@@ -164,10 +256,28 @@ function buildChunkGeometry(
   addSkirtEdge(westEdge, false);
   addSkirtEdge(eastEdge, true);
 
+  let finalPos = positions;
+  let finalNorm = normals;
+  let finalUv = uvs;
+  if (extraPos.length > 0) {
+    const extraCount = extraPos.length / 3;
+    finalPos = new Float32Array((totalVerts + extraCount) * 3);
+    finalPos.set(positions);
+    finalPos.set(extraPos, totalVerts * 3);
+
+    finalNorm = new Float32Array((totalVerts + extraCount) * 3);
+    finalNorm.set(normals);
+    finalNorm.set(extraNorm, totalVerts * 3);
+
+    finalUv = new Float32Array((totalVerts + extraCount) * 2);
+    finalUv.set(uvs);
+    finalUv.set(extraUv, totalVerts * 2);
+  }
+
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setAttribute('position', new THREE.BufferAttribute(finalPos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(finalNorm, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(finalUv, 2));
   geo.setIndex(indices);
   geo.computeBoundingSphere();
   return geo;

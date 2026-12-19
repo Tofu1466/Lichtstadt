@@ -278,6 +278,15 @@ export interface MiniMapData {
   quarry?: { x: number; z: number; label: string };
   forestLabel?: { x: number; z: number; label: string };
   tunnel?: { x0: number; z0: number; x1: number; z1: number; label: string };
+  westHarbor?: { x: number; z: number; label: string };
+  airport?: {
+    x: number;
+    z: number;
+    runwayX: number;
+    runwayZ0: number;
+    runwayZ1: number;
+    label: string;
+  };
   serviceStations?: ServiceStationSpec[];
   roads: MiniMapRoadPath[];
 }
@@ -305,7 +314,7 @@ export interface MapTrafficDot {
   z: number;
 }
 
-export type PlayerMode = 'car' | 'foot' | 'sitting';
+export type PlayerMode = 'car' | 'foot' | 'sitting' | 'plane';
 
 export interface HudSnapshot {
   speedKmh: number;
@@ -334,6 +343,9 @@ export interface HudSnapshot {
   playerMode: PlayerMode;
   canExitCar: boolean;
   nearCar: boolean;
+  nearPlane?: boolean;
+  canExitPlane?: boolean;
+  throttlePct?: number;
   nearBench: boolean;
   benchLabel?: string;
 }

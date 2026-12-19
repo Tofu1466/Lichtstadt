@@ -33,7 +33,7 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
     new THREE.MeshStandardMaterial({ color: 0x5c626d, roughness: 0.9, metalness: 0.05 })
   );
   const darkTunnelMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x262a32, roughness: 0.92, metalness: 0.08 })
+    new THREE.MeshStandardMaterial({ color: 0x353b46, roughness: 0.9, metalness: 0.08 })
   );
   const hazardYellowMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0xdca02a, roughness: 0.52, metalness: 0.18 })
@@ -45,7 +45,7 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
     new THREE.MeshStandardMaterial({ color: 0x6b4c32, roughness: 0.92, metalness: 0.0 })
   );
   const rockMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x8f8778, roughness: 0.95, metalness: 0.02, flatShading: true })
+    new THREE.MeshStandardMaterial({ color: 0x354230, roughness: 0.96, metalness: 0.02, flatShading: true })
   );
   const beaconMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xffa726 }));
 
@@ -63,8 +63,8 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
     const tunnelGroup = new THREE.Group();
     tunnelGroup.position.set(midX, 0, t.z);
 
-    // Side concrete walls extending slightly past portals so the open LOD0 terrain hole seals flush!
-    const wallLen = len + 18;
+    // Side concrete walls ending cleanly inside the portal headwalls (never poking out past lintel)
+    const wallLen = len + 8;
     const wallGeo = trackGeo(new THREE.BoxGeometry(wallLen, wallH + 1.0, wallThick));
     const wallN = new THREE.Mesh(wallGeo, darkTunnelMat);
     wallN.position.set(0, t.floorY + wallH * 0.5, -(t.halfW + wallThick * 0.5));
@@ -74,72 +74,68 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
     wallS.receiveShadow = true;
     tunnelGroup.add(wallN, wallS);
 
-    // Curved ceiling vault slab sealing solidly into mountain rock above
-    const roofGeo = trackGeo(new THREE.BoxGeometry(wallLen, 2.2, (t.halfW + wallThick + 1.6) * 2));
+    // Ceiling slab sealing solidly beneath the mountain ridge
+    const roofGeo = trackGeo(new THREE.BoxGeometry(wallLen, 2.0, (t.halfW + wallThick + 1.4) * 2));
     const roof = new THREE.Mesh(roofGeo, darkTunnelMat);
-    roof.position.set(0, t.roofY + 1.0, 0);
+    roof.position.set(0, t.roofY + 0.95, 0);
     tunnelGroup.add(roof);
 
-    // Solid flared portal headwalls & angled wing walls at West & East entrances
-    const lintelGeo = trackGeo(new THREE.BoxGeometry(5.6, 2.8, (t.halfW + 4.8) * 2));
-    const cheekGeo = trackGeo(new THREE.BoxGeometry(10.0, wallH + 4.0, 5.2));
-    const wingGeo = trackGeo(new THREE.BoxGeometry(14.0, wallH + 2.4, 2.4));
+    // Solid flared concrete portal headwalls & angled wing walls at West & East entrances
+    const lintelGeo = trackGeo(new THREE.BoxGeometry(8.0, 3.2, (t.halfW + 4.8) * 2));
+    const cheekGeo = trackGeo(new THREE.BoxGeometry(11.0, wallH + 4.2, 5.4));
+    const wingGeo = trackGeo(new THREE.BoxGeometry(14.0, wallH + 1.4, 2.4));
+    tunnelGlowMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xffd590 }));
+    const portalSoffitGeo = trackGeo(new THREE.BoxGeometry(0.45, 0.24, t.halfW * 1.75));
 
     for (const side of [-1, 1]) {
-      const px = side * (len * 0.5 + 3.0);
-      // Heavy side buttress cheeks covering the full terrain hole border (z ∈ [-492, -468])
+      const px = side * (len * 0.5 + 2.6);
+      // Heavy side buttress cheeks covering the full terrain cut border (z ∈ [-493.2, -466.8])
       const cN = new THREE.Mesh(cheekGeo, concreteMat);
-      cN.position.set(px - side * 2.5, t.floorY + (wallH + 1.0) * 0.5, -(t.halfW + 2.65));
+      cN.position.set(px - side * 1.5, t.floorY + (wallH + 1.2) * 0.5, -(t.halfW + 2.7));
       cN.castShadow = true;
       cN.receiveShadow = true;
       const cS = new THREE.Mesh(cheekGeo, concreteMat);
-      cS.position.set(px - side * 2.5, t.floorY + (wallH + 1.0) * 0.5, t.halfW + 2.65);
+      cS.position.set(px - side * 1.5, t.floorY + (wallH + 1.2) * 0.5, t.halfW + 2.7);
       cS.castShadow = true;
       cS.receiveShadow = true;
 
-      // Angled flared retaining wing walls guiding smoothly into the hillside
+      // Angled flared retaining wing walls guiding smoothly into the hillside embankment
       for (const zs of [-1, 1]) {
         const wing = new THREE.Mesh(wingGeo, concreteMat);
-        wing.position.set(px + side * 6.5, t.floorY + wallH * 0.36, zs * (t.halfW + 4.6));
+        wing.position.set(px + side * 6.8, t.floorY + wallH * 0.34, zs * (t.halfW + 4.7));
         wing.rotation.y = side * zs * -0.42;
         wing.receiveShadow = true;
         tunnelGroup.add(wing);
       }
 
       const lintel = new THREE.Mesh(lintelGeo, concreteMat);
-      lintel.position.set(px, t.roofY + 1.4, 0);
+      lintel.position.set(px, t.roofY + 1.6, 0);
       lintel.castShadow = true;
       lintel.receiveShadow = true;
 
-      // Sculpted stone/rock retaining slope collar above the portal (replaces boxy flat slab!)
-      const rockCollar = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(16.0, 14.0, (t.halfW + 10.0) * 2)),
-        rockMat
-      );
-      rockCollar.position.set(px - side * 7.8, t.roofY + 8.6, 0);
-      rockCollar.rotation.z = side * 0.24;
-      rockCollar.castShadow = true;
-      rockCollar.receiveShadow = true;
-
-      // Upper narrow concrete coping beam
+      // Upper concrete coping beam crowning the portal face
       const capBeam = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(2.8, 1.4, (t.halfW + 5.6) * 2)),
+        trackGeo(new THREE.BoxGeometry(3.2, 1.3, (t.halfW + 5.6) * 2)),
         concreteMat
       );
-      capBeam.position.set(px + side * 1.4, t.roofY + 3.0, 0);
+      capBeam.position.set(px + side * 2.4, t.roofY + 3.2, 0);
 
-      // Hazard clearance stripe bar on portal lintel
+      // Hazard clearance stripe bar & warm entry soffit light on portal lintel
       const bar = new THREE.Mesh(
         trackGeo(new THREE.BoxGeometry(0.45, 0.72, t.halfW * 2.0)),
         hazardYellowMat
       );
-      bar.position.set(px + side * 2.85, t.roofY + 0.55, 0);
-      tunnelGroup.add(cN, cS, lintel, capBeam, rockCollar, bar);
+      bar.position.set(px + side * 4.05, t.roofY + 0.65, 0);
+
+      const portalSoffit = new THREE.Mesh(portalSoffitGeo, tunnelGlowMat);
+      portalSoffit.position.set(px + side * 3.2, t.roofY - 0.1, 0);
+
+      tunnelGroup.add(cN, cS, lintel, capBeam, bar, portalSoffit);
 
       // Subtle glowing clearance beacons flanking portal entry
       for (const zs of [-1, 1]) {
         const lamp = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.45, 0.45, 0.45)), beaconMat);
-        lamp.position.set(px + side * 2.9, t.floorY + 3.8, zs * (t.halfW + 0.85));
+        lamp.position.set(px + side * 4.1, t.floorY + 3.8, zs * (t.halfW + 0.85));
         tunnelGroup.add(lamp);
       }
     }
@@ -153,7 +149,6 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
     tunnelGroup.add(curbN, curbS);
 
     // Warm overhead sodium ceiling light strips (instanced for single draw call!)
-    tunnelGlowMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xffd590 }));
     const stripGeo = trackGeo(new THREE.BoxGeometry(4.2, 0.22, 1.35));
     const stripCount = Math.floor(len / 20);
     const instStrips = new THREE.InstancedMesh(stripGeo, tunnelGlowMat, stripCount);

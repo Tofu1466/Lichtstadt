@@ -6,6 +6,7 @@ import { CityTextureAtlas } from './textures';
 import {
   buildNpcCarModel,
   buildTractorModel,
+  buildTruckModel,
   BuiltVehicleModel,
   createSharedTrafficAssets,
   VehicleArchetype,
@@ -30,9 +31,11 @@ type ParkState =
   | 'exiting_lot'
   | 'lot_uturn';
 
+type VehicleKind = 'car' | 'tractor' | 'truck';
+
 interface TrafficVehicle {
   id: number;
-  kind: 'car' | 'tractor';
+  kind: VehicleKind;
   archetype: VehicleArchetype;
   model: BuiltVehicleModel;
   edge: RoadEdge;
@@ -135,7 +138,7 @@ const CAR_PALETTE = [
 ];
 
 const ARCHETYPE_WEIGHTS: Array<{
-  type: Exclude<VehicleArchetype, 'tractor'>;
+  type: Exclude<VehicleArchetype, 'tractor' | 'truck'>;
   weight: number;
   speedRange: [number, number];
 }> = [
@@ -144,6 +147,13 @@ const ARCHETYPE_WEIGHTS: Array<{
   { type: 'coupe', weight: 18, speedRange: [1.2, 1.38] },
   { type: 'suv', weight: 16, speedRange: [0.85, 1.05] },
   { type: 'van', weight: 10, speedRange: [0.68, 0.84] },
+];
+
+const TRUCK_PALETTE = [
+  0x1e4e79, // Freight blue
+  0x9a342c, // Cargo crimson
+  0xd98a1e, // Logistics amber
+  0x265947, // Nordic pine
 ];
 
 // Reusable zero-GC math helpers
@@ -203,12 +213,12 @@ function sampleEdgeAt(
 function chooseNextOut(
   edge: RoadEdge,
   rng: () => number,
-  isTractor: boolean,
+  kind: VehicleKind,
   network: TrafficNetwork
 ): EdgeOutgoing | null {
   const outs = edge.outgoing;
   if (outs.length === 0) return null;
-  if (isTractor) {
+  if (kind === 'tractor') {
     // Tractor stays strictly on the scenic outer coastal highway loop forever!
     for (const o of outs) {
       const target = network.edges.get(o.edgeId);
@@ -216,12 +226,34 @@ function chooseNextOut(
     }
     return outs[0];
   }
+
+  // LKWs strongly prefer Airport Boulevard, Highway Cargo Loop & wider Harbor/East avenues, and skip tight lighthouse parking stalls
   let totalW = 0;
-  for (const o of outs) totalW += o.weight;
-  let r = rng() * totalW;
+  const weights: number[] = [];
   for (const o of outs) {
-    r -= o.weight;
-    if (r <= 0) return o;
+    let w = o.weight;
+    if (kind === 'truck') {
+      const turnEdge = network.edges.get(o.edgeId);
+      const nextOutId = turnEdge?.outgoing[0]?.edgeId ?? o.edgeId;
+      if (nextOutId === network.lotEntryEdgeId) {
+        w = 0;
+      } else if (nextOutId === 'ap_c_144_-164__ap_forecourt') {
+        w *= 8.5;
+      } else if (nextOutId.includes('c_144_-164') || nextOutId.startsWith('hw_')) {
+        w *= 2.4;
+      } else if (turnEdge?.kind === 'turn') {
+        const dest = network.edges.get(nextOutId);
+        if (dest?.kind === 'village') w *= 0.25;
+      }
+    }
+    weights.push(w);
+    totalW += w;
+  }
+  if (totalW <= 0) return outs[0];
+  let r = rng() * totalW;
+  for (let i = 0; i < outs.length; i++) {
+    r -= weights[i];
+    if (r <= 0) return outs[i];
   }
   return outs[outs.length - 1];
 }
@@ -388,7 +420,8 @@ export function createTrafficSystem(
     sFrac: number,
     options?: {
       isTractor?: boolean;
-      forcedArchetype?: Exclude<VehicleArchetype, 'tractor'>;
+      isTruck?: boolean;
+      forcedArchetype?: Exclude<VehicleArchetype, 'tractor' | 'truck'>;
       forcedSpeedFactor?: number;
       forcedColor?: number;
     }
@@ -396,6 +429,8 @@ export function createTrafficSystem(
     const edge = network.edges.get(edgeId);
     if (!edge) return null;
     const isTractor = options?.isTractor ?? false;
+    const isTruck = !isTractor && (options?.isTruck ?? false);
+    const kind: VehicleKind = isTractor ? 'tractor' : isTruck ? 'truck' : 'car';
 
     let model: BuiltVehicleModel;
     let archetype: VehicleArchetype;
@@ -406,6 +441,16 @@ export function createTrafficSystem(
       model = buildTractorModel(shared, headlightsGlobalOn, trackGeo, trackMat);
       speedFactor = 1.0;
       if (model.lights.trailerGroup) group.add(model.lights.trailerGroup);
+    } else if (isTruck) {
+      archetype = 'truck';
+      model = buildTruckModel(
+        options?.forcedColor ?? pick(rng, TRUCK_PALETTE),
+        shared,
+        headlightsGlobalOn,
+        trackGeo,
+        trackMat
+      );
+      speedFactor = options?.forcedSpeedFactor ?? randRange(rng, 0.78, 0.9);
     } else {
       const arch = options?.forcedArchetype
         ? ARCHETYPE_WEIGHTS.find((a) => a.type === options.forcedArchetype) ?? ARCHETYPE_WEIGHTS[0]
@@ -426,14 +471,14 @@ export function createTrafficSystem(
     const pt = sampleEdgeAt(edge, s);
     const v: TrafficVehicle = {
       id: nextId++,
-      kind: isTractor ? 'tractor' : 'car',
+      kind,
       archetype,
       model,
       edge,
       s,
-      plannedOut: chooseNextOut(edge, rng, isTractor, network),
+      plannedOut: chooseNextOut(edge, rng, kind, network),
       speedFactor,
-      speed: isTractor ? 7.6 : Math.min(edge.speedLimit * speedFactor, 18),
+      speed: isTractor ? 7.6 : Math.min(edge.speedLimit * speedFactor, isTruck ? 15.5 : 18),
       braking: false,
       blinker: 'none',
       lateralOffset: 0,
@@ -456,13 +501,11 @@ export function createTrafficSystem(
       overtakeLatStart: 0,
       overtakeLatTarget: 0,
       latVelSmoothed: 0,
-      hornPitch: isTractor
-        ? 0.72
-        : archetype === 'van' || archetype === 'suv'
-          ? randRange(rng, 0.82, 0.92)
-          : archetype === 'coupe' || archetype === 'compact'
-            ? randRange(rng, 1.06, 1.18)
-            : randRange(rng, 0.94, 1.06),
+      hornPitch: isTractor ? 0.72 : isTruck ? randRange(rng, 0.62, 0.74) : archetype === 'van' || archetype === 'suv'
+        ? randRange(rng, 0.82, 0.92)
+        : archetype === 'coupe' || archetype === 'compact'
+          ? randRange(rng, 1.06, 1.18)
+          : randRange(rng, 0.94, 1.06),
       hornCooldown: 0,
       highBeamFlashTimer: 0,
       playerBlockTimer: 0,
@@ -609,6 +652,12 @@ export function createTrafficSystem(
   spawnOnEdge('vl_v_712_-152__v_712_0', 0.55);
   spawnOnEdge('lh_v_712_0__lh_lot', 0.3);
 
+  // --- 4. Spawn Cargo LKWs running routes between Downtown / Harbor / Coastal Highway <-> Airport ---
+  spawnOnEdge('ap_c_144_-164__ap_forecourt', 0.42, { isTruck: true, forcedColor: TRUCK_PALETTE[0] });
+  spawnOnEdge('ap_ap_forecourt__c_144_-164', 0.32, { isTruck: true, forcedColor: TRUCK_PALETTE[1] });
+  spawnOnEdge('hw_cw_c_144_-164__c_64_-164', 0.25, { isTruck: true, forcedColor: TRUCK_PALETTE[2] });
+  spawnOnEdge('hw_ccw_c_144_-164__v_712_-152', 0.72, { isTruck: true, forcedColor: TRUCK_PALETTE[3] });
+
   // Helper: find a free parking stall (checks both NPC reservations AND player's car!)
   const findFreeStall = (playerX: number, playerZ: number): number => {
     const free: number[] = [];
@@ -626,11 +675,11 @@ export function createTrafficSystem(
     const prevEdge = v.edge;
     let chosen = v.plannedOut;
     if (!chosen) {
-      chosen = chooseNextOut(prevEdge, rng, v.kind === 'tractor', network);
+      chosen = chooseNextOut(prevEdge, rng, v.kind, network);
     }
     if (!chosen) {
       v.s = 0;
-      v.plannedOut = chooseNextOut(prevEdge, rng, v.kind === 'tractor', network);
+      v.plannedOut = chooseNextOut(prevEdge, rng, v.kind, network);
       return;
     }
     const nextEdge = network.edges.get(chosen.edgeId);
@@ -640,7 +689,7 @@ export function createTrafficSystem(
     }
     v.edge = nextEdge;
     v.s = Math.min(nextEdge.length - 0.1, Math.max(0, leftover));
-    v.plannedOut = chooseNextOut(nextEdge, rng, v.kind === 'tractor', network);
+    v.plannedOut = chooseNextOut(nextEdge, rng, v.kind, network);
 
     // If vehicle just transitioned onto a non-overtake edge, finish merging smoothly
     const keepBypass =
@@ -1328,7 +1377,7 @@ export function createTrafficSystem(
         const exitEdge = network.edges.get(network.lotExitEdgeId)!;
         v.edge = exitEdge;
         v.s = 0.2;
-        v.plannedOut = chooseNextOut(exitEdge, rng, false, network);
+        v.plannedOut = chooseNextOut(exitEdge, rng, 'car', network);
         v.parkState = 'driving';
       }
       return;
@@ -1375,7 +1424,7 @@ export function createTrafficSystem(
         const exitEdge = network.edges.get(network.lotExitEdgeId)!;
         v.edge = exitEdge;
         v.s = 0.2;
-        v.plannedOut = chooseNextOut(exitEdge, rng, false, network);
+        v.plannedOut = chooseNextOut(exitEdge, rng, 'car', network);
         v.parkState = 'driving';
       }
     }
@@ -1929,7 +1978,7 @@ export function createTrafficSystem(
               : 7.4;
           v.speed = Math.max(targetSpeed, v.speed - decel * dt);
         } else {
-          const accel = isTractor ? 2.4 : v.archetype === 'coupe' ? 8.2 : 5.6;
+          const accel = isTractor ? 2.4 : v.kind === 'truck' ? 3.5 : v.archetype === 'coupe' ? 8.2 : 5.6;
           v.speed = Math.min(targetSpeed, v.speed + accel * dt);
         }
         // Hard anti-overlap clamp: never coast or clip inside another vehicle ahead!

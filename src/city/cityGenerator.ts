@@ -4,6 +4,8 @@ import { BenchSpot, buildBeachArea } from './beachBuilder';
 import { createPedestrianSystem } from './characters';
 import { createChunkedTerrain } from './chunkTerrain';
 import {
+  AIRPORT_CENTER,
+  AIRPORT_RUNWAY,
   CITY_Y,
   createIslandModel,
   FOREST_CLEARING,
@@ -19,6 +21,7 @@ import {
   ROUNDABOUT_CENTER,
   ROUNDABOUT_OUTER_R,
   SUMMIT_TURNAROUND_R,
+  WEST_HARBOR_CENTER,
 } from './islandTerrain';
 import { buildIslandNature } from './natureBuilder';
 import { buildWorldLandmarks } from './worldLandmarks';
@@ -1105,6 +1108,19 @@ export function generateIslandWorld(
       x1: NORTH_TUNNEL.maxX,
       z1: NORTH_TUNNEL.z,
       label: 'Tunnel',
+    },
+    westHarbor: {
+      x: WEST_HARBOR_CENTER.x,
+      z: WEST_HARBOR_CENTER.z,
+      label: WEST_HARBOR_CENTER.label,
+    },
+    airport: {
+      x: AIRPORT_CENTER.x,
+      z: AIRPORT_CENTER.z,
+      runwayX: AIRPORT_RUNWAY.x,
+      runwayZ0: AIRPORT_RUNWAY.zMin,
+      runwayZ1: AIRPORT_RUNWAY.zMax,
+      label: AIRPORT_CENTER.label,
     },
     serviceStations: island.serviceStations,
     roads: island.roads.map((r) => ({

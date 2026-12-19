@@ -1,11 +1,12 @@
 import { Maximize2 } from 'lucide-react';
-import { MapTrafficDot, MiniMapData, Point2D } from '../city/types';
+import { MapTrafficDot, MiniMapData, PlayerMode, Point2D } from '../city/types';
 
 interface MiniMapProps {
   data: MiniMapData | null;
   carX: number;
   carZ: number;
   headingRad: number;
+  playerMode?: PlayerMode;
   trafficDots?: MapTrafficDot[];
   onOpen?: () => void;
   mapKeyLabel?: string;
@@ -30,6 +31,7 @@ export function MiniMap({
   carX,
   carZ,
   headingRad,
+  playerMode = 'car',
   trafficDots,
   onOpen,
   mapKeyLabel = 'K',
@@ -156,6 +158,44 @@ export function MiniMap({
           />
         )}
 
+        {/* West Harbor Marker */}
+        {data?.westHarbor && (
+          <rect
+            x={sx(data.westHarbor.x) - 1.6}
+            y={sz(data.westHarbor.z) - 1.6}
+            width={3.2}
+            height={3.2}
+            rx={0.5}
+            fill="#94a3b8"
+            stroke="#091522"
+            strokeWidth="0.4"
+          />
+        )}
+
+        {/* Airport Runway Strip */}
+        {data?.airport && (
+          <g>
+            <line
+              x1={sx(data.airport.runwayX)}
+              y1={sz(data.airport.runwayZ0)}
+              x2={sx(data.airport.runwayX)}
+              y2={sz(data.airport.runwayZ1)}
+              stroke="#1e293b"
+              strokeWidth="2.8"
+              strokeLinecap="butt"
+            />
+            <line
+              x1={sx(data.airport.runwayX)}
+              y1={sz(data.airport.runwayZ0) + 1}
+              x2={sx(data.airport.runwayX)}
+              y2={sz(data.airport.runwayZ1) - 1}
+              stroke="#facc15"
+              strokeWidth="0.55"
+              strokeDasharray="1.3 1.1"
+            />
+          </g>
+        )}
+
         {/* Service Station Markers (Werkstatt & Tankstellen) */}
         {data?.serviceStations?.map((st) => (
           <rect
@@ -169,14 +209,23 @@ export function MiniMap({
           />
         ))}
 
-        {/* Player Car Arrow */}
+        {/* Player Vehicle / Plane Marker */}
         <g transform={`translate(${px}, ${py}) rotate(${deg})`}>
-          <polygon
-            points="0,-4.4 3.0,3.2 0,1.7 -3.0,3.2"
-            fill="#f59e0b"
-            stroke="#091522"
-            strokeWidth="0.6"
-          />
+          {playerMode === 'plane' ? (
+            <path
+              d="M0,-4.8 L0.9,-1.7 L4.6,0.4 L4.6,1.5 L0.9,0.4 L0.7,3.1 L2.1,4.1 L2.1,4.8 L0,4.2 L-2.1,4.8 L-2.1,4.1 L-0.7,3.1 L-0.9,0.4 L-4.6,1.5 L-4.6,0.4 L-0.9,-1.7 Z"
+              fill="#38bdf8"
+              stroke="#091522"
+              strokeWidth="0.55"
+            />
+          ) : (
+            <polygon
+              points="0,-4.4 3.0,3.2 0,1.7 -3.0,3.2"
+              fill="#f59e0b"
+              stroke="#091522"
+              strokeWidth="0.6"
+            />
+          )}
         </g>
       </svg>
       {onOpen && (
