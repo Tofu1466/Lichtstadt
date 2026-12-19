@@ -10,6 +10,7 @@ export type KeybindAction =
   | 'cameraReset'
   | 'headlights'
   | 'horn'
+  | 'interact'
   | 'music'
   | 'reset'
   | 'toggleHud';
@@ -35,6 +36,7 @@ export const KEYBIND_LIST: KeybindMeta[] = [
   { action: 'toggleHud', label: 'HUD ein-/ausblenden', group: 'Ansicht & Karte' },
   { action: 'headlights', label: 'Scheinwerfer', group: 'Fahrzeug & HUD' },
   { action: 'horn', label: 'Hupe', group: 'Fahrzeug & HUD' },
+  { action: 'interact', label: 'Aus-/Einsteigen / Sitzen', group: 'Fahrzeug & HUD' },
   { action: 'music', label: 'Musik ein / aus', group: 'Fahrzeug & HUD' },
   { action: 'reset', label: 'Zurücksetzen', group: 'Fahrzeug & HUD' },
 ];
@@ -51,6 +53,7 @@ export const DEFAULT_KEYBINDS: KeybindMap = {
   cameraReset: 'KeyV',
   headlights: 'KeyL',
   horn: 'KeyE',
+  interact: 'KeyF',
   music: 'KeyM',
   reset: 'KeyR',
   toggleHud: 'KeyH',

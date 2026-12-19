@@ -73,6 +73,15 @@ export function MiniMap({
           />
         ))}
 
+        {/* Sandy Beach */}
+        {data?.beachPoly && data.beachPoly.length > 2 && (
+          <path
+            d={toPath(data.beachPoly, sx, sz, true)}
+            fill="#e5c88e"
+            opacity="0.92"
+          />
+        )}
+
         {/* Roads */}
         {data?.roads.map((r, i) => {
           const isBridge = r.kind === 'bridge' || r.kind === 'viaduct';

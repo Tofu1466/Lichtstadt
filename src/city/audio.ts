@@ -651,6 +651,71 @@ export class EngineAudio {
     }, 1050);
   }
 
+  /**
+   * Subtle mechanical gear shift click + soft clutch/intake relief pulse.
+   */
+  public playGearShift(upshift: boolean, boosting = false) {
+    if (this.muted || !this.initialized || !this.ctx || !this.compressor) return;
+    if (this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    // Tactile short mechanical selector thud/click
+    const clickOsc = this.ctx.createOscillator();
+    clickOsc.type = 'triangle';
+    clickOsc.frequency.setValueAtTime(upshift ? 185 : 230, now);
+    clickOsc.frequency.exponentialRampToValueAtTime(upshift ? 72 : 95, now + 0.055);
+
+    const clickGain = this.ctx.createGain();
+    clickGain.gain.setValueAtTime(0.0001, now);
+    clickGain.gain.linearRampToValueAtTime(upshift ? 0.14 : 0.11, now + 0.006);
+    clickGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.065);
+
+    clickOsc.connect(clickGain);
+    clickGain.connect(this.compressor);
+    clickOsc.start(now);
+    clickOsc.stop(now + 0.075);
+
+    // Subtle intake / wastegate relief whoosh on high-load upshift
+    if (upshift && this.pinkBuffer) {
+      const puffSrc = this.ctx.createBufferSource();
+      puffSrc.buffer = this.pinkBuffer;
+
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(boosting ? 1850 : 1250, now);
+      bp.frequency.exponentialRampToValueAtTime(520, now + 0.13);
+      bp.Q.value = 1.6;
+
+      const puffGain = this.ctx.createGain();
+      puffGain.gain.setValueAtTime(0.0001, now);
+      puffGain.gain.linearRampToValueAtTime(boosting ? 0.075 : 0.032, now + 0.014);
+      puffGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
+
+      puffSrc.connect(bp);
+      bp.connect(puffGain);
+      puffGain.connect(this.compressor);
+      puffSrc.start(now, Math.random() * 1.4, 0.16);
+      window.setTimeout(() => {
+        try {
+          puffSrc.disconnect();
+          bp.disconnect();
+          puffGain.disconnect();
+        } catch {
+          // ignore
+        }
+      }, 240);
+    }
+
+    window.setTimeout(() => {
+      try {
+        clickOsc.disconnect();
+        clickGain.disconnect();
+      } catch {
+        // ignore
+      }
+    }, 150);
+  }
+
   private playCityMicroChime(pan: number) {
     if (!this.ctx || !this.compressor || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
@@ -694,7 +759,9 @@ export class EngineAudio {
     npcSources: NpcAudioSource[],
     offroadFactor = 0,
     airborne = false,
-    rpmNormOverride?: number
+    rpmNormOverride?: number,
+    shifting = false,
+    driftIntensity = 1
   ) {
     if (!this.initialized || !this.ctx || this.ctx.state !== 'running') {
       return;
@@ -704,7 +771,7 @@ export class EngineAudio {
     this.ambientClock += dt;
     const normSpeed = Math.min(1, speedAbs / 44);
 
-    // --- 1. Smooth 6-Gear Player Engine (Warm, Non-Annoying) ---
+    // --- 1. Smooth 6-Gear Player Engine (Warm, Responsive Gear Drops) ---
     if (
       this.engSubOsc &&
       this.engMidOsc &&
@@ -716,9 +783,8 @@ export class EngineAudio {
       this.turboGain &&
       this.turboFilter
     ) {
-      // Smooth continuous gear curve matching 6-speed car without harsh saw-tooth jumps
       const speedKmh = speedAbs * 3.6;
-      const gearThresholds = [0, 26, 52, 80, 108, 134, 175];
+      const gearThresholds = [0, 28, 56, 86, 116, 146, 182];
       let gear = 1;
       for (let g = 1; g < gearThresholds.length; g++) {
         if (speedKmh >= gearThresholds[g]) gear = Math.min(6, g + 1);
@@ -733,34 +799,41 @@ export class EngineAudio {
             ? 0.08
             : 0.24 + inGearFrac * 0.62 + (throttleActive ? 0.1 : 0) + (boosting ? 0.16 : 0);
 
-      // Gentle damping smooths gear upshifts organically
-      this.smoothRpm += (targetRpm - this.smoothRpm) * Math.min(1, dt * 7.5);
+      // Faster response when using physics gearbox RPM so upshift drops are crisp & audible!
+      const rpmRate = rpmNormOverride !== undefined ? 18.0 : 7.5;
+      this.smoothRpm += (targetRpm - this.smoothRpm) * Math.min(1, dt * rpmRate);
 
-      const baseFreq = 34 + this.smoothRpm * 56 + (boosting ? 11 : 0);
-      this.engSubOsc.frequency.setTargetAtTime(baseFreq, now, 0.06);
-      this.engMidOsc.frequency.setTargetAtTime(baseFreq * 2.0, now, 0.06);
-      this.engGrowlOsc.frequency.setTargetAtTime(baseFreq * 1.5, now, 0.06);
+      const baseFreq = 33 + this.smoothRpm * 58 + (boosting && !shifting ? 10 : 0);
+      this.engSubOsc.frequency.setTargetAtTime(baseFreq, now, 0.035);
+      this.engMidOsc.frequency.setTargetAtTime(baseFreq * 2.0, now, 0.035);
+      this.engGrowlOsc.frequency.setTargetAtTime(baseFreq * 1.5, now, 0.035);
 
-      // Quiet idle/coast, warm responsive swell only when accelerating/boosting
-      const loadFactor = boosting ? 1.0 : throttleActive ? 0.82 : 0.42;
-      const cutoff = 110 + this.smoothRpm * 230 * loadFactor + (boosting ? 130 : 0);
-      this.engFilterA.frequency.setTargetAtTime(cutoff, now, 0.08);
-      this.engFilterB.frequency.setTargetAtTime(cutoff * 1.55, now, 0.08);
-      this.engGrowlGain.gain.setTargetAtTime(0.08 + loadFactor * 0.09, now, 0.08);
+      // Momentarily unload engine tone while clutch is disengaged during a shift
+      const loadFactor = shifting ? 0.28 : boosting ? 1.0 : throttleActive ? 0.84 : 0.42;
+      const cutoff = 110 + this.smoothRpm * 240 * loadFactor + (boosting && !shifting ? 125 : 0);
+      this.engFilterA.frequency.setTargetAtTime(cutoff, now, 0.045);
+      this.engFilterB.frequency.setTargetAtTime(cutoff * 1.55, now, 0.045);
+      this.engGrowlGain.gain.setTargetAtTime(0.07 + loadFactor * 0.1, now, 0.05);
 
       const targetEngGain =
         speedAbs < 0.8
           ? 0.048
-          : 0.065 + normSpeed * 0.055 + (throttleActive ? 0.032 : 0) + (boosting ? 0.035 : 0);
-      this.engGain.gain.setTargetAtTime(targetEngGain, now, 0.09);
+          : (0.062 + normSpeed * 0.055 + (throttleActive ? 0.032 : 0) + (boosting ? 0.032 : 0)) *
+            (shifting ? 0.62 : 1.0);
+      this.engGain.gain.setTargetAtTime(targetEngGain, now, 0.045);
 
       // Subtle intake/turbo whoosh on acceleration & boost
-      const turboTarget = boosting ? 0.075 : throttleActive && normSpeed > 0.25 ? normSpeed * 0.03 : 0;
-      this.turboFilter.frequency.setTargetAtTime(520 + normSpeed * 820, now, 0.1);
-      this.turboGain.gain.setTargetAtTime(turboTarget, now, 0.12);
+      const turboTarget =
+        !shifting && boosting
+          ? 0.075
+          : !shifting && throttleActive && normSpeed > 0.25
+            ? normSpeed * 0.03
+            : 0;
+      this.turboFilter.frequency.setTargetAtTime(520 + normSpeed * 820, now, 0.08);
+      this.turboGain.gain.setTargetAtTime(turboTarget, now, 0.06);
     }
 
-    // --- 2. Tires & Driving Wind (hushed in mid-air, rougher offroad) ---
+    // --- 2. Tires & Driving Wind (hushed in mid-air, scaled by actual drift slip!) ---
     if (this.tireRollGain && this.tireDriftGain) {
       const groundMult = airborne ? 0 : 1;
       const offroadBoost = 1 + offroadFactor * 0.85;
@@ -769,12 +842,13 @@ export class EngineAudio {
         now,
         0.08
       );
+      const slipScale = Math.max(0.15, Math.min(1.25, driftIntensity));
       this.tireDriftGain.gain.setTargetAtTime(
         drifting && !airborne && speedAbs > 4
-          ? Math.min(0.19, Math.max(0.05, normSpeed * 0.22) * (1 - offroadFactor * 0.35))
+          ? Math.min(0.22, Math.max(0.04, normSpeed * 0.22) * slipScale * (1 - offroadFactor * 0.35))
           : 0,
         now,
-        0.05
+        0.04
       );
     }
 

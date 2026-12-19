@@ -681,6 +681,9 @@ export function createTrafficSystem(
 
     const myLatLane = v.lateralOffset;
 
+    const vInRoundabout =
+      v.edge.isRoundaboutRing || v.edge.id.startsWith('rb_') || v.edge.kind === 'turn';
+
     const testBox = (
       ox: number,
       oy: number,
@@ -691,19 +694,23 @@ export function createTrafficSystem(
       ofx: number,
       ofz: number,
       id: number,
-      isSigStop: boolean
+      isSigStop: boolean,
+      oInRoundabout = false
     ) => {
       if (Math.abs(v.y - oy) > 2.8) return;
       const dx = ox - v.x;
       const dz = oz - v.z;
       const along = dx * v.fx + dz * v.fz;
-      if (along <= 0.15 || along > 68) return;
+      if (along <= 0.1 || along > 68) return;
       const latDiff = Math.abs(dx * v.rx + dz * v.rz);
-      const laneThresh = v.model.halfWidth + ohWid + 0.65;
+      const mergeZone = vInRoundabout || oInRoundabout;
+      const laneThresh =
+        v.model.halfWidth + ohWid + (mergeZone && along < 16 ? 1.55 : 0.72);
       if (latDiff > laneThresh) return;
-      // Ignore oncoming vehicles ONLY when strictly inside our own right lane
+      // Ignore oncoming vehicles ONLY when strictly inside our own right lane on straights
       const headingDot = v.fx * ofx + v.fz * ofz;
-      if (headingDot < -0.4 && Math.abs(myLatLane) < 1.35) return;
+      if (!mergeZone && headingDot < -0.4 && Math.abs(myLatLane) < 1.35) return;
+      if (mergeZone && headingDot < -0.72) return;
 
       const gap = along - (v.model.halfLength + ohLen);
       if (gap < bestGap) {
@@ -715,12 +722,14 @@ export function createTrafficSystem(
       }
     };
 
-    // Other NPC vehicles (world-space + same-edge curved-road arc check so curves NEVER hide a car ahead!)
+    // Other NPC vehicles (world-space + same/next/planned-edge curved-road arc check so curves NEVER hide a car ahead!)
     for (const o of vehicles) {
       if (o.id === v.id) continue;
       if (o.parkState === 'parked') continue;
       const isSigStopped =
         o.speed < 0.8 && o.edge.signalStop !== null && o.edge.signalStop.stopS - o.s < 26;
+      const oInRoundabout =
+        o.edge.isRoundaboutRing || o.edge.id.startsWith('rb_') || o.edge.kind === 'turn';
       testBox(
         o.x,
         o.y,
@@ -731,16 +740,18 @@ export function createTrafficSystem(
         o.fx,
         o.fz,
         o.id,
-        isSigStopped
+        isSigStopped,
+        oInRoundabout
       );
 
-      // Arc-length backup check on same highway/city edge or immediately following highway edge
+      // Arc-length backup check on same edge, next highway edge, OR planned outgoing edge (roundabout/exits/turns!)
       const sameEdgeAhead = o.edge.id === v.edge.id && o.s > v.s;
       const nextEdgeAhead =
-        v.edge.nextHighwayEdgeId !== undefined && o.edge.id === v.edge.nextHighwayEdgeId;
+        (v.edge.nextHighwayEdgeId !== undefined && o.edge.id === v.edge.nextHighwayEdgeId) ||
+        (v.plannedOut !== null && o.edge.id === v.plannedOut.edgeId);
       if (
         (sameEdgeAhead || nextEdgeAhead) &&
-        Math.abs(o.lateralOffset - v.lateralOffset) < v.model.halfWidth + o.model.halfWidth + 0.6
+        Math.abs(o.lateralOffset - v.lateralOffset) < v.model.halfWidth + o.model.halfWidth + 0.85
       ) {
         const arcAlong = sameEdgeAhead ? o.s - v.s : v.edge.length - v.s + o.s;
         if (arcAlong > 0.1 && arcAlong < 68) {
@@ -1098,30 +1109,46 @@ export function createTrafficSystem(
     return true;
   };
 
-  // Soft roundabout yield check so cars entering the ring wait briefly for cars inside (and the player!)
+  // Roundabout yield check so cars entering the ring wait cleanly for cars inside & exiting (and the player!)
   const shouldYieldAtRoundabout = (
     v: TrafficVehicle,
     playerX: number,
     playerY: number,
     playerZ: number
   ): boolean => {
-    if (!v.edge.outgoing.some((o) => o.edgeId.startsWith('rb_ent_'))) return false;
-    if (v.edge.length - v.s > 13.0) return false;
+    const isEntering = v.edge.id.startsWith('rb_ent_');
+    const isApproaching = v.edge.outgoing.some((o) => o.edgeId.startsWith('rb_ent_'));
+    if (!isEntering && !isApproaching) return false;
+    if (isApproaching && v.edge.length - v.s > 16.0) return false;
+    if (isEntering && v.edge.length - v.s > 18.0) return false;
+
+    const endPt = sampleEdgeAt(v.edge, v.edge.length);
     if (Math.abs(v.y - playerY) <= 3.0) {
-      const pd = Math.hypot(playerX - v.x, playerZ - v.z);
-      if (pd < 18.0) {
+      const pd = Math.hypot(playerX - endPt.x, playerZ - endPt.z);
+      if (pd < 20.0) {
         const along = (playerX - v.x) * v.fx + (playerZ - v.z) * v.fz;
-        if (along > -2 && along < 16) return true;
+        if (along > -2 && along < 19) return true;
       }
     }
     for (const o of vehicles) {
-      if (o.id === v.id || !o.edge.isRoundaboutRing) continue;
+      if (o.id === v.id || o.parkState === 'parked') continue;
+      const inConflictZone =
+        o.edge.isRoundaboutRing || o.edge.id.startsWith('rb_ex_');
+      if (!inConflictZone) continue;
+      const dxEnd = o.x - endPt.x;
+      const dzEnd = o.z - endPt.z;
+      const distEnd = Math.hypot(dxEnd, dzEnd);
+      if (distEnd < 22.5) {
+        // Ignore a ring car that has already safely driven far past our entry point
+        const oMovingToward = -(dxEnd * o.fx + dzEnd * o.fz) > -6.5;
+        if (oMovingToward) return true;
+      }
       const dx = o.x - v.x;
       const dz = o.z - v.z;
       const dist = Math.hypot(dx, dz);
-      if (dist < 18.5) {
+      if (dist < 17.5) {
         const along = dx * v.fx + dz * v.fz;
-        if (along > -3 && along < 15) return true;
+        if (along > -1 && along < 16) return true;
       }
     }
     return false;
@@ -2036,6 +2063,45 @@ export function createTrafficSystem(
         }
 
         updateLightVisuals(v, blinkOn);
+      }
+
+      // 11. Final anti-clip safeguard between NPCs at merges & roundabout exits
+      for (let i = 0; i < vehicles.length; i++) {
+        const a = vehicles[i];
+        if (a.parkState === 'parked') continue;
+        for (let j = i + 1; j < vehicles.length; j++) {
+          const b = vehicles[j];
+          if (b.parkState === 'parked') continue;
+          if (Math.abs(a.y - b.y) > 2.6) continue;
+          const dx = b.x - a.x;
+          const dz = b.z - a.z;
+          const maxLen = a.model.halfLength + b.model.halfLength + 1.15;
+          const distSq = dx * dx + dz * dz;
+          if (distSq > maxLen * maxLen) continue;
+
+          // Determine who is trailing in world frame
+          const aAlong = dx * a.fx + dz * a.fz;
+          const aLat = Math.abs(dx * a.rx + dz * a.rz);
+          const bAlong = -dx * b.fx - dz * b.fz;
+          const bLat = Math.abs(-dx * b.rx - dz * b.rz);
+          const widthSum = a.model.halfWidth + b.model.halfWidth + 0.5;
+
+          const aHitsB = aAlong > 0.25 && aAlong < maxLen && aLat < widthSum;
+          const bHitsA = bAlong > 0.25 && bAlong < maxLen && bLat < widthSum;
+          if (aHitsB && (!bHitsA || aAlong <= bAlong)) {
+            a.speed = Math.min(a.speed, Math.max(0, b.speed * 0.2));
+            a.braking = true;
+            if (a.overtakeState === 'none' && distSq < (maxLen - 0.9) * (maxLen - 0.9)) {
+              a.speed = 0;
+            }
+          } else if (bHitsA) {
+            b.speed = Math.min(b.speed, Math.max(0, a.speed * 0.2));
+            b.braking = true;
+            if (b.overtakeState === 'none' && distSq < (maxLen - 0.9) * (maxLen - 0.9)) {
+              b.speed = 0;
+            }
+          }
+        }
       }
     },
 

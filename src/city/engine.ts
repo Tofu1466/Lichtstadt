@@ -5,7 +5,14 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { EngineAudio, NpcAudioSource, SpatialAudioEnvironment } from './audio';
+import { BenchSpot } from './beachBuilder';
 import { createPlayerCar, PlayerCar } from './carBuilder';
+import {
+  animateCharacter,
+  buildCharacterMesh,
+  CharacterRig,
+  PLAYER_CHAR_PALETTE,
+} from './characters';
 import { GeneratedWorld, generateIslandWorld } from './cityGenerator';
 import {
   HARBOR_PIER_CENTER,
@@ -29,6 +36,7 @@ import {
   LightingMood,
   LightingMoodId,
   MiniMapData,
+  PlayerMode,
 } from './types';
 
 export interface EngineCallbacks {
@@ -68,7 +76,19 @@ const _basisMat = new THREE.Matrix4();
 const _targetQuat = new THREE.Quaternion();
 const _negFwd = new THREE.Vector3();
 
-const GEAR_THRESHOLDS_KMH = [0, 26, 52, 80, 108, 134, 178];
+const GEAR_BANDS_KMH: ReadonlyArray<{
+  min: number;
+  max: number;
+  upAt: number;
+  downAt: number;
+}> = [
+  { min: 0, max: 35, upAt: 31, downAt: -1 }, // 1. Gang
+  { min: 15, max: 64, upAt: 58, downAt: 19 }, // 2. Gang
+  { min: 38, max: 94, upAt: 86, downAt: 42 }, // 3. Gang
+  { min: 64, max: 124, upAt: 115, downAt: 68 }, // 4. Gang
+  { min: 90, max: 152, upAt: 143, downAt: 94 }, // 5. Gang
+  { min: 116, max: 192, upAt: 999, downAt: 116 }, // 6. Gang
+];
 
 interface PuffParticle {
   sprite: THREE.Sprite;
@@ -167,8 +187,30 @@ export class CityDriveEngine {
   private smoothRpm = 0.1;
   private currentRpm = 850;
   private currentGear = 'N';
+  private gearNum = 0; // -1=R, 0=N, 1..6=Gears
+  private shiftTimer = 0;
+  private shiftTotal = 0.2;
+  private shiftDir: -1 | 0 | 1 = 0;
+  private shiftCooldown = 0;
+  private driftBlend = 0;
+  private driftSlipNorm = 0;
   private waterResetSeq = 0;
   private waterResetCooldown = 0;
+
+  // Playable on-foot character & bench sitting state
+  private playerChar: CharacterRig;
+  private charDisposables: Array<{ dispose: () => void }> = [];
+  private playerMode: PlayerMode = 'car';
+  private charX = 0;
+  private charY = 4.6;
+  private charZ = 0;
+  private charHeading = -Math.PI / 2;
+  private walkPhase = 0;
+  private activeBench: BenchSpot | null = null;
+  private nearestBench: BenchSpot | null = null;
+  private sitCamAngle = 0;
+  private touchJoyX = 0;
+  private touchJoyY = 0;
 
   // Car-relative camera drag offset (turns WITH the car heading!)
   private camYawOffset = 0;
@@ -340,6 +382,22 @@ export class CityDriveEngine {
     this.car = createPlayerCar(this.atlas, initialColorHex);
     this.car.setHeadlights(this.headlightsOn);
     this.scene.add(this.car.root);
+
+    // Playable on-foot articulated character (hidden while driving)
+    this.playerChar = buildCharacterMesh(
+      PLAYER_CHAR_PALETTE,
+      (g) => {
+        this.charDisposables.push(g);
+        return g;
+      },
+      (m) => {
+        this.charDisposables.push(m);
+        return m;
+      }
+    );
+    this.playerChar.root.visible = false;
+    this.scene.add(this.playerChar.root);
+
     this.resetCarToSpawn();
 
     // Lightweight drift smoke / offroad dust sprite pool
@@ -460,6 +518,12 @@ export class CityDriveEngine {
     this.smoothRpm = 0.1;
     this.currentRpm = 850;
     this.currentGear = 'N';
+    this.gearNum = 0;
+    this.shiftTimer = 0;
+    this.shiftDir = 0;
+    this.shiftCooldown = 0;
+    this.driftBlend = 0;
+    this.driftSlipNorm = 0;
     _surfNormal.set(0, 1, 0);
     this.car.root.position.set(this.carX, this.carY, this.carZ);
     this.car.root.rotation.set(0, this.carHeading, 0);
@@ -491,13 +555,16 @@ export class CityDriveEngine {
   }
 
   private updateSunPosition() {
+    const px = this.playerMode === 'car' ? this.carX : this.charX;
+    const py = this.playerMode === 'car' ? this.carY : this.charY;
+    const pz = this.playerMode === 'car' ? this.carZ : this.charZ;
     _sunPos.set(...this.mood.sunDirection).normalize().multiplyScalar(185);
     this.sunLight.position.set(
-      this.carX + _sunPos.x,
-      this.carY + Math.max(18, _sunPos.y),
-      this.carZ + _sunPos.z
+      px + _sunPos.x,
+      py + Math.max(18, _sunPos.y),
+      pz + _sunPos.z
     );
-    this.sunLight.target.position.set(this.carX, this.carY, this.carZ);
+    this.sunLight.target.position.set(px, py, pz);
     this.sunLight.target.updateMatrixWorld();
   }
 
@@ -594,6 +661,12 @@ export class CityDriveEngine {
   }
 
   public resetPosition() {
+    this.playerMode = 'car';
+    this.activeBench = null;
+    this.nearestBench = null;
+    this.playerChar.root.visible = false;
+    this.touchJoyX = 0;
+    this.touchJoyY = 0;
     this.resetCarToSpawn();
     this.camYawOffset = 0;
     this.camPitchOffset = 0;
@@ -605,6 +678,141 @@ export class CityDriveEngine {
   public setTouchControl(key: keyof ControlState, active: boolean) {
     this.touchControls[key] = active;
     if (active) this.audio.unlock();
+  }
+
+  public setTouchJoystick(x: number, y: number) {
+    this.touchJoyX = THREE.MathUtils.clamp(x, -1, 1);
+    this.touchJoyY = THREE.MathUtils.clamp(y, -1, 1);
+    if (Math.abs(x) > 0.08 || Math.abs(y) > 0.08) this.audio.unlock();
+  }
+
+  private sampleWalkY(x: number, z: number, refY: number): number {
+    const base = this.world.island.getDriveSurface(x, z, refY).y;
+    const extra = this.world.getExtraWalkY(x, z);
+    if (extra !== null) {
+      return Math.max(base, extra);
+    }
+    return base;
+  }
+
+  public exitCar(): boolean {
+    if (this.playerMode !== 'car') return false;
+    const speedKmh = (Math.hypot(this.carVx, this.carVz) / WORLD_SPEED_FACTOR) * 3.6;
+    if (speedKmh > 32) return false;
+    // Pick a clean door spot on the left side (fall back to right / behind if blocked)
+    const rx = Math.cos(this.carHeading);
+    const rz = -Math.sin(this.carHeading);
+    const fx = -Math.sin(this.carHeading);
+    const fz = -Math.cos(this.carHeading);
+    const candidates = [
+      { x: this.carX - rx * 2.35, z: this.carZ - rz * 2.35 },
+      { x: this.carX + rx * 2.35, z: this.carZ + rz * 2.35 },
+      { x: this.carX - fx * 3.0, z: this.carZ - fz * 3.0 },
+    ];
+    let pick = candidates[0];
+    for (const cand of candidates) {
+      const sy = this.sampleWalkY(cand.x, cand.z, this.carY);
+      if (sy > WATER_LEVEL + 0.15) {
+        pick = cand;
+        break;
+      }
+    }
+    this.carVx = 0;
+    this.carVz = 0;
+    this.car.setBraking(true);
+    this.car.setBoosting(false);
+    this.charX = pick.x;
+    this.charZ = pick.z;
+    this.charY = this.sampleWalkY(this.charX, this.charZ, this.carY);
+    this.charHeading = this.carHeading;
+    this.walkPhase = 0;
+    this.playerMode = 'foot';
+    this.activeBench = null;
+    this.playerChar.root.position.set(this.charX, this.charY, this.charZ);
+    this.playerChar.root.rotation.y = this.charHeading;
+    this.playerChar.root.visible = true;
+    animateCharacter(this.playerChar, 'idle', 0);
+    this.camYawTarget = 0;
+    this.camPitchTarget = 0.08;
+    this.audio.unlock();
+    return true;
+  }
+
+  public enterCar(): boolean {
+    if (this.playerMode !== 'foot') return false;
+    const dist = Math.hypot(this.charX - this.carX, this.charZ - this.carZ);
+    if (dist > 5.4) return false;
+    this.playerMode = 'car';
+    this.activeBench = null;
+    this.nearestBench = null;
+    this.playerChar.root.visible = false;
+    this.touchJoyX = 0;
+    this.touchJoyY = 0;
+    this.camYawTarget = 0;
+    this.camPitchTarget = 0;
+    this.camResetting = true;
+    this.audio.unlock();
+    return true;
+  }
+
+  public sitOnBench(): boolean {
+    if (this.playerMode !== 'foot') return false;
+    const bench = this.nearestBench;
+    if (!bench) return false;
+    this.activeBench = bench;
+    this.playerMode = 'sitting';
+    this.charX = bench.x;
+    this.charY = bench.seatY - 0.16;
+    this.charZ = bench.z;
+    this.charHeading = bench.headingRad;
+    this.playerChar.root.position.set(this.charX, this.charY, this.charZ);
+    this.playerChar.root.rotation.y = this.charHeading;
+    this.playerChar.root.visible = true;
+    animateCharacter(this.playerChar, 'sit', 0);
+    this.sitCamAngle = -0.58;
+    this.camYawTarget = 0;
+    this.camPitchTarget = 0;
+    this.camYawOffset = 0;
+    this.camPitchOffset = 0;
+    this.touchJoyX = 0;
+    this.touchJoyY = 0;
+    this.audio.unlock();
+    return true;
+  }
+
+  public standUp(): boolean {
+    if (this.playerMode !== 'sitting') return false;
+    const bench = this.activeBench;
+    if (bench) {
+      const fx = -Math.sin(bench.headingRad);
+      const fz = -Math.cos(bench.headingRad);
+      this.charX = bench.x + fx * 1.3;
+      this.charZ = bench.z + fz * 1.3;
+      this.charY = this.sampleWalkY(this.charX, this.charZ, bench.groundY);
+      this.charHeading = bench.headingRad;
+    }
+    this.activeBench = null;
+    this.playerMode = 'foot';
+    this.playerChar.root.position.set(this.charX, this.charY, this.charZ);
+    this.playerChar.root.rotation.y = this.charHeading;
+    animateCharacter(this.playerChar, 'idle', 0);
+    this.camYawTarget = 0;
+    this.camPitchTarget = 0.08;
+    return true;
+  }
+
+  public toggleInteract() {
+    if (this.playerMode === 'car') {
+      this.exitCar();
+    } else if (this.playerMode === 'sitting') {
+      this.standUp();
+    } else {
+      if (this.nearestBench) {
+        this.sitOnBench();
+      } else {
+        this.enterCar();
+      }
+    }
   }
 
   private handleCanvasPointerDown(e: PointerEvent) {
@@ -704,7 +912,16 @@ export class CityDriveEngine {
     if (matchesKeybind(code, 'right', this.keybinds)) this.keys.right = true;
     if (matchesKeybind(code, 'drift', this.keybinds)) this.keys.brake = true;
     if (matchesKeybind(code, 'boost', this.keybinds)) this.keys.boost = true;
-    if (matchesKeybind(code, 'horn', this.keybinds) && !e.repeat) this.playPlayerHorn();
+    if (matchesKeybind(code, 'horn', this.keybinds) && !e.repeat) {
+      if (this.playerMode === 'car') {
+        this.playPlayerHorn();
+      } else {
+        this.toggleInteract();
+      }
+    }
+    if (matchesKeybind(code, 'interact', this.keybinds) && !e.repeat) {
+      this.toggleInteract();
+    }
     if (matchesKeybind(code, 'cameraReset', this.keybinds) && !e.repeat) {
       this.resetCameraOffset();
     }
@@ -805,10 +1022,17 @@ export class CityDriveEngine {
     ny /= nLen;
     nz /= nLen;
 
-    // Anti-clip guarantee: never sit below center OR the highest wheel contact plane
+    // Anti-clip guarantee: never sit below center, wheel plane, OR beach/boardwalk/pier deck!
     const avgWheelY = (fl.y + fr.y + rl.y + rr.y) * 0.25;
     const maxCornerY = Math.max(fl.y, fr.y, rl.y, rr.y);
-    const supportY = Math.max(centerSurf.y, avgWheelY, maxCornerY - 0.14);
+    const extraY = this.world.getExtraWalkY(cx, cz);
+    const supportY = Math.max(
+      centerSurf.y,
+      avgWheelY,
+      maxCornerY - 0.14,
+      extraY ?? -999
+    );
+    const onExtraSurface = extraY !== null && extraY >= centerSurf.y - 0.12;
 
     // Blend normal smoothly with center terrain normal on extreme ridges
     if (!centerSurf.onRoad) {
@@ -824,14 +1048,15 @@ export class CityDriveEngine {
     return {
       ...centerSurf,
       y: supportY,
-      nx,
-      ny,
-      nz,
+      nx: onExtraSurface ? 0 : nx,
+      ny: onExtraSurface ? 1 : ny,
+      nz: onExtraSurface ? 0 : nz,
     };
   }
 
   private stepPhysics(dt: number) {
     if (this.waterResetCooldown > 0) this.waterResetCooldown -= dt;
+    if (this.shiftCooldown > 0) this.shiftCooldown = Math.max(0, this.shiftCooldown - dt);
 
     const fwdInput =
       (this.keys.forward || this.touchControls.forward ? 1 : 0) -
@@ -850,6 +1075,7 @@ export class CityDriveEngine {
 
     let forwardVel = this.carVx * fx + this.carVz * fz;
     let lateralVel = this.carVx * rx + this.carVz * rz;
+    let travelSpeed = Math.hypot(this.carVx, this.carVz);
 
     // Smoothly track offroad factor from previous surface sample
     const prevSurf = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY);
@@ -857,97 +1083,209 @@ export class CityDriveEngine {
     this.offroadBlend = THREE.MathUtils.damp(this.offroadBlend, targetOffroad, 6.5, dt);
     this.isOffroadNow = this.offroadBlend > 0.45;
 
-    // Offroad noticeably degrades speed, acceleration, grip & rolling resistance!
-    const speedLimitMult = 1 - this.offroadBlend * 0.4; // 60% top speed offroad
-    const accelMult = 1 - this.offroadBlend * 0.42; // sluggish acceleration offroad
-    const maxSpeed = (boosting ? 44 : 30) * WORLD_SPEED_FACTOR * speedLimitMult;
-    const maxRev = -12 * WORLD_SPEED_FACTOR * (1 - this.offroadBlend * 0.3);
-    const accel = (boosting ? 28.5 : 20.0) * WORLD_SPEED_FACTOR * accelMult;
+    // --- Sequential 6-Speed Gearbox with Clutch/Thrust Cut ("kurz kein Schub & Schalten") ---
+    const travelDisplayMs = travelSpeed / WORLD_SPEED_FACTOR;
+    const travelKmh = travelDisplayMs * 3.6;
     const reverseBraking = fwdInput < 0 && forwardVel > 2.0;
 
-    const displaySpeedRef = Math.abs(forwardVel) / WORLD_SPEED_FACTOR;
-    const driftActive = !this.airborne && driftHeld && Math.hypot(this.carVx, this.carVz) / WORLD_SPEED_FACTOR > 3.2;
+    if (this.shiftTimer > 0) {
+      this.shiftTimer = Math.max(0, this.shiftTimer - dt);
+      if (this.shiftTimer === 0) {
+        this.shiftDir = 0;
+      }
+    } else if (forwardVel < -0.6 && !driftHeld) {
+      this.gearNum = -1;
+    } else if (travelKmh < 2.2 && fwdInput <= 0) {
+      this.gearNum = 0;
+    } else if (fwdInput < 0 && travelKmh < 4.5) {
+      this.gearNum = -1;
+    } else {
+      if (this.gearNum <= 0) this.gearNum = 1;
+      if (this.shiftCooldown <= 0 && !this.airborne && this.gearNum >= 1) {
+        const band = GEAR_BANDS_KMH[this.gearNum - 1];
+        const upSpeed =
+          band.upAt + (boosting ? 3.5 : fwdInput > 0 ? 0 : -5.5);
+        if (this.gearNum < 6 && travelKmh >= upSpeed && fwdInput > 0 && forwardVel > 1) {
+          this.gearNum += 1;
+          this.shiftTotal = boosting ? 0.14 : 0.22;
+          this.shiftTimer = this.shiftTotal;
+          this.shiftDir = 1;
+          this.shiftCooldown = 0.36;
+          this.audio.playGearShift(true, boosting);
+        } else if (this.gearNum > 1 && travelKmh <= band.downAt && !driftHeld) {
+          this.gearNum -= 1;
+          this.shiftTotal = 0.16;
+          this.shiftTimer = this.shiftTotal;
+          this.shiftDir = -1;
+          this.shiftCooldown = 0.32;
+          this.audio.playGearShift(false, false);
+        }
+      }
+    }
+
+    const isShifting = this.shiftTimer > 0;
+    const shiftProgress =
+      isShifting && this.shiftTotal > 0 ? 1 - this.shiftTimer / this.shiftTotal : 0;
+
+    // Offroad noticeably degrades speed, acceleration & grip
+    const speedLimitMult = 1 - this.offroadBlend * 0.4;
+    const accelMult = 1 - this.offroadBlend * 0.42;
+    const maxSpeed = (boosting ? 44 : 30) * WORLD_SPEED_FACTOR * speedLimitMult;
+    const maxRev = -12 * WORLD_SPEED_FACTOR * (1 - this.offroadBlend * 0.3);
+    // Low gears deliver stronger mechanical punch!
+    const gearTorqueMult =
+      this.gearNum >= 1 ? 1.14 - (this.gearNum - 1) * 0.045 : 1.0;
+    const accel = (boosting ? 29.0 : 20.5) * WORLD_SPEED_FACTOR * accelMult * gearTorqueMult;
+
+    const displaySpeedRef = travelDisplayMs;
+    const driftActive = !this.airborne && driftHeld && displaySpeedRef > 3.8 && forwardVel > -1.0;
+    this.driftBlend = THREE.MathUtils.damp(this.driftBlend, driftActive ? 1 : 0, driftActive ? 14 : 8, dt);
+
+    // Slip angle between car chassis heading and velocity vector
+    const travelHeading =
+      travelSpeed > 1.2 ? Math.atan2(-this.carVx, -this.carVz) : this.carHeading;
+    let slipAngle = this.carHeading - travelHeading;
+    while (slipAngle > Math.PI) slipAngle -= Math.PI * 2;
+    while (slipAngle < -Math.PI) slipAngle += Math.PI * 2;
+    const slipAbs = Math.abs(slipAngle);
+    this.driftSlipNorm = THREE.MathUtils.clamp(slipAbs / 0.48, 0, 1);
 
     if (!this.airborne) {
       if (fwdInput > 0) {
-        // Gentle acceleration even while sliding so drifting maintains speed instead of braking!
-        const slideAccelScale = driftActive ? 0.62 : 1.0;
-        forwardVel += accel * slideAccelScale * dt;
+        if (isShifting) {
+          // Real gear shift thrust cut: brief coast while clutch engages next gear!
+          forwardVel *= Math.exp(-0.95 * dt);
+        } else if (driftActive) {
+          // Powerslide acceleration pushes smoothly along the corner trajectory (NOT like a brake!)
+          const steerPushMult = 1.02;
+          const driveSpeedInc = accel * steerPushMult * dt;
+          const pushHeading =
+            travelSpeed > 4.0 ? travelHeading + slipAngle * 0.45 : this.carHeading;
+          const pfx = -Math.sin(pushHeading);
+          const pfz = -Math.cos(pushHeading);
+          this.carVx += pfx * driveSpeedInc;
+          this.carVz += pfz * driveSpeedInc;
+          forwardVel = this.carVx * fx + this.carVz * fz;
+          lateralVel = this.carVx * rx + this.carVz * rz;
+        } else {
+          forwardVel += accel * dt;
+        }
       } else if (fwdInput < 0) {
-        forwardVel += (forwardVel > 0.8 ? 36 : 13.5 * accelMult) * WORLD_SPEED_FACTOR * fwdInput * dt;
+        forwardVel += (forwardVel > 0.8 ? 38 : 13.5 * accelMult) * WORLD_SPEED_FACTOR * fwdInput * dt;
       } else {
-        // Higher rolling resistance offroad
-        const coastDrag = 1.35 + this.offroadBlend * 2.1;
+        // Gentle coasting drag (no harsh drift speed-kill!)
+        const coastDrag = driftActive ? 0.42 : 1.32 + this.offroadBlend * 2.1;
         forwardVel *= Math.exp(-coastDrag * dt);
       }
 
-      // Slope gravity along road/terrain direction (downhill accelerates gently, uphill resists!)
+      // Slope gravity along road/terrain direction
       const slopeForwardSin = THREE.MathUtils.clamp(-(fx * prevSurf.nx + fz * prevSurf.nz), -0.6, 0.6);
-      // Wait: if ground normal tilts forward (+fx), we're going DOWNHILL -> positive acceleration!
       const downhillSin = THREE.MathUtils.clamp(fx * prevSurf.nx + fz * prevSurf.nz, -0.6, 0.6);
       forwardVel += downhillSin * (this.offroadBlend > 0.4 ? 19 : 13) * dt;
-      // Extra steep uphill cliff resistance offroad so cars don't climb vertical rock walls
       if (!prevSurf.onRoad && slopeForwardSin > 0.38 && forwardVel > 0) {
         forwardVel -= (slopeForwardSin - 0.38) * 52 * dt;
       }
 
-      // SILKY ARCADE DRIFT: minimal speed bleed (NOT a heavy brake!), smooth wide slide!
-      if (driftActive) {
-        const driftBleed = fwdInput > 0 ? 0.16 : 0.62;
-        forwardVel *= Math.exp(-driftBleed * dt);
-      } else if (driftHeld && displaySpeedRef <= 3.2) {
-        forwardVel *= Math.exp(-4.5 * dt);
+      // Handbrake stops only at very low speeds (not while drifting!)
+      if (!driftActive && driftHeld && displaySpeedRef <= 3.8) {
+        forwardVel *= Math.exp(-5.5 * dt);
       }
 
-      // Offroad soft top-speed drag (don't hard-clip if entering offroad from high speed road)
-      if (forwardVel > maxSpeed) {
-        forwardVel = THREE.MathUtils.damp(forwardVel, maxSpeed, this.offroadBlend > 0.2 ? 3.2 : 6.0, dt);
+      // Smooth top-speed clamp on total velocity (preserves slide velocity when sideways!)
+      const totalNow = Math.hypot(forwardVel, lateralVel);
+      if (forwardVel > 0 && totalNow > maxSpeed) {
+        const damped = THREE.MathUtils.damp(
+          totalNow,
+          maxSpeed,
+          this.offroadBlend > 0.2 ? 3.2 : 6.0,
+          dt
+        );
+        const ratio = damped / totalNow;
+        forwardVel *= ratio;
+        lateralVel *= ratio;
       } else if (forwardVel < maxRev) {
         forwardVel = maxRev;
       }
     } else {
-      // Very gentle air drag while flying over crests
       forwardVel *= Math.exp(-0.22 * dt);
     }
 
-    this.steerAngle = THREE.MathUtils.damp(this.steerAngle, steerInput * 0.46, 12, dt);
-
-    // Smooth speed-sensitive steering; drift opens effortless wide controllable slides!
-    const speedFactor = THREE.MathUtils.clamp(displaySpeedRef / 5.2, 0, 1);
+    // --- Expressive Powerslide Steering & Counter-Steer Envelope ---
+    const speedFactor = THREE.MathUtils.clamp(displaySpeedRef / 4.8, 0, 1);
     const dirSign = forwardVel >= -0.2 ? 1 : -1;
-    const highSpeedTaper = 1 / (1 + displaySpeedRef * (driftActive ? 0.012 : 0.02));
+    const highSpeedTaper = 1 / (1 + displaySpeedRef * (driftActive ? 0.0085 : 0.02));
     const airSteerMult = this.airborne ? 0.18 : 1.0;
-    const turnRate = driftActive
-      ? 2.72
-      : 1.96 * (1 - this.offroadBlend * 0.18);
-    this.carHeading += steerInput * turnRate * speedFactor * highSpeedTaper * dirSign * airSteerMult * dt;
+
+    let turnDelta = 0;
+    if (driftActive) {
+      // Allow quick turn-in + wide controllable drift up to ~42°, plus effortless counter-steering!
+      const counterSteering = steerInput !== 0 && Math.sign(steerInput) !== Math.sign(slipAngle) && slipAbs > 0.14;
+      const baseDriftTurn = counterSteering ? 2.45 : 3.12;
+      // Soft self-stabilizer cap so holding turn+Space never spins you backwards
+      const overRotateGuard =
+        !counterSteering && steerInput !== 0 && Math.sign(steerInput) === Math.sign(slipAngle)
+          ? THREE.MathUtils.clamp(1 - Math.max(0, slipAbs - 0.52) / 0.26, 0.18, 1)
+          : 1;
+      turnDelta = steerInput * baseDriftTurn * overRotateGuard * speedFactor * highSpeedTaper * dirSign * dt;
+      // Small snappy rear-swing assist on drift entry when turning in
+      if (!counterSteering && steerInput !== 0 && slipAbs < 0.26) {
+        turnDelta += steerInput * 0.75 * speedFactor * dt;
+      }
+      // Subtle gentle pull back toward travel vector when no steer input is held
+      if (steerInput === 0 && slipAbs > 0.06) {
+        turnDelta -= slipAngle * 1.45 * dt;
+      }
+    } else {
+      const normalTurn = 2.02 * (1 - this.offroadBlend * 0.18);
+      turnDelta = steerInput * normalTurn * speedFactor * highSpeedTaper * dirSign * airSteerMult * dt;
+    }
+
+    this.carHeading += turnDelta;
 
     const nfx = -Math.sin(this.carHeading);
     const nfz = -Math.cos(this.carHeading);
     const nrx = Math.cos(this.carHeading);
     const nrz = -Math.sin(this.carHeading);
 
-    // Recompute lateral slip in new heading frame so the car REALLY slides when drifting!
-    const prevSpeedAbs = Math.hypot(this.carVx, this.carVz);
+    // Visual front wheel angle: cleanly counter-steers into the slide during drifts!
+    const targetWheelSteer = driftActive
+      ? THREE.MathUtils.clamp(steerInput * 0.44 - slipAngle * 0.46, -0.52, 0.52)
+      : steerInput * 0.46;
+    this.steerAngle = THREE.MathUtils.damp(this.steerAngle, targetWheelSteer, 13, dt);
+
+    // Rotate momentum vector smoothly in car frame (keeps real sideways glide!)
     if (!this.airborne) {
-      // In arcade drift, keep momentum vector trailing behind car nose for effortless slides
-      let grip = driftActive ? 1.18 : THREE.MathUtils.lerp(9.2, 3.8, this.offroadBlend);
-      if (driftActive && steerInput === 0) {
-        // Gentle self-stabilization when releasing steering during drift
-        grip = 2.1;
-      }
+      const cosD = Math.cos(-turnDelta);
+      const sinD = Math.sin(-turnDelta);
+      const rotFwd = forwardVel * cosD + lateralVel * sinD;
+      const rotLat = -forwardVel * sinD + lateralVel * cosD;
+      forwardVel = rotFwd;
+      lateralVel = rotLat;
+
+      // Low lateral grip during drift lets rear glide gracefully without killing speed
+      const normalGrip = THREE.MathUtils.lerp(9.6, 4.0, this.offroadBlend);
+      const driftGrip = steerInput === 0 ? 1.85 : 0.78;
+      const grip = THREE.MathUtils.lerp(normalGrip, driftGrip, this.driftBlend);
+      const latBefore = lateralVel;
       lateralVel *= Math.exp(-grip * dt);
 
-      // Slight arcade slide boost keeps car gliding through long curves instead of bogging down
-      if (driftActive && prevSpeedAbs > 6 && fwdInput > 0) {
-        const curAbs = Math.hypot(forwardVel, lateralVel);
-        const keepTarget = Math.min(maxSpeed, prevSpeedAbs * (1 - 0.1 * dt));
-        if (curAbs > 0.1 && curAbs < keepTarget) {
-          const boostRatio = keepTarget / curAbs;
+      // Re-channel a bit of cornering grip into forward exit drive as rear hooks back up!
+      if (!driftActive && Math.abs(latBefore) > 1.5 && fwdInput >= 0) {
+        const recovered = (Math.abs(latBefore) - Math.abs(lateralVel)) * 0.28;
+        forwardVel = Math.min(maxSpeed, forwardVel + recovered);
+      }
+
+      // Preserve momentum smoothly around curved drifts so drifting feels fast & fluid!
+      const newSpeedAbs = Math.hypot(forwardVel, lateralVel);
+      if (driftActive && travelSpeed > 6 && fwdInput > 0) {
+        const minMaintain = Math.min(maxSpeed, travelSpeed * (1 - 0.04 * dt));
+        if (newSpeedAbs > 0.2 && newSpeedAbs < minMaintain) {
+          const boostRatio = minMaintain / newSpeedAbs;
           forwardVel *= boostRatio;
           lateralVel *= boostRatio;
         }
       }
+
       this.carVx = nfx * forwardVel + nrx * lateralVel;
       this.carVz = nfz * forwardVel + nrz * lateralVel;
     }
@@ -1179,6 +1517,10 @@ export class CityDriveEngine {
           Math.abs(this.camYawTarget) > 0.04 || Math.abs(this.camPitchTarget) > 0.04,
         waterResetSeq: this.waterResetSeq,
         trafficDots: this.cachedTrafficDots,
+        playerMode: 'car',
+        canExitCar: true,
+        nearCar: false,
+        nearBench: false,
       });
       return;
     }
@@ -1227,45 +1569,52 @@ export class CityDriveEngine {
     );
     this.car.root.quaternion.slerp(_targetQuat, 1 - Math.exp(-(this.airborne ? 5 : 14) * dt));
 
-    // Suspension pitch/roll response (extra dive/roll feel during drift & jumps!)
+    // Suspension pitch/roll response (authentic shift nose-dip + drift lean!)
     const airPitch = this.airborne ? THREE.MathUtils.clamp(this.carVy * -0.015, -0.18, 0.14) : 0;
+    const shiftPitchDip =
+      isShifting && this.shiftDir > 0 ? Math.sin(shiftProgress * Math.PI) * 0.032 : 0;
     const targetPitch =
       airPitch +
-      (boosting ? -0.044 : fwdInput * -0.028) +
+      shiftPitchDip +
+      (isShifting ? 0 : boosting ? -0.046 : fwdInput * -0.028) +
       (reverseBraking ? 0.044 : 0);
+    const driftRollBonus = Math.sign(slipAngle || steerInput) * this.driftSlipNorm * 0.05;
     const targetRoll =
-      -steerInput * THREE.MathUtils.clamp(displaySpeedRef / 16, 0, 1) * (driftActive ? 0.088 : 0.055) +
+      -steerInput * THREE.MathUtils.clamp(displaySpeedRef / 16, 0, 1) * (driftActive ? 0.075 : 0.055) +
+      driftRollBonus +
       bumpShake * 0.55;
-    this.bodyPitch = THREE.MathUtils.damp(this.bodyPitch, targetPitch, 8, dt);
+    this.bodyPitch = THREE.MathUtils.damp(this.bodyPitch, targetPitch, 10, dt);
     this.bodyRoll = THREE.MathUtils.damp(this.bodyRoll, targetRoll, 9, dt);
     this.car.bodyPivot.rotation.x = this.bodyPitch;
     this.car.bodyPivot.rotation.z = this.bodyRoll;
 
-    // Spin wheels authentically at real ground speed (faster wheelspin during drift!)
-    const spinMult = driftActive && fwdInput > 0 ? 1.45 : 1.0;
+    // Spin wheels authentically at real ground speed (faster rear wheelspin during drift!)
+    const spinMult = driftActive && fwdInput > 0 ? 1.65 : 1.0;
     this.wheelSpin -= ((forwardVel * spinMult) / 0.36) * dt;
     for (const fw of this.car.frontWheels) fw.rotation.y = this.steerAngle;
     for (const wr of this.car.wheelRollers) wr.rotation.x = this.wheelSpin;
 
-    const brakingVisual = reverseBraking || (driftHeld && displaySpeedRef <= 3.2);
+    const brakingVisual = reverseBraking || (!driftActive && driftHeld && displaySpeedRef <= 3.8);
     this.car.setBraking(brakingVisual);
-    this.car.setBoosting(boosting);
+    this.car.setBoosting(boosting && !isShifting);
 
     const speedAbs = Math.hypot(this.carVx, this.carVz);
     const displaySpeedMs = speedAbs / WORLD_SPEED_FACTOR;
     const speedKmh = Math.round(displaySpeedMs * 3.6);
-    const throttleActive = fwdInput > 0 && !reverseBraking;
+    const throttleActive = fwdInput > 0 && !reverseBraking && !isShifting;
 
-    // Spawn subtle rear-wheel drift smoke / offroad dirt dust puffs
+    // Spawn subtle rear-wheel drift smoke (stronger with real sideways slip!) & offroad dust
     this.puffEmitTimer -= dt;
     if (!this.airborne && this.puffEmitTimer <= 0) {
-      if (driftActive && displaySpeedMs > 4.5) {
-        this.puffEmitTimer = 0.055;
+      if ((driftActive || this.driftSlipNorm > 0.38) && displaySpeedMs > 4.5) {
+        this.puffEmitTimer = this.driftSlipNorm > 0.4 ? 0.038 : 0.065;
         const backX = this.carX - nfx * 1.45;
         const backZ = this.carZ - nfz * 1.45;
-        const col = this.offroadBlend > 0.45 ? 0x9b8262 : 0xe2e6ee;
-        this.spawnPuff(backX - nrx * 1.0, this.carY + 0.16, backZ - nrz * 1.0, col, 0.32, 2.3);
-        this.spawnPuff(backX + nrx * 1.0, this.carY + 0.16, backZ + nrz * 1.0, col, 0.32, 2.3);
+        const col = this.offroadBlend > 0.45 ? 0x9b8262 : 0xe8ecf2;
+        const op = 0.22 + this.driftSlipNorm * 0.24;
+        const endSc = 2.0 + this.driftSlipNorm * 1.1;
+        this.spawnPuff(backX - nrx * 1.0, this.carY + 0.16, backZ - nrz * 1.0, col, op, endSc);
+        this.spawnPuff(backX + nrx * 1.0, this.carY + 0.16, backZ + nrz * 1.0, col, op, endSc);
       } else if (this.offroadBlend > 0.5 && displaySpeedMs > 5.0) {
         this.puffEmitTimer = 0.09;
         const backX = this.carX - nfx * 1.5;
@@ -1276,32 +1625,51 @@ export class CityDriveEngine {
     }
     this.updatePuffs(dt);
 
-    // --- Realistic 6-Gear RPM Computation (synced with Tacho/RPM gauge & EngineAudio!) ---
+    // --- Realistic Sequential 6-Gear RPM Computation (drops cleanly on upshift, blips on downshift!) ---
     let gearStr = 'N';
     let targetRpmNorm = 0.105; // ~840 RPM idle
-    if (forwardVel < -0.6 && !driftActive) {
+    if (this.gearNum < 0) {
       gearStr = 'R';
       const revFrac = Math.min(1, displaySpeedMs / 12);
       targetRpmNorm = 0.16 + revFrac * 0.62 + (fwdInput < 0 ? 0.12 : 0);
-    } else if (speedKmh >= 2 || throttleActive) {
-      let g = 1;
-      for (let i = 1; i < GEAR_THRESHOLDS_KMH.length; i++) {
-        if (speedKmh >= GEAR_THRESHOLDS_KMH[i]) g = Math.min(6, i + 1);
+    } else if (this.gearNum === 0) {
+      gearStr = fwdInput > 0 ? '1' : 'N';
+      targetRpmNorm = fwdInput > 0 ? 0.34 : 0.105;
+    } else {
+      gearStr = String(this.gearNum);
+      const band = GEAR_BANDS_KMH[this.gearNum - 1];
+      const frac = THREE.MathUtils.clamp(
+        (travelKmh - band.min) / Math.max(18, band.max - band.min),
+        0,
+        1
+      );
+      if (isShifting) {
+        if (this.shiftDir > 0) {
+          // Upshift: clutch disengaged -> RPM falls crisply from redline down into next gear's rev range
+          const postGearFrac = THREE.MathUtils.clamp(
+            (travelKmh - band.min) / Math.max(18, band.max - band.min),
+            0,
+            1
+          );
+          const settleRpm = 0.28 + postGearFrac * 0.56;
+          targetRpmNorm = THREE.MathUtils.lerp(0.88, settleRpm, shiftProgress);
+        } else {
+          // Downshift: crisp rev-match blip!
+          targetRpmNorm = Math.min(0.86, 0.32 + frac * 0.56 + Math.sin(shiftProgress * Math.PI) * 0.16);
+        }
+      } else {
+        targetRpmNorm =
+          0.20 +
+          frac * 0.66 +
+          (throttleActive ? 0.08 : 0) +
+          (boosting ? 0.09 : 0) +
+          (driftActive && fwdInput > 0 ? 0.11 + this.driftSlipNorm * 0.08 : 0);
+        if (speedKmh < 2 && fwdInput > 0) targetRpmNorm = 0.34;
       }
-      gearStr = speedKmh < 2 && !throttleActive ? 'N' : String(g);
-      const gLo = GEAR_THRESHOLDS_KMH[g - 1];
-      const gHi = GEAR_THRESHOLDS_KMH[g];
-      const frac = THREE.MathUtils.clamp((speedKmh - gLo) / Math.max(14, gHi - gLo), 0, 1);
-      targetRpmNorm =
-        0.22 +
-        frac * 0.64 +
-        (throttleActive ? 0.09 : 0) +
-        (boosting ? 0.12 : 0) +
-        (driftActive && throttleActive ? 0.14 : 0);
-      if (speedKmh < 2 && throttleActive) targetRpmNorm = 0.34;
     }
     this.currentGear = gearStr;
-    this.smoothRpm = THREE.MathUtils.damp(this.smoothRpm, Math.min(1.0, targetRpmNorm), 8.5, dt);
+    const rpmDamp = isShifting ? 19.5 : 9.5;
+    this.smoothRpm = THREE.MathUtils.damp(this.smoothRpm, Math.min(1.0, targetRpmNorm), rpmDamp, dt);
     this.currentRpm = Math.round(this.smoothRpm * 8000);
 
     // Sample spatial audio environment (coast/ocean, downtown city, fountain, harbor ship direction)
@@ -1361,17 +1729,20 @@ export class CityDriveEngine {
       this.audibleNpcs
     );
 
+    const audibleDrift = (driftActive && (this.driftSlipNorm > 0.14 || Math.abs(steerInput) > 0.1)) || this.driftSlipNorm > 0.42;
     this.audio.update(
       dt,
       displaySpeedMs,
-      driftActive,
-      boosting,
+      audibleDrift,
+      boosting && !isShifting,
       throttleActive,
       this.spatialEnv,
       this.audibleNpcs,
       this.offroadBlend,
       this.airborne,
-      this.smoothRpm
+      this.smoothRpm,
+      isShifting,
+      0.25 + this.driftSlipNorm * 0.95
     );
 
     // Push throttled HUD updates (smooth needle responsiveness at ~25Hz)
@@ -1401,8 +1772,218 @@ export class CityDriveEngine {
         camOffsetActive,
         waterResetSeq: this.waterResetSeq,
         trafficDots: this.cachedTrafficDots,
+        playerMode: this.playerMode,
+        canExitCar: speedKmh <= 32,
+        nearCar: false,
+        nearBench: false,
       });
     }
+  }
+
+  private stepOnFoot(dt: number) {
+    this.updatePuffs(dt);
+
+    // Compute camera-relative input from keyboard + mobile virtual joystick
+    let moveRight =
+      (this.keys.right || this.touchControls.right ? 1 : 0) -
+      (this.keys.left || this.touchControls.left ? 1 : 0) +
+      this.touchJoyX;
+    let moveFwd =
+      (this.keys.forward || this.touchControls.forward ? 1 : 0) -
+      (this.keys.backward || this.touchControls.backward ? 1 : 0) -
+      this.touchJoyY;
+
+    const inputLen = Math.hypot(moveRight, moveFwd);
+    if (inputLen > 1) {
+      moveRight /= inputLen;
+      moveFwd /= inputLen;
+    }
+
+    if (this.playerMode === 'sitting') {
+      if (inputLen > 0.28) {
+        this.standUp();
+      } else {
+        this.walkPhase += dt * 0.8;
+        animateCharacter(this.playerChar, 'sit', this.walkPhase);
+        this.pushFootHud();
+        return;
+      }
+    }
+
+    const sprint = this.keys.boost || this.touchControls.boost;
+    const moveSpeed = sprint ? 10.6 : 6.6;
+
+    if (inputLen > 0.08) {
+      // Move relative to current camera horizontal facing direction
+      this.camera.getWorldDirection(_carFwd);
+      _carFwd.y = 0;
+      if (_carFwd.lengthSq() < 0.0001) _carFwd.set(-Math.sin(this.charHeading), 0, -Math.cos(this.charHeading));
+      _carFwd.normalize();
+      const camRx = -_carFwd.z;
+      const camRz = _carFwd.x;
+
+      const wx = _carFwd.x * moveFwd + camRx * moveRight;
+      const wz = _carFwd.z * moveFwd + camRz * moveRight;
+      const wLen = Math.hypot(wx, wz) || 1;
+      const ux = wx / wLen;
+      const uz = wz / wLen;
+
+      const mag = Math.min(1, inputLen);
+      const nextX = this.charX + ux * moveSpeed * mag * dt;
+      const nextZ = this.charZ + uz * moveSpeed * mag * dt;
+      const nextY = this.sampleWalkY(nextX, nextZ, this.charY);
+
+      // Keep player safely at or above shoreline (no drowning while walking!)
+      if (nextY >= WATER_LEVEL + 0.08) {
+        this.charX = nextX;
+        this.charZ = nextZ;
+        this.charY = THREE.MathUtils.damp(this.charY, nextY, 16, dt);
+      }
+
+      // Smoothly turn character toward walking direction
+      const targetHeading = Math.atan2(-ux, -uz);
+      let dH = targetHeading - this.charHeading;
+      while (dH > Math.PI) dH -= Math.PI * 2;
+      while (dH < -Math.PI) dH += Math.PI * 2;
+      this.charHeading += dH * Math.min(1, dt * 11.5);
+
+      this.walkPhase += dt * (sprint ? 12.5 : 8.6) * mag;
+      animateCharacter(this.playerChar, 'walk', this.walkPhase);
+    } else {
+      const groundY = this.sampleWalkY(this.charX, this.charZ, this.charY);
+      this.charY = THREE.MathUtils.damp(this.charY, Math.max(WATER_LEVEL + 0.08, groundY), 16, dt);
+      this.walkPhase += dt * 1.4;
+      animateCharacter(this.playerChar, 'idle', this.walkPhase);
+    }
+
+    // Soft collision against buildings/palms/lifeguard tower
+    const charR = 0.48;
+    for (const c of this.world.colliders) {
+      if (
+        this.charX + charR < c.minX ||
+        this.charX - charR > c.maxX ||
+        this.charZ + charR < c.minZ ||
+        this.charZ - charR > c.maxZ
+      ) {
+        continue;
+      }
+      if (c.radius !== undefined && c.cx !== undefined && c.cz !== undefined) {
+        const dx = this.charX - c.cx;
+        const dz = this.charZ - c.cz;
+        const d = Math.hypot(dx, dz);
+        const minD = c.radius + charR;
+        if (d < minD && d > 0.001) {
+          this.charX += (dx / d) * (minD - d);
+          this.charZ += (dz / d) * (minD - d);
+        }
+      } else if (
+        c.cx !== undefined &&
+        c.cz !== undefined &&
+        c.halfW !== undefined &&
+        c.halfD !== undefined
+      ) {
+        const rot = c.rotY ?? 0;
+        const cosR = Math.cos(-rot);
+        const sinR = Math.sin(-rot);
+        const rx = this.charX - c.cx;
+        const rz = this.charZ - c.cz;
+        const lx = rx * cosR - rz * sinR;
+        const lz = rx * sinR + rz * cosR;
+        const clx = THREE.MathUtils.clamp(lx, -c.halfW, c.halfW);
+        const clz = THREE.MathUtils.clamp(lz, -c.halfD, c.halfD);
+        const dlx = lx - clx;
+        const dlz = lz - clz;
+        const dSq = dlx * dlx + dlz * dlz;
+        if (dSq < charR * charR && dSq > 0.0001) {
+          const d = Math.sqrt(dSq);
+          const push = charR - d;
+          const pLx = (dlx / d) * push;
+          const pLz = (dlz / d) * push;
+          this.charX += pLx * Math.cos(rot) - pLz * Math.sin(rot);
+          this.charZ += pLx * Math.sin(rot) + pLz * Math.cos(rot);
+        }
+      }
+    }
+
+    // Soft collision against parked player car
+    {
+      const dx = this.charX - this.carX;
+      const dz = this.charZ - this.carZ;
+      const d = Math.hypot(dx, dz);
+      const minD = 1.9;
+      if (d < minD && d > 0.001) {
+        this.charX += (dx / d) * (minD - d);
+        this.charZ += (dz / d) * (minD - d);
+      }
+    }
+
+    // Soft collision against traffic cars
+    const trafHit = this.traffic.checkCollision(this.charX, this.charY, this.charZ, charR);
+    if (trafHit.hit) {
+      this.charX += trafHit.pushX;
+      this.charZ += trafHit.pushZ;
+    }
+
+    this.playerChar.root.position.set(this.charX, this.charY, this.charZ);
+    this.playerChar.root.rotation.y = this.charHeading;
+
+    // Locate closest free bench within sitting range
+    let bestBench: BenchSpot | null = null;
+    let bestDist = 3.55;
+    for (const b of this.world.benches) {
+      if (Math.abs(b.groundY - this.charY) > 2.2) continue;
+      const d = Math.hypot(this.charX - b.x, this.charZ - b.z);
+      if (d < bestDist) {
+        bestDist = d;
+        bestBench = b;
+      }
+    }
+    this.nearestBench = bestBench;
+
+    // Keep gentle ocean & ambient audio alive while walking/sitting!
+    const rawLand = this.world.island.rawLandHeightAt;
+    const beachNear = this.world.getExtraWalkY(this.charX, this.charZ) !== null;
+    this.spatialEnv.oceanProximity = beachNear ? 0.85 : rawLand(this.charX, this.charZ) < 2.2 ? 0.65 : 0.15;
+    this.spatialEnv.elevation = this.charY;
+    this.audio.update(dt, 0, false, false, false, this.spatialEnv, [], 0, false, 0.05);
+
+    this.pushFootHud();
+  }
+
+  private pushFootHud() {
+    const now = performance.now();
+    if (now - this.lastHudPush <= 55) return;
+    this.lastHudPush = now;
+    if (now - this.lastTrafficDotsPush > 320) {
+      this.lastTrafficDotsPush = now;
+      this.cachedTrafficDots = this.traffic.getMapDots();
+    }
+    const nearCar = Math.hypot(this.charX - this.carX, this.charZ - this.carZ) <= 5.4;
+    const camOffsetActive =
+      Math.abs(this.camYawTarget) > 0.04 || Math.abs(this.camPitchTarget) > 0.04;
+    this.callbacks.onHudUpdate({
+      speedKmh: 0,
+      gear: 'N',
+      rpm: 0,
+      rpmNorm: 0,
+      headingRad: this.charHeading,
+      carX: this.charX,
+      carZ: this.charZ,
+      elevation: Math.max(0, Math.round(this.charY)),
+      boosting: false,
+      drifting: false,
+      offroad: false,
+      airborne: false,
+      headlightsOn: this.headlightsOn,
+      camOffsetActive,
+      waterResetSeq: this.waterResetSeq,
+      trafficDots: this.cachedTrafficDots,
+      playerMode: this.playerMode,
+      canExitCar: false,
+      nearCar,
+      nearBench: this.nearestBench !== null,
+      benchLabel: this.activeBench?.label ?? this.nearestBench?.label,
+    });
   }
 
   private updateCamera(dt: number) {
@@ -1434,6 +2015,53 @@ export class CityDriveEngine {
     if (Math.abs(this.camera.fov - this.camFov) > 0.04) {
       this.camera.fov = this.camFov;
       this.camera.updateProjectionMatrix();
+    }
+
+    // Sitting scenic camera orbit ("Kamerafahrt aus der Umgebung")
+    if (this.playerMode === 'sitting' && this.activeBench) {
+      const b = this.activeBench;
+      this.sitCamAngle += dt * 0.14;
+      // Gently sweep in a wide panoramic arc facing the bench's scenic view + ocean/city
+      const swing = Math.sin(this.sitCamAngle) * 0.95;
+      const dist = b.camDist ?? 10.5;
+      const orbitYaw = b.headingRad + Math.PI + swing + this.camYawOffset;
+      const camX = b.x + Math.sin(orbitYaw) * dist;
+      const camZ = b.z + Math.cos(orbitYaw) * dist;
+      const gY = Math.max(WATER_LEVEL + 0.6, this.sampleWalkY(camX, camZ, b.groundY));
+      const camY = Math.max(
+        gY + 1.8,
+        b.groundY + 3.4 + Math.sin(this.sitCamAngle * 0.6) * 0.9 + Math.sin(this.camPitchOffset) * 4.5
+      );
+      _camDesired.set(camX, camY, camZ);
+      const bFx = -Math.sin(b.headingRad);
+      const bFz = -Math.cos(b.headingRad);
+      _lookTarget.set(b.x + bFx * 1.4, b.groundY + 1.45, b.z + bFz * 1.4);
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, 3.2, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, 3.2, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, 3.2, dt);
+      this.camera.lookAt(_lookTarget);
+      this.sky.mesh.position.copy(this.camera.position);
+      return;
+    }
+
+    // Close third-person walking camera (follows mouse/touch drag smoothly!)
+    if (this.playerMode === 'foot') {
+      const dist = 6.2;
+      const yaw = this.camYawOffset;
+      const pitch = THREE.MathUtils.clamp(this.camPitchOffset, -0.15, 0.72);
+      const desX = this.charX + Math.sin(yaw) * Math.cos(pitch) * dist;
+      const desZ = this.charZ + Math.cos(yaw) * Math.cos(pitch) * dist;
+      const groundAtCam = Math.max(WATER_LEVEL + 0.4, this.sampleWalkY(desX, desZ, this.charY));
+      const desY = Math.max(groundAtCam + 1.1, this.charY + 2.55 + Math.sin(pitch) * 3.8);
+      _camDesired.set(desX, desY, desZ);
+      _lookTarget.set(this.charX, this.charY + 1.38, this.charZ);
+      const lambda = this.isSoftwareGl ? 14 : 10.5;
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, lambda, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, lambda, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, lambda, dt);
+      this.camera.lookAt(_lookTarget);
+      this.sky.mesh.position.copy(this.camera.position);
+      return;
     }
 
     if (this.cameraMode === 'chase') {
@@ -1521,17 +2149,18 @@ export class CityDriveEngine {
     this.lastTime = now;
     this.elapsed += dt;
 
-    this.stepPhysics(dt);
-    this.traffic.update(
-      dt,
-      this.elapsed,
-      this.carX,
-      this.carY,
-      this.carZ,
-      this.carVx,
-      this.carVz
-    );
-    this.world.updateAnimation(this.elapsed);
+    if (this.playerMode === 'car') {
+      this.stepPhysics(dt);
+    } else {
+      this.stepOnFoot(dt);
+    }
+    const px = this.playerMode === 'car' ? this.carX : this.charX;
+    const py = this.playerMode === 'car' ? this.carY : this.charY;
+    const pz = this.playerMode === 'car' ? this.carZ : this.charZ;
+    const pvx = this.playerMode === 'car' ? this.carVx : 0;
+    const pvz = this.playerMode === 'car' ? this.carVz : 0;
+    this.traffic.update(dt, this.elapsed, px, py, pz, pvx, pvz);
+    this.world.updateAnimation(this.elapsed, dt, px, pz);
     this.sky.uniforms.uTime.value = this.elapsed;
     this.updateCamera(dt);
     this.updateSunPosition();
@@ -1576,6 +2205,7 @@ export class CityDriveEngine {
     this.world.dispose();
     this.traffic.dispose();
     this.car.dispose();
+    for (const d of this.charDisposables) d.dispose();
     this.sky.dispose();
     this.atlas.dispose();
     this.audio.dispose();

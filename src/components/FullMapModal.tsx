@@ -166,6 +166,30 @@ export function FullMapModal({
               />
             ))}
 
+            {/* Sandy Beach Zone */}
+            {data?.beachPoly && data.beachPoly.length > 2 && (
+              <g>
+                <path
+                  d={toPath(data.beachPoly, sx, sz, true)}
+                  fill="#e5c88e"
+                  stroke="#f8e8c2"
+                  strokeWidth="1.4"
+                  opacity="0.92"
+                />
+                <text
+                  x={sx(-485)}
+                  y={sz(252)}
+                  fill="#fef3c7"
+                  fontSize="12"
+                  fontWeight="600"
+                  textAnchor="middle"
+                  style={{ textShadow: '0 1px 4px rgba(0,0,0,0.85)' }}
+                >
+                  Strand
+                </text>
+              </g>
+            )}
+
             {/* Roads */}
             {data?.roads.map((r, i) => {
               const isBridge = r.kind === 'bridge' || r.kind === 'viaduct';

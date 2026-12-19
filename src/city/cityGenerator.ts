@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { buildIslandArchitecture } from './architectureBuilder';
+import { BenchSpot, buildBeachArea } from './beachBuilder';
+import { createPedestrianSystem } from './characters';
 import {
   CITY_Y,
   createIslandModel,
@@ -33,11 +35,13 @@ export interface GeneratedWorld {
   group: THREE.Group;
   island: IslandModel;
   colliders: CityCollider[];
+  benches: BenchSpot[];
   miniMap: MiniMapData;
   trafficLanes: TrafficLane[];
   spawnPoint: { x: number; y: number; z: number; heading: number };
+  getExtraWalkY: (x: number, z: number) => number | null;
   updateLighting: (mood: LightingMood) => void;
-  updateAnimation: (elapsed: number) => void;
+  updateAnimation: (elapsed: number, dt?: number, playerX?: number, playerZ?: number) => void;
   dispose: () => void;
 }
 
@@ -1034,6 +1038,15 @@ export function generateIslandWorld(
   group.add(arch.group);
   colliders.push(...arch.colliders);
 
+  // Sandy coastal beach, boardwalk, pier, palms, yachts & scenic benches
+  const beach = buildBeachArea(island, initialMood);
+  group.add(beach.group);
+  colliders.push(...beach.colliders);
+
+  // Walking & sitting ambient pedestrians across beach, pier, roundabout plaza & village
+  const pedestrians = createPedestrianSystem(beach.benches, beach.walkZone);
+  group.add(pedestrians.group);
+
   // --- 9. Curved 3D Spline Traffic Lanes ---
   const trafficLanes: TrafficLane[] = [];
   const hw = island.mainHighway;
@@ -1093,6 +1106,7 @@ export function generateIslandWorld(
     halfZ: 480,
     islands: island.coastlines,
     cityZones: island.cityZones,
+    beachPoly: beach.beachPoly,
     mountainPeak: { x: MOUNTAIN_PEAK.x, z: MOUNTAIN_PEAK.z, label: MOUNTAIN_PEAK.label },
     lighthouse: { x: LIGHTHOUSE_POS.x, z: LIGHTHOUSE_POS.z },
     roads: island.roads.map((r) => ({
@@ -1125,29 +1139,41 @@ export function generateIslandWorld(
     bulbMat.color.setHex(mood.streetLampIntensity > 0.35 ? 0xf5c98a : 0x9aa4b2);
     nature.updateLighting(mood);
     arch.updateLighting(mood);
+    beach.updateLighting(mood);
   };
 
-  const updateAnimation = (elapsed: number) => {
+  const updateAnimation = (
+    elapsed: number,
+    dt = 0.016,
+    playerX = 99999,
+    playerZ = 99999
+  ) => {
     const on = Math.sin(elapsed * 3.1) > 0.2;
     beaconMat.color.setHex(on ? 0xff3b30 : 0x451212);
     furniture.updateAnimation(elapsed);
     nature.updateAnimation(elapsed);
     arch.updateAnimation(elapsed);
+    beach.updateAnimation(elapsed);
+    pedestrians.update(elapsed, dt, playerX, playerZ);
   };
 
   return {
     group,
     island,
     colliders,
+    benches: beach.benches,
     miniMap,
     trafficLanes,
     spawnPoint: island.spawnPoint,
+    getExtraWalkY: beach.getSurfaceY,
     updateLighting,
     updateAnimation,
     dispose: () => {
       furniture.dispose();
       nature.dispose();
       arch.dispose();
+      beach.dispose();
+      pedestrians.dispose();
       for (const d of disposables) d.dispose();
     },
   };

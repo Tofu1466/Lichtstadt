@@ -238,6 +238,7 @@ export interface MiniMapData {
   halfZ: number;
   islands: Point2D[][];
   cityZones: Point2D[][];
+  beachPoly?: Point2D[];
   mountainPeak: { x: number; z: number; label: string };
   lighthouse: { x: number; z: number };
   roads: MiniMapRoadPath[];
@@ -266,6 +267,8 @@ export interface MapTrafficDot {
   z: number;
 }
 
+export type PlayerMode = 'car' | 'foot' | 'sitting';
+
 export interface HudSnapshot {
   speedKmh: number;
   gear: string;
@@ -283,5 +286,10 @@ export interface HudSnapshot {
   camOffsetActive: boolean;
   waterResetSeq: number;
   trafficDots?: MapTrafficDot[];
+  playerMode: PlayerMode;
+  canExitCar: boolean;
+  nearCar: boolean;
+  nearBench: boolean;
+  benchLabel?: string;
 }
 

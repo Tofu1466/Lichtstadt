@@ -2,12 +2,15 @@ import { ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Armchair,
   Camera,
+  CarFront,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
   Compass,
+  Footprints,
   Keyboard,
   Lightbulb,
   LightbulbOff,
@@ -126,6 +129,94 @@ function TouchButton({
   );
 }
 
+interface TouchJoystickProps {
+  onMove: (x: number, y: number) => void;
+}
+
+function TouchJoystick({ onMove }: TouchJoystickProps) {
+  const padRef = useRef<HTMLDivElement | null>(null);
+  const activeIdRef = useRef<number | null>(null);
+  const [thumb, setThumb] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const maxRadius = 40;
+
+  const updateFromClient = (clientX: number, clientY: number) => {
+    const el = padRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + rect.width * 0.5;
+    const cy = rect.top + rect.height * 0.5;
+    let dx = clientX - cx;
+    let dy = clientY - cy;
+    const dist = Math.hypot(dx, dy);
+    if (dist > maxRadius) {
+      dx = (dx / dist) * maxRadius;
+      dy = (dy / dist) * maxRadius;
+    }
+    setThumb({ x: dx, y: dy });
+    onMove(dx / maxRadius, dy / maxRadius);
+  };
+
+  const reset = () => {
+    activeIdRef.current = null;
+    setThumb({ x: 0, y: 0 });
+    onMove(0, 0);
+  };
+
+  return (
+    <div
+      ref={padRef}
+      role="application"
+      aria-label="Lauf-Joystick"
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeIdRef.current !== null) return;
+        activeIdRef.current = e.pointerId;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore
+        }
+        updateFromClient(e.clientX, e.clientY);
+      }}
+      onPointerMove={(e) => {
+        if (activeIdRef.current !== e.pointerId) return;
+        e.preventDefault();
+        updateFromClient(e.clientX, e.clientY);
+      }}
+      onPointerUp={(e) => {
+        if (activeIdRef.current !== e.pointerId) return;
+        e.preventDefault();
+        try {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // Ignore
+        }
+        reset();
+      }}
+      onPointerCancel={(e) => {
+        if (activeIdRef.current === e.pointerId) reset();
+      }}
+      onLostPointerCapture={reset}
+      className="touch-control-btn hud-surface relative flex h-[116px] w-[116px] touch-none items-center justify-center rounded-full border border-white/20 sm:h-[126px] sm:w-[126px]"
+    >
+      <div className="pointer-events-none h-20 w-20 rounded-full border border-white/10 bg-white/5" />
+      <div
+        className="pointer-events-none absolute h-12 w-12 rounded-full border border-amber-300/60 bg-amber-400/30 shadow-[0_2px_12px_rgba(0,0,0,0.45)] transition-transform duration-75"
+        style={{
+          transform: `translate(${thumb.x}px, ${thumb.y}px)`,
+        }}
+      />
+    </div>
+  );
+}
+
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<CityDriveEngine | null>(null);
@@ -166,6 +257,10 @@ export default function App() {
     headlightsOn: true,
     camOffsetActive: false,
     waterResetSeq: 0,
+    playerMode: 'car',
+    canExitCar: true,
+    nearCar: false,
+    nearBench: false,
   });
 
   const initialMoodRef = useRef(moodId);
@@ -283,6 +378,26 @@ export default function App() {
     engineRef.current?.resetCameraOffset();
   }, []);
 
+  const handleJoystickMove = useCallback((x: number, y: number) => {
+    engineRef.current?.setTouchJoystick(x, y);
+  }, []);
+
+  const handleExitCar = useCallback(() => {
+    engineRef.current?.exitCar();
+  }, []);
+
+  const handleEnterCar = useCallback(() => {
+    engineRef.current?.enterCar();
+  }, []);
+
+  const handleSitOnBench = useCallback(() => {
+    engineRef.current?.sitOnBench();
+  }, []);
+
+  const handleStandUp = useCallback(() => {
+    engineRef.current?.standUp();
+  }, []);
+
   // App-level customizable shortcuts (map, camera, lights, reset, hud, music)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -349,34 +464,38 @@ export default function App() {
         </p>
       </header>
 
-      {/* Always-accessible top-right instrument cluster: Tacho + RPM + Tappable MiniMap */}
+      {/* Always-accessible top-right instrument cluster: Tacho + RPM (when driving) + Tappable MiniMap */}
       <div className="fixed right-3 top-3 z-20 flex flex-col items-end gap-2 sm:right-5 sm:top-5">
         <div className="hud-surface-subtle flex items-center gap-2 rounded-2xl px-2.5 py-1.5 sm:gap-3 sm:px-3 sm:py-2">
-          <div className="hidden sm:block">
-            <SpeedometerGauge
-              speedKmh={hud.speedKmh}
-              gear={hud.gear}
-              rpm={hud.rpm}
-              rpmNorm={hud.rpmNorm}
-              boosting={hud.boosting}
-              drifting={hud.drifting}
-              offroad={hud.offroad}
-              airborne={hud.airborne}
-            />
-          </div>
-          <div className="sm:hidden">
-            <SpeedometerGauge
-              speedKmh={hud.speedKmh}
-              gear={hud.gear}
-              rpm={hud.rpm}
-              rpmNorm={hud.rpmNorm}
-              boosting={hud.boosting}
-              drifting={hud.drifting}
-              offroad={hud.offroad}
-              airborne={hud.airborne}
-              compact
-            />
-          </div>
+          {hud.playerMode === 'car' && (
+            <>
+              <div className="hidden sm:block">
+                <SpeedometerGauge
+                  speedKmh={hud.speedKmh}
+                  gear={hud.gear}
+                  rpm={hud.rpm}
+                  rpmNorm={hud.rpmNorm}
+                  boosting={hud.boosting}
+                  drifting={hud.drifting}
+                  offroad={hud.offroad}
+                  airborne={hud.airborne}
+                />
+              </div>
+              <div className="sm:hidden">
+                <SpeedometerGauge
+                  speedKmh={hud.speedKmh}
+                  gear={hud.gear}
+                  rpm={hud.rpm}
+                  rpmNorm={hud.rpmNorm}
+                  boosting={hud.boosting}
+                  drifting={hud.drifting}
+                  offroad={hud.offroad}
+                  airborne={hud.airborne}
+                  compact
+                />
+              </div>
+            </>
+          )}
           <div className="hidden sm:block">
             <MiniMap
               data={miniMapData}
@@ -438,8 +557,79 @@ export default function App() {
         </div>
       )}
 
+      {/* Contextual Action Button (Desktop & Touch friendly: Aussteigen / Einsteigen / Hinsetzen / Aufstehen) */}
+      {hud.playerMode === 'sitting' && (
+        <div className="fixed bottom-20 left-1/2 z-30 flex -translate-x-1/2 flex-col items-center gap-2 sm:bottom-24">
+          {hud.benchLabel && (
+            <span className="hud-surface-subtle rounded-lg px-3 py-1 text-xs font-medium text-amber-100">
+              {hud.benchLabel}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={handleStandUp}
+            className="touch-control-btn hud-surface flex items-center gap-2 rounded-2xl border border-amber-300/50 bg-amber-500/25 px-5 py-2.5 text-sm font-semibold text-white transition-transform hover:bg-amber-500/35 active:scale-95"
+          >
+            <Footprints className="h-4.5 w-4.5 text-amber-200" />
+            <span>Aufstehen</span>
+            {!showTouch && (
+              <span className="ml-1 rounded bg-white/15 px-1.5 py-0.5 text-[10px] font-medium text-slate-200">
+                {formatKeyCode(keybinds.interact)}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
+
+      {!showTouch && hud.playerMode === 'foot' && (hud.nearBench || hud.nearCar) && (
+        <div className="fixed bottom-24 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2.5">
+          {hud.nearBench && (
+            <button
+              type="button"
+              onClick={handleSitOnBench}
+              className="hud-surface flex items-center gap-2 rounded-xl border border-amber-300/50 px-4 py-2 text-xs font-semibold text-amber-100 hover:bg-white/15"
+            >
+              <Armchair className="h-4 w-4 text-amber-300" />
+              <span>{hud.benchLabel ? `Hinsetzen · ${hud.benchLabel}` : 'Hinsetzen'}</span>
+              <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] text-slate-200">
+                {formatKeyCode(keybinds.interact)}
+              </span>
+            </button>
+          )}
+          {hud.nearCar && (
+            <button
+              type="button"
+              onClick={handleEnterCar}
+              className="hud-surface flex items-center gap-2 rounded-xl border border-sky-300/50 px-4 py-2 text-xs font-semibold text-sky-100 hover:bg-white/15"
+            >
+              <CarFront className="h-4 w-4 text-sky-300" />
+              <span>Einsteigen</span>
+              <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] text-slate-200">
+                {formatKeyCode(keybinds.interact)}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {!showTouch && hud.playerMode === 'car' && hud.canExitCar && (
+        <div className="fixed bottom-24 right-5 z-20 hidden lg:block">
+          <button
+            type="button"
+            onClick={handleExitCar}
+            className="hud-surface-subtle flex items-center gap-2 rounded-xl border border-white/15 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/15 hover:text-white"
+          >
+            <Footprints className="h-3.5 w-3.5 text-amber-300" />
+            <span>Aussteigen</span>
+            <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] text-slate-300">
+              {formatKeyCode(keybinds.interact)}
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* Dedicated Multi-Touch Driving Controls */}
-      {showTouch && (
+      {showTouch && hud.playerMode === 'car' && (
         <>
           <div
             className="fixed bottom-5 left-4 z-30 flex items-end gap-2.5 sm:bottom-6 sm:left-6 sm:gap-3"
@@ -467,6 +657,17 @@ export default function App() {
             className="fixed bottom-5 right-4 z-30 flex flex-col items-end gap-2 sm:bottom-6 sm:right-6 sm:gap-2.5"
             onContextMenu={(e) => e.preventDefault()}
           >
+            {hud.canExitCar && (
+              <button
+                type="button"
+                onClick={handleExitCar}
+                aria-label="Aussteigen"
+                className="touch-control-btn hud-surface flex h-10 items-center gap-1.5 rounded-xl border border-amber-300/45 px-3 text-[11px] font-semibold text-amber-100 active:scale-95"
+              >
+                <Footprints className="h-3.5 w-3.5" />
+                <span>Aussteigen</span>
+              </button>
+            )}
             <div className="flex gap-2">
               <TouchButton
                 label="Drift"
@@ -514,10 +715,61 @@ export default function App() {
         </>
       )}
 
+      {/* Dedicated Mobile Touch Controls when Walking (Virtual Joystick + Contextual Actions!) */}
+      {showTouch && hud.playerMode === 'foot' && (
+        <>
+          <div className="fixed bottom-5 left-5 z-30 sm:bottom-6 sm:left-6">
+            <TouchJoystick onMove={handleJoystickMove} />
+          </div>
+
+          <div
+            className="fixed bottom-5 right-4 z-30 flex flex-col items-end gap-2.5 sm:bottom-6 sm:right-6"
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {hud.nearBench && (
+              <button
+                type="button"
+                onClick={handleSitOnBench}
+                aria-label="Hinsetzen"
+                className="touch-control-btn hud-surface flex h-12 items-center gap-2 rounded-2xl border border-amber-300/55 bg-amber-500/25 px-4 text-xs font-semibold text-amber-100 active:scale-95"
+              >
+                <Armchair className="h-4.5 w-4.5" />
+                <span>Hinsetzen</span>
+              </button>
+            )}
+            {hud.nearCar && (
+              <button
+                type="button"
+                onClick={handleEnterCar}
+                aria-label="Einsteigen"
+                className="touch-control-btn hud-surface flex h-12 items-center gap-2 rounded-2xl border border-sky-300/55 bg-sky-500/25 px-4 text-xs font-semibold text-sky-100 active:scale-95"
+              >
+                <CarFront className="h-4.5 w-4.5" />
+                <span>Einsteigen</span>
+              </button>
+            )}
+            <TouchButton
+              label="Rennen"
+              control="boost"
+              onChange={setTouch}
+              activeClassName="bg-sky-400/35 text-sky-100 scale-95 border-sky-300/60"
+              className="h-12 gap-1.5 px-4 text-xs font-semibold text-sky-200"
+            >
+              <Zap className="h-4 w-4" />
+              <span>Rennen</span>
+            </TouchButton>
+          </div>
+        </>
+      )}
+
       {/* Unified Collapsible Control Dock */}
       <div
         className={`fixed left-1/2 z-40 flex w-[calc(100vw-24px)] max-w-[1000px] -translate-x-1/2 flex-col items-center transition-transform duration-250 ease-out ${
-          showTouch && !hudHidden ? 'bottom-40 sm:bottom-44' : 'bottom-4 sm:bottom-5'
+          showTouch && !hudHidden && hud.playerMode !== 'sitting'
+            ? 'bottom-40 sm:bottom-44'
+            : hud.playerMode === 'sitting'
+              ? 'bottom-3 sm:bottom-4'
+              : 'bottom-4 sm:bottom-5'
         }`}
       >
         <button
@@ -758,6 +1010,8 @@ export default function App() {
                 <span>{formatKeyCode(keybinds.headlights)}: Licht</span>
                 <span aria-hidden="true">·</span>
                 <span>{formatKeyCode(keybinds.horn)}: Hupe</span>
+                <span aria-hidden="true">·</span>
+                <span>{formatKeyCode(keybinds.interact)}: Aus-/Einsteigen / Sitzen</span>
                 <span aria-hidden="true">·</span>
                 <span>{formatKeyCode(keybinds.reset)}: Reset</span>
                 <span aria-hidden="true">·</span>
