@@ -30,6 +30,7 @@ export interface CityTextureAtlas {
   barkMap: THREE.CanvasTexture;
   roofTileMap: THREE.CanvasTexture;
   terrainDetailMap: THREE.CanvasTexture;
+  forestMudMap: THREE.CanvasTexture;
   billboardMaps: THREE.CanvasTexture[];
   facades: FacadeTextureSet[];
   dispose: () => void;
@@ -474,6 +475,7 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
   const barkMap = buildBark(anisotropy);
   const roofTileMap = buildRoofTile(anisotropy);
   const terrainDetailMap = buildTerrainDetail(anisotropy);
+  const forestMudMap = buildForestMud(anisotropy);
 
   const billboardMaps = [
     buildBillboard(anisotropy, '#13213e', '#0c1222', '#f5a553', 'LICHTWERK', 'ARCHITEKTUR & DESIGN'),
@@ -610,6 +612,7 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
     barkMap,
     roofTileMap,
     terrainDetailMap,
+    forestMudMap,
     ...billboardMaps,
     ...facades.flatMap((f) => [f.map, f.emissiveMap, f.roughnessMap]),
   ];
@@ -631,6 +634,7 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
     barkMap,
     roofTileMap,
     terrainDetailMap,
+    forestMudMap,
     billboardMaps,
     facades,
     dispose: () => {
@@ -725,10 +729,10 @@ function buildPineBough(anisotropy: number) {
       const bx = cx + Math.cos(baseAngle) * len * t;
       const by = cy + Math.sin(baseAngle) * len * t;
       const needleLen = (1 - t * 0.65) * (16 + rng() * 14);
-      const bright = 0.72 + t * 0.36 + rng() * 0.14;
-      const r = Math.min(255, Math.round(58 * bright));
-      const g = Math.min(255, Math.round(98 * bright));
-      const b = Math.min(255, Math.round(62 * bright));
+      const bright = 0.78 + t * 0.42 + rng() * 0.16;
+      const r = Math.min(255, Math.round(52 * bright));
+      const g = Math.min(255, Math.round(122 * bright));
+      const b = Math.min(255, Math.round(54 * bright));
       ctx.strokeStyle = `rgb(${r},${g},${b})`;
       ctx.lineWidth = 3.2;
       for (const side of [-1, 1]) {
@@ -898,6 +902,94 @@ function buildTerrainDetail(anisotropy: number) {
     isColor: true,
     repeatX: 34,
     repeatY: 20,
+    anisotropy,
+  });
+}
+
+function buildForestMud(anisotropy: number) {
+  const size = 512;
+  const [c, ctx] = makeCanvas(size, size);
+  const rng = createSeededRandom(907);
+
+  // Damp earthy base soil
+  ctx.fillStyle = '#4a3726';
+  ctx.fillRect(0, 0, size, size);
+
+  // Soft mossy dirt shoulders along left/right edges (u = 0..0.14 & 0.86..1.0)
+  const leftEdge = ctx.createLinearGradient(0, 0, size * 0.2, 0);
+  leftEdge.addColorStop(0, 'rgba(46, 56, 30, 0.82)');
+  leftEdge.addColorStop(0.55, 'rgba(62, 50, 32, 0.35)');
+  leftEdge.addColorStop(1, 'rgba(74, 55, 38, 0)');
+  ctx.fillStyle = leftEdge;
+  ctx.fillRect(0, 0, size * 0.22, size);
+
+  const rightEdge = ctx.createLinearGradient(size, 0, size * 0.8, 0);
+  rightEdge.addColorStop(0, 'rgba(46, 56, 30, 0.82)');
+  rightEdge.addColorStop(0.55, 'rgba(62, 50, 32, 0.35)');
+  rightEdge.addColorStop(1, 'rgba(74, 55, 38, 0)');
+  ctx.fillStyle = rightEdge;
+  ctx.fillRect(size * 0.78, 0, size * 0.22, size);
+
+  // Two dark compacted muddy wheel ruts
+  for (const rutX of [size * 0.30, size * 0.70]) {
+    const grad = ctx.createLinearGradient(rutX - 48, 0, rutX + 48, 0);
+    grad.addColorStop(0, 'rgba(38, 26, 17, 0)');
+    grad.addColorStop(0.5, 'rgba(32, 21, 13, 0.65)');
+    grad.addColorStop(1, 'rgba(38, 26, 17, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(rutX - 52, 0, 104, size);
+  }
+
+  // Slight raised grassy/loamy center crown
+  const centerGrad = ctx.createLinearGradient(size * 0.42, 0, size * 0.58, 0);
+  centerGrad.addColorStop(0, 'rgba(66, 62, 34, 0)');
+  centerGrad.addColorStop(0.5, 'rgba(64, 62, 36, 0.36)');
+  centerGrad.addColorStop(1, 'rgba(66, 62, 34, 0)');
+  ctx.fillStyle = centerGrad;
+  ctx.fillRect(size * 0.4, 0, size * 0.2, size);
+
+  // Organic damp mud puddles & dark blotches
+  for (let i = 0; i < 48; i++) {
+    const px = size * (0.14 + rng() * 0.72);
+    const py = rng() * size;
+    const rx = 14 + rng() * 34;
+    const ry = 22 + rng() * 58;
+    const dark = rng() < 0.68;
+    const col = dark ? '30, 20, 12' : '96, 74, 48';
+    const g = ctx.createRadialGradient(px, py, 2, px, py, Math.max(rx, ry));
+    g.addColorStop(0, `rgba(${col}, 0.36)`);
+    g.addColorStop(1, `rgba(${col}, 0)`);
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.scale(rx / Math.max(rx, ry), ry / Math.max(rx, ry));
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, Math.max(rx, ry), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Fine grit, gravel pebbles & pine needles
+  for (let i = 0; i < 9500; i++) {
+    const x = rng() * size;
+    const y = rng() * size;
+    const t = rng();
+    if (t < 0.42) {
+      ctx.fillStyle = 'rgba(34, 24, 16, 0.55)';
+    } else if (t < 0.75) {
+      ctx.fillStyle = 'rgba(104, 80, 56, 0.42)';
+    } else {
+      ctx.fillStyle = 'rgba(64, 72, 40, 0.38)';
+    }
+    const w = 1 + rng() * 3.5;
+    const h = 1 + rng() * 3.5;
+    ctx.fillRect(x, y, w, h);
+  }
+
+  return configureTexture(c, {
+    isColor: true,
+    repeatX: 1,
+    repeatY: 1,
     anisotropy,
   });
 }

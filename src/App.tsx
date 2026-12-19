@@ -11,18 +11,24 @@ import {
   ChevronUp,
   Compass,
   Footprints,
+  Fuel,
   Keyboard,
   Lightbulb,
   LightbulbOff,
   Map as MapIcon,
   Music,
+  Pause,
+  Play,
   RotateCcw,
   SlidersHorizontal,
   Smartphone,
   Volume2,
   VolumeX,
+  Wrench,
+  X,
   Zap,
 } from 'lucide-react';
+import { formatDayTime, hourToMoodId } from './city/dayNight';
 import { CityDriveEngine, ControlState } from './city/engine';
 import {
   formatKeyCode,
@@ -34,11 +40,14 @@ import {
 import {
   CAR_COLORS,
   CameraMode,
+  CarUpgrades,
+  DayCycleMode,
   HudSnapshot,
   LIGHTING_MOODS,
   LightingMoodId,
   MiniMapData,
 } from './city/types';
+import { UPGRADE_ITEMS } from './city/upgrades';
 import { FullMapModal } from './components/FullMapModal';
 import { KeybindsModal } from './components/KeybindsModal';
 import { MiniMap } from './components/MiniMap';
@@ -238,6 +247,8 @@ export default function App() {
   const [keybindsOpen, setKeybindsOpen] = useState<boolean>(false);
   const [keybinds, setKeybinds] = useState<KeybindMap>(() => loadKeybinds());
   const [waterToastVisible, setWaterToastVisible] = useState<boolean>(false);
+  const [garageOpen, setGarageOpen] = useState<boolean>(false);
+  const [dayCycleMode, setDayCycleMode] = useState<DayCycleMode>('auto1x');
   const lastWaterSeqRef = useRef<number>(0);
   const waterToastTimerRef = useRef<number | null>(null);
 
@@ -253,6 +264,12 @@ export default function App() {
     boosting: false,
     drifting: false,
     offroad: false,
+    inTunnel: false,
+    surfaceKind: 'road',
+    fuel: 100,
+    dayTimeHours: 19.2,
+    dayCycleMode: 'auto1x',
+    nearService: null,
     airborne: false,
     headlightsOn: true,
     camOffsetActive: false,
@@ -312,10 +329,17 @@ export default function App() {
     engineRef.current?.setKeybinds(keybinds);
   }, [keybinds]);
 
-  // Suspend driving inputs while keybinds modal is open (allow driving with map? no, safer to pause while editing keybinds)
+  // Suspend driving inputs while modals or garage upgrade drawer are open
   useEffect(() => {
-    engineRef.current?.setControlsSuspended(keybindsOpen);
-  }, [keybindsOpen]);
+    engineRef.current?.setControlsSuspended(keybindsOpen || garageOpen);
+  }, [keybindsOpen, garageOpen]);
+
+  // Auto-close garage drawer if player drives away
+  useEffect(() => {
+    if (garageOpen && hud.nearService?.kind !== 'garage') {
+      setGarageOpen(false);
+    }
+  }, [garageOpen, hud.nearService]);
 
   // Trigger brief German toast whenever the car gets recovered from water
   useEffect(() => {
@@ -334,6 +358,23 @@ export default function App() {
   const handleMoodChange = useCallback((nextId: LightingMoodId) => {
     setMoodId(nextId);
     engineRef.current?.setLightingMood(nextId);
+  }, []);
+
+  const handleDayCycleChange = useCallback((next: DayCycleMode) => {
+    setDayCycleMode(next);
+    engineRef.current?.setDayCycleMode(next);
+  }, []);
+
+  const handleRefuel = useCallback(() => {
+    engineRef.current?.refuelCar();
+  }, []);
+
+  const handleSetUpgrade = useCallback((key: keyof CarUpgrades, level: number) => {
+    engineRef.current?.setUpgrade(key, level);
+  }, []);
+
+  const handleResetUpgrades = useCallback(() => {
+    engineRef.current?.resetUpgrades();
   }, []);
 
   const handleCameraChange = useCallback((nextMode: CameraMode) => {
@@ -439,7 +480,10 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [keybinds, keybindsOpen, mapOpen]);
 
-  const activeMood = LIGHTING_MOODS.find((m) => m.id === moodId) ?? LIGHTING_MOODS[0];
+  const effectiveMoodId =
+    dayCycleMode === 'paused' ? moodId : hourToMoodId(hud.dayTimeHours ?? 19.2);
+  const activeMood =
+    LIGHTING_MOODS.find((m) => m.id === effectiveMoodId) ?? LIGHTING_MOODS[0];
 
   return (
     <div
@@ -452,15 +496,31 @@ export default function App() {
         className="touch-control-btn absolute inset-0 h-full w-full"
       />
 
-      {/* Minimal top-left title & active lighting mood (zero seed clutter!) */}
+      {/* Minimal top-left title, clock, surface & fuel metadata */}
       <header className="pointer-events-none fixed left-4 top-4 z-20 flex flex-col gap-0.5 sm:left-5 sm:top-5">
         <h1 className="font-display text-xl font-bold tracking-tight text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.65)] sm:text-2xl">
           Lichtstadt
         </h1>
         <p className="font-mono-tech text-[11px] text-slate-200/85 drop-shadow-[0_1px_6px_rgba(0,0,0,0.75)] sm:text-xs">
-          <span>Insel</span>
+          <span>{formatDayTime(hud.dayTimeHours ?? 19.2)}</span>
           <span className="mx-1.5 opacity-60" aria-hidden="true">·</span>
-          <span>{activeMood.label}</span>
+          <span>
+            {hud.inTunnel
+              ? 'Tunnel'
+              : hud.surfaceKind === 'gravel'
+                ? 'Schotter'
+                : hud.surfaceKind === 'forest'
+                  ? 'Waldweg'
+                  : activeMood.label}
+          </span>
+          {hud.playerMode === 'car' && (
+            <>
+              <span className="mx-1.5 opacity-60" aria-hidden="true">·</span>
+              <span className={(hud.fuel ?? 100) < 20 ? 'text-amber-300' : ''}>
+                Tank {hud.fuel ?? 100}%
+              </span>
+            </>
+          )}
         </p>
       </header>
 
@@ -810,9 +870,43 @@ export default function App() {
                 />
               </div>
 
-              {/* Lighting Mood Selector */}
+              {/* Lighting Mood Selector + Automatic Day/Night Cycle */}
               <div className="flex max-w-full flex-col gap-1">
-                <span className="text-[11px] font-medium text-slate-400">Lichtstimmung</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-slate-400">Lichtstimmung</span>
+                  <div className="flex items-center gap-0.5 text-[10px] font-mono-tech">
+                    {(
+                      [
+                        { id: 'paused', label: 'Stop' },
+                        { id: 'auto1x', label: '1×' },
+                        { id: 'auto4x', label: '4×' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleDayCycleChange(opt.id)}
+                        title={
+                          opt.id === 'paused'
+                            ? 'Tag-Nacht-Zyklus pausieren'
+                            : `Tag-Nacht-Zyklus ${opt.label}`
+                        }
+                        className={`flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors ${
+                          dayCycleMode === opt.id
+                            ? 'bg-amber-500/25 text-amber-200'
+                            : 'text-slate-400 hover:bg-white/10 hover:text-white'
+                        }`}
+                      >
+                        {opt.id === 'paused' ? (
+                          <Pause className="h-2.5 w-2.5" />
+                        ) : opt.id === 'auto1x' ? (
+                          <Play className="h-2.5 w-2.5" />
+                        ) : null}
+                        <span>{opt.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <div className="flex flex-wrap items-center justify-center gap-1 rounded-lg bg-white/5 p-0.5">
                   {LIGHTING_MOODS.map((m) => {
                     const active = m.id === moodId;
@@ -1022,6 +1116,127 @@ export default function App() {
         )}
       </div>
 
+      {/* Contextual Service Station Prompt (Werkstatt / Tankstelle) */}
+      {hud.playerMode === 'car' && hud.nearService && !garageOpen && (
+        <div className="fixed left-1/2 top-5 z-30 -translate-x-1/2">
+          {hud.nearService.kind === 'garage' ? (
+            <button
+              type="button"
+              onClick={() => setGarageOpen(true)}
+              className="touch-control-btn hud-surface flex items-center gap-2 rounded-xl border border-amber-400/50 px-4 py-2 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/20 sm:text-sm"
+            >
+              <Wrench className="h-4 w-4 text-amber-300" />
+              <span>{hud.nearService.label} öffnen</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleRefuel}
+              className="touch-control-btn hud-surface flex items-center gap-2 rounded-xl border border-sky-400/50 px-4 py-2 text-xs font-semibold text-sky-100 transition-colors hover:bg-sky-500/20 sm:text-sm"
+            >
+              <Fuel className="h-4 w-4 text-sky-300" />
+              <span>
+                {(hud.fuel ?? 100) >= 99 ? 'Tank ist voll' : `Volltanken (${hud.fuel ?? 100}%)`}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Compact Werkstatt / Upgrade Drawer */}
+      {garageOpen && (
+        <div
+          data-modal-surface="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-6"
+          onClick={() => setGarageOpen(false)}
+        >
+          <div
+            className="hud-surface flex w-full max-w-md flex-col gap-3 rounded-2xl p-4 sm:p-5"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Werkstatt Upgrades"
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+              <div className="flex items-center gap-2">
+                <Wrench className="h-4 w-4 text-amber-300" />
+                <h2 className="font-display text-base font-bold text-white sm:text-lg">
+                  Werkstatt
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGarageOpen(false)}
+                aria-label="Werkstatt schließen"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-slate-200 hover:bg-white/15 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-2.5">
+              {UPGRADE_ITEMS.map((item) => {
+                const level = hud.upgrades?.[item.key] ?? 0;
+                return (
+                  <div key={item.key} className="rounded-xl border border-white/10 bg-white/5 p-2.5">
+                    <div className="mb-1.5 flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-semibold text-white">{item.label}</span>
+                      <span className="font-mono-tech text-[11px] text-amber-300">
+                        {item.levels[level]}
+                      </span>
+                    </div>
+                    <p className="mb-2 text-[11px] text-slate-400">{item.desc}</p>
+                    <div className="grid grid-cols-4 gap-1">
+                      {item.levels.map((lvlName, idx) => (
+                        <button
+                          key={lvlName}
+                          type="button"
+                          onClick={() => handleSetUpgrade(item.key, idx)}
+                          className={`rounded-md py-1 text-[10px] font-medium transition-colors ${
+                            level === idx
+                              ? 'bg-amber-500/30 text-amber-100 border border-amber-400/50'
+                              : 'bg-white/5 text-slate-300 border border-white/10 hover:bg-white/12'
+                          }`}
+                        >
+                          {idx === 0 ? 'Serie' : `St. ${idx}`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between border-t border-white/10 pt-2.5">
+              <div className="flex items-center gap-1.5">
+                {CAR_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => handleColorChange(c.id, c.hex)}
+                    title={c.label}
+                    aria-label={`Lack ${c.label}`}
+                    className={`h-5 w-5 rounded-full transition-transform hover:scale-110 ${
+                      c.id === carColorId
+                        ? 'ring-2 ring-amber-300 ring-offset-2 ring-offset-[#0b0e16]'
+                        : 'ring-1 ring-white/25'
+                    }`}
+                    style={{ backgroundColor: c.swatch }}
+                  />
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={handleResetUpgrades}
+                className="text-[11px] font-medium text-slate-400 hover:text-white"
+              >
+                Zurücksetzen
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Expandable Island Map Modal */}
       <FullMapModal
         open={mapOpen}
@@ -1032,6 +1247,7 @@ export default function App() {
         headingRad={hud.headingRad}
         elevation={hud.elevation}
         offroad={hud.offroad}
+        surfaceKind={hud.surfaceKind}
         trafficDots={hud.trafficDots}
         mapKeyLabel={formatKeyCode(keybinds.map)}
       />

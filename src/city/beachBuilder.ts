@@ -631,7 +631,7 @@ export function buildBeachArea(
     })
   );
 
-  const distSlices = [7.8, 12.5, 18.2, 26, 36, 48, 60, 74, 92, 108];
+  const distSlices = [7.4, 12.5, 18.2, 26, 36, 48, 60, 74, 92, 108];
   const nLen = strip.length;
   const nW = distSlices.length;
   const positions: number[] = [];
@@ -656,7 +656,7 @@ export function buildBeachArea(
       const b = a + 1;
       const c = (i + 1) * nW + j;
       const d = c + 1;
-      indices.push(a, c, b, b, c, d);
+      indices.push(a, b, c, b, d, c);
     }
   }
   // Collect rough shoreline polygon for MiniMap overlay
@@ -700,7 +700,7 @@ export function buildBeachArea(
   }
   for (let i = 0; i < nLen - 1; i++) {
     const a = i * 2;
-    foamIdx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
+    foamIdx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
   }
   const foamGeo = trackGeo(new THREE.BufferGeometry());
   foamGeo.setAttribute('position', new THREE.Float32BufferAttribute(foamPos, 3));
@@ -709,7 +709,7 @@ export function buildBeachArea(
   const foamMesh = new THREE.Mesh(foamGeo, foamMat);
   group.add(foamMesh);
 
-  // --- 3. Wooden Boardwalk / Promenade (Holzsteg) along the Highway ---
+  // --- 3. Wooden Boardwalk / Promenade (Holzsteg) flush along the Highway ---
   const boardTex = createBoardwalkTexture();
   disposables.push(boardTex);
   const boardMat = trackMat(
@@ -729,12 +729,24 @@ export function buildBeachArea(
     new THREE.MeshStandardMaterial({ color: 0x2c343d, roughness: 0.45, metalness: 0.65 })
   );
 
+  // Compute pier anchor first so the boardwalk outer skirt opens cleanly at the pier mouth
+  const pierMidIdx = Math.floor(nLen * 0.48);
+  const pierAnchor = sampleBeachWorld(pierMidIdx, 16.6);
+  const pierY = pierAnchor.roadY + 0.052;
+  const pierLen = 78;
+  const pierHalfW = 3.9;
+  const pierDirX = pierAnchor.ox;
+  const pierDirZ = pierAnchor.oz;
+  const pierYaw = Math.atan2(pierDirX, pierDirZ);
+
   const bwStartIdx = Math.max(1, Math.floor(nLen * 0.14));
   const bwEndIdx = Math.min(nLen - 2, Math.floor(nLen * 0.86));
   const bwPos: number[] = [];
   const bwUv: number[] = [];
   const bwIdx: number[] = [];
-  const bwInner = 8.4;
+  const fasciaPos: number[] = [];
+  const fasciaIdx: number[] = [];
+  const bwInner = 7.6; // overlaps highway outer edge (7.75 m) cleanly with zero gap
   const bwOuter = 16.6;
   let bwArc = 0;
 
@@ -744,30 +756,31 @@ export function buildBeachArea(
       bwArc += Math.hypot(s.x - strip[i - 1].x, s.z - strip[i - 1].z);
     }
     const y = s.y + 0.05;
+    const ox = s.x + s.ox * bwOuter;
+    const oz = s.z + s.oz * bwOuter;
     bwPos.push(s.x + s.ox * bwInner, y, s.z + s.oz * bwInner);
-    bwPos.push(s.x + s.ox * bwOuter, y, s.z + s.oz * bwOuter);
+    bwPos.push(ox, y, oz);
     bwUv.push(0, bwArc / 4.5, 1, bwArc / 4.5);
 
-    // Side skirt fascia toward sand (d = bwOuter) so boardwalk sits solidly elevated
-    if (i > bwStartIdx) {
-      const prev = strip[i - 1];
-      const pTopX = (prev.x + s.x) * 0.5 + (prev.ox + s.ox) * 0.5 * bwOuter;
-      const pTopZ = (prev.z + s.z) * 0.5 + (prev.oz + s.oz) * 0.5 * bwOuter;
-      const segLen = Math.hypot(s.x - prev.x, s.z - prev.z) + 0.35;
-      const fascia = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(segLen, 0.72, 0.24)),
-        timberDarkMat
-      );
-      fascia.position.set(pTopX, (prev.y + s.y) * 0.5 - 0.3, pTopZ);
-      fascia.rotation.y = Math.atan2(-(s.z - prev.z), s.x - prev.x);
-      fascia.receiveShadow = true;
-      group.add(fascia);
-    }
+    // Continuous outer edge skirt vertices (top flush at deck edge, bottom tucked into sand)
+    fasciaPos.push(ox, y + 0.01, oz);
+    fasciaPos.push(ox, y - 0.68, oz);
   }
   const bwCount = bwEndIdx - bwStartIdx + 1;
   for (let i = 0; i < bwCount - 1; i++) {
     const a = i * 2;
-    bwIdx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
+    bwIdx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+
+    // Skip outer boardwalk fascia directly across the pier mouth so pier joins cleanly flush
+    const midX = (fasciaPos[a * 3] + fasciaPos[(a + 2) * 3]) * 0.5;
+    const midZ = (fasciaPos[a * 3 + 2] + fasciaPos[(a + 2) * 3 + 2]) * 0.5;
+    if (Math.hypot(midX - pierAnchor.x, midZ - pierAnchor.z) >= pierHalfW - 0.35) {
+      const f0 = a;
+      const f1 = a + 1;
+      const f2 = a + 2;
+      const f3 = a + 3;
+      fasciaIdx.push(f0, f2, f1, f2, f3, f1);
+    }
   }
   const bwGeo = trackGeo(new THREE.BufferGeometry());
   bwGeo.setAttribute('position', new THREE.Float32BufferAttribute(bwPos, 3));
@@ -778,16 +791,15 @@ export function buildBeachArea(
   bwMesh.receiveShadow = true;
   group.add(bwMesh);
 
-  // --- 4. Wooden Pier (Seesteg) jutting out over the ocean ---
-  const pierMidIdx = Math.floor(nLen * 0.48);
-  const pierAnchor = sampleBeachWorld(pierMidIdx, 16.4);
-  const pierY = pierAnchor.roadY + 0.06;
-  const pierLen = 78;
-  const pierHalfW = 3.9;
-  const pierDirX = pierAnchor.ox;
-  const pierDirZ = pierAnchor.oz;
-  const pierYaw = Math.atan2(pierDirX, pierDirZ);
+  const fasciaGeo = trackGeo(new THREE.BufferGeometry());
+  fasciaGeo.setAttribute('position', new THREE.Float32BufferAttribute(fasciaPos, 3));
+  fasciaGeo.setIndex(fasciaIdx);
+  fasciaGeo.computeVertexNormals();
+  const fasciaMesh = new THREE.Mesh(fasciaGeo, timberDarkMat);
+  fasciaMesh.receiveShadow = true;
+  group.add(fasciaMesh);
 
+  // --- 4. Wooden Pier (Seesteg) jutting flush from the boardwalk over the ocean ---
   const pierGroup = new THREE.Group();
   pierGroup.position.set(pierAnchor.x, 0, pierAnchor.z);
   pierGroup.rotation.y = pierYaw;
@@ -799,16 +811,18 @@ export function buildBeachArea(
   const pierMat = trackMat(
     new THREE.MeshStandardMaterial({ map: pierTex, roughness: 0.85, metalness: 0.02 })
   );
+  const pierStartZ = -1.8; // overlaps curved boardwalk apron cleanly with zero seam
+  const pierFullLen = pierLen - pierStartZ;
   const pierDeck = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(pierHalfW * 2, 0.34, pierLen)),
+    trackGeo(new THREE.BoxGeometry(pierHalfW * 2, 0.34, pierFullLen)),
     pierMat
   );
-  pierDeck.position.set(0, pierY - 0.17, pierLen * 0.5);
+  pierDeck.position.set(0, pierY - 0.17, pierStartZ + pierFullLen * 0.5);
   pierDeck.receiveShadow = true;
   pierDeck.castShadow = true;
   pierGroup.add(pierDeck);
 
-  // Pier wooden pilings, bollards & subtle warm sunset/night pier lanterns
+  // Pier wooden pilings (below deck), crossbeams, deck posts & warm sunset/night lanterns
   const bulbMat = trackMat(
     new THREE.MeshBasicMaterial({
       color: initialMood.streetLampIntensity > 0.35 ? 0xffd185 : 0xdde6ee,
@@ -816,45 +830,81 @@ export function buildBeachArea(
   );
   pierLampMats.push(bulbMat);
 
-  for (let z = 6; z <= pierLen - 1; z += 12) {
-    for (const sx of [-pierHalfW + 0.35, pierHalfW - 0.35]) {
-      const piling = new THREE.Mesh(
-        trackGeo(new THREE.CylinderGeometry(0.24, 0.26, pierY + 2.8, 7)),
-        timberDarkMat
-      );
-      piling.position.set(sx, (pierY - 2.4) * 0.5 + 0.45, z);
+  const postZs = [0.25, 11, 22, 33, 44, 55, 66, pierLen - 0.35];
+  const pilingGeo = trackGeo(new THREE.CylinderGeometry(0.24, 0.26, pierY + 1.88, 7));
+  const crossbeamGeo = trackGeo(new THREE.BoxGeometry(pierHalfW * 2 - 0.1, 0.26, 0.32));
+  const postTopGeo = trackGeo(new THREE.CylinderGeometry(0.14, 0.16, 1.02, 8));
+  const capGeo = trackGeo(new THREE.BoxGeometry(0.34, 0.08, 0.34));
+  const lampGeo = trackGeo(new THREE.SphereGeometry(0.14, 8, 6));
+
+  for (let pi = 0; pi < postZs.length; pi++) {
+    const z = postZs[pi];
+    const crossbeam = new THREE.Mesh(crossbeamGeo, timberDarkMat);
+    crossbeam.position.set(0, pierY - 0.45, z);
+    crossbeam.castShadow = true;
+    pierGroup.add(crossbeam);
+
+    for (const sx of [-pierHalfW + 0.32, pierHalfW - 0.32]) {
+      const piling = new THREE.Mesh(pilingGeo, timberDarkMat);
+      piling.position.set(sx, (pierY - 2.52) * 0.5, z);
       piling.castShadow = true;
       pierGroup.add(piling);
 
-      const postTop = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.18, 0.22, 1.05, 7)), timberDarkMat);
-      postTop.position.set(sx, pierY + 0.52, z);
+      const postTop = new THREE.Mesh(postTopGeo, timberDarkMat);
+      postTop.position.set(sx, pierY + 0.51, z);
       postTop.castShadow = true;
       pierGroup.add(postTop);
 
-      if (z % 24 === 6 || z > pierLen - 8) {
-        const lamp = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.14, 8, 6)), bulbMat);
-        lamp.position.set(sx, pierY + 1.12, z);
+      const cap = new THREE.Mesh(capGeo, timberDarkMat);
+      cap.position.set(sx, pierY + 1.04, z);
+      pierGroup.add(cap);
+
+      if (pi % 2 === 0 || pi === postZs.length - 1) {
+        const lamp = new THREE.Mesh(lampGeo, bulbMat);
+        lamp.position.set(sx, pierY + 1.18, z);
         pierGroup.add(lamp);
       }
     }
   }
-  // Low side rails connecting pier posts
-  for (const sx of [-pierHalfW + 0.35, pierHalfW - 0.35]) {
-    const rail = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.14, 0.14, pierLen - 4)), timberDarkMat);
-    rail.position.set(sx, pierY + 0.88, pierLen * 0.5);
-    pierGroup.add(rail);
+  // Connected top & mid side rails running cleanly from entrance post (z=0.25) to end post
+  const railSpan = postZs[postZs.length - 1] - postZs[0];
+  const railCenterZ = (postZs[0] + postZs[postZs.length - 1]) * 0.5;
+  const topRailGeo = trackGeo(new THREE.BoxGeometry(0.13, 0.13, railSpan));
+  const midRailGeo = trackGeo(new THREE.BoxGeometry(0.10, 0.10, railSpan));
+  for (const sx of [-pierHalfW + 0.32, pierHalfW - 0.32]) {
+    const topRail = new THREE.Mesh(topRailGeo, timberDarkMat);
+    topRail.position.set(sx, pierY + 0.88, railCenterZ);
+    pierGroup.add(topRail);
+
+    const midRail = new THREE.Mesh(midRailGeo, timberDarkMat);
+    midRail.position.set(sx, pierY + 0.46, railCenterZ);
+    pierGroup.add(midRail);
   }
-  // End deck widening for scenic benches overlooking the water!
+  // End deck widening for scenic benches overlooking the water (supported by outer pilings & beam!)
   const pierEndW = 11.6;
   const pierEndD = 7.4;
+  const endDeckZ = pierLen + pierEndD * 0.5 - 0.4;
   const endDeck = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(pierEndW, 0.34, pierEndD)),
     boardMat
   );
-  endDeck.position.set(0, pierY - 0.17, pierLen + pierEndD * 0.5 - 0.5);
+  endDeck.position.set(0, pierY - 0.17, endDeckZ);
   endDeck.receiveShadow = true;
   endDeck.castShadow = true;
   pierGroup.add(endDeck);
+
+  const endBeam = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(pierEndW - 0.4, 0.26, 0.34)),
+    timberDarkMat
+  );
+  endBeam.position.set(0, pierY - 0.45, pierLen + pierEndD - 1.1);
+  pierGroup.add(endBeam);
+  for (const sx of [-pierEndW * 0.5 + 0.45, pierEndW * 0.5 - 0.45]) {
+    const endPiling = new THREE.Mesh(pilingGeo, timberDarkMat);
+    endPiling.position.set(sx, (pierY - 2.52) * 0.5, pierLen + pierEndD - 1.1);
+    endPiling.castShadow = true;
+    pierGroup.add(endPiling);
+  }
 
   // --- 5. White Lifeguard Tower ---
   const lgAnchor = sampleBeachWorld(nLen * 0.62, 34);
@@ -1099,7 +1149,7 @@ export function buildBeachArea(
     const rpz = z - pierAnchor.z;
     const plx = rpx * pierCos - rpz * pierSin;
     const plz = rpx * pierSin + rpz * pierCos;
-    if (plz >= -1.0 && plz <= pierLen + pierEndD && Math.abs(plx) <= pierHalfW + 0.2) {
+    if (plz >= -1.8 && plz <= pierLen + pierEndD && Math.abs(plx) <= pierHalfW + 0.2) {
       return pierY;
     }
     if (
@@ -1114,8 +1164,8 @@ export function buildBeachArea(
     if (x < -675 || x > -305 || z < 150 || z > 335) return null;
     const proj = projectToBeach(x, z);
     if (proj.taper <= 0.02) return null;
-    if (proj.distOut < 7.6 || proj.distOut > 96) return null;
-    if (proj.distOut >= 8.2 && proj.distOut <= 16.8 && proj.taper > 0.25) {
+    if (proj.distOut < 7.4 || proj.distOut > 96) return null;
+    if (proj.distOut >= 7.5 && proj.distOut <= 16.8 && proj.taper > 0.25) {
       return proj.roadY + 0.05;
     }
     return sampleBeachProfileY(proj.distOut, proj.roadY, proj.taper);

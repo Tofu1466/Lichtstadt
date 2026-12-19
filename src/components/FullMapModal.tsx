@@ -1,4 +1,5 @@
-import { X } from 'lucide-react';
+import { Minus, Plus, RotateCcw, X } from 'lucide-react';
+import { useRef, useState } from 'react';
 import { MapTrafficDot, MiniMapData, Point2D } from '../city/types';
 
 interface FullMapModalProps {
@@ -10,6 +11,7 @@ interface FullMapModalProps {
   headingRad: number;
   elevation: number;
   offroad: boolean;
+  surfaceKind?: 'road' | 'gravel' | 'forest' | 'offroad' | 'tunnel';
   trafficDots?: MapTrafficDot[];
   mapKeyLabel: string;
 }
@@ -28,6 +30,14 @@ function toPath(
   return closed ? d + ' Z' : d;
 }
 
+function surfaceLabel(kind: FullMapModalProps['surfaceKind'], offroad: boolean): string {
+  if (kind === 'tunnel') return 'Tunnel';
+  if (kind === 'gravel') return 'Schotterstraße';
+  if (kind === 'forest') return 'Waldweg';
+  if (kind === 'offroad' || offroad) return 'Gelände (Offroad)';
+  return 'Straße';
+}
+
 export function FullMapModal({
   open,
   onClose,
@@ -37,23 +47,80 @@ export function FullMapModal({
   headingRad,
   elevation,
   offroad,
+  surfaceKind,
   trafficDots,
   mapKeyLabel,
 }: FullMapModalProps) {
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const dragRef = useRef<{ active: boolean; x: number; y: number }>({ active: false, x: 0, y: 0 });
+
   if (!open) return null;
 
   const width = 960;
-  const height = 470;
-  const halfX = data?.halfX ?? 1080;
-  const halfZ = data?.halfZ ?? 520;
+  const height = 520;
+  const halfX = data?.halfX ?? 2450;
+  const halfZ = data?.halfZ ?? 1320;
+  const centerX = data?.centerX ?? -120;
+  const centerZ = data?.centerZ ?? -120;
   const pad = 26;
 
-  const sx = (x: number) => pad + ((x + halfX) / (halfX * 2)) * (width - pad * 2);
-  const sz = (z: number) => pad + ((z + halfZ) / (halfZ * 2)) * (height - pad * 2);
+  const sx = (x: number) => pad + ((x - centerX + halfX) / (halfX * 2)) * (width - pad * 2);
+  const sz = (z: number) => pad + ((z - centerZ + halfZ) / (halfZ * 2)) * (height - pad * 2);
 
   const px = Math.max(pad, Math.min(width - pad, sx(carX)));
   const py = Math.max(pad, Math.min(height - pad, sz(carZ)));
   const deg = (-headingRad * 180) / Math.PI;
+
+  const clampZoom = (z: number) => Math.max(1, Math.min(4.2, z));
+  const resetView = () => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  const viewW = width / zoom;
+  const viewH = height / zoom;
+  const maxPanX = (width - viewW) * 0.5;
+  const maxPanY = (height - viewH) * 0.5;
+  const clampedPanX = Math.max(-maxPanX, Math.min(maxPanX, pan.x));
+  const clampedPanY = Math.max(-maxPanY, Math.min(maxPanY, pan.y));
+  const vbX = (width - viewW) * 0.5 + clampedPanX;
+  const vbY = (height - viewH) * 0.5 + clampedPanY;
+
+  const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.2 : 0.84;
+    setZoom((z) => {
+      const next = clampZoom(z * factor);
+      if (next === 1) setPan({ x: 0, y: 0 });
+      return next;
+    });
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (zoom <= 1) return;
+    dragRef.current = { active: true, x: e.clientX, y: e.clientY };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!dragRef.current.active) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const scaleX = viewW / Math.max(1, rect.width);
+    const scaleY = viewH / Math.max(1, rect.height);
+    const dx = e.clientX - dragRef.current.x;
+    const dy = e.clientY - dragRef.current.y;
+    dragRef.current.x = e.clientX;
+    dragRef.current.y = e.clientY;
+    setPan((prev) => ({
+      x: Math.max(-maxPanX, Math.min(maxPanX, prev.x - dx * scaleX)),
+      y: Math.max(-maxPanY, Math.min(maxPanY, prev.y - dy * scaleY)),
+    }));
+  };
+
+  const handlePointerUp = () => {
+    dragRef.current.active = false;
+  };
 
   return (
     <div
@@ -78,26 +145,68 @@ export function FullMapModal({
             <p className="font-mono-tech text-[11px] text-slate-300">
               <span>Höhe {elevation} m</span>
               <span className="mx-1.5 opacity-50" aria-hidden="true">·</span>
-              <span>{offroad ? 'Gelände (Offroad)' : 'Straße'}</span>
+              <span>{surfaceLabel(surfaceKind, offroad)}</span>
               <span className="mx-1.5 opacity-50" aria-hidden="true">·</span>
               <span>Schließen mit {mapKeyLabel} oder Esc</span>
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Karte schließen"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-slate-200 transition-colors hover:bg-white/15 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
-          >
-            <X className="h-4.5 w-4.5" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setZoom((z) => clampZoom(z * 1.35))}
+              aria-label="Hineinzoomen"
+              title="Hineinzoomen"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-slate-200 hover:bg-white/15 hover:text-white"
+            >
+              <Plus className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setZoom((z) => {
+                  const next = clampZoom(z / 1.35);
+                  if (next === 1) setPan({ x: 0, y: 0 });
+                  return next;
+                })
+              }
+              aria-label="Herauszoomen"
+              title="Herauszoomen"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-slate-200 hover:bg-white/15 hover:text-white"
+            >
+              <Minus className="h-4 w-4" />
+            </button>
+            {zoom > 1.02 && (
+              <button
+                type="button"
+                onClick={resetView}
+                aria-label="Ansicht zurücksetzen"
+                title="Ansicht zurücksetzen"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-slate-200 hover:bg-white/15 hover:text-white"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Karte schließen"
+              className="ml-1 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-slate-200 transition-colors hover:bg-white/15 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
+            >
+              <X className="h-4.5 w-4.5" />
+            </button>
+          </div>
         </div>
 
-        {/* Interactive-scale SVG Map */}
+        {/* Interactive Zoom/Pan SVG Map */}
         <div className="relative overflow-hidden rounded-xl border border-white/10 bg-[#091522]">
           <svg
-            viewBox={`0 0 ${width} ${height}`}
-            className="block h-auto max-h-[65vh] w-full"
+            viewBox={`${vbX.toFixed(1)} ${vbY.toFixed(1)} ${viewW.toFixed(1)} ${viewH.toFixed(1)}`}
+            onWheel={handleWheel}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            className={`block h-auto max-h-[64vh] w-full select-none ${zoom > 1 ? 'cursor-grab active:cursor-grabbing' : ''}`}
             role="img"
             aria-label="Übersichtskarte der Insel Lichtstadt"
           >
@@ -112,26 +221,10 @@ export function FullMapModal({
 
             {/* Subtle marine grid */}
             {[160, 320, 480, 640, 800].map((gx) => (
-              <line
-                key={`gx-${gx}`}
-                x1={gx}
-                y1={0}
-                x2={gx}
-                y2={height}
-                stroke="rgba(148,163,184,0.06)"
-                strokeWidth="1"
-              />
+              <line key={`gx-${gx}`} x1={gx} y1={0} x2={gx} y2={height} stroke="rgba(148,163,184,0.06)" strokeWidth="1" />
             ))}
-            {[118, 235, 352].map((gy) => (
-              <line
-                key={`gy-${gy}`}
-                x1={0}
-                y1={gy}
-                x2={width}
-                y2={gy}
-                stroke="rgba(148,163,184,0.06)"
-                strokeWidth="1"
-              />
+            {[130, 260, 390].map((gy) => (
+              <line key={`gy-${gy}`} x1={0} y1={gy} x2={width} y2={gy} stroke="rgba(148,163,184,0.06)" strokeWidth="1" />
             ))}
 
             {/* Island Coastlines */}
@@ -140,15 +233,15 @@ export function FullMapModal({
                 <path
                   d={toPath(poly, sx, sz, true)}
                   fill="none"
-                  stroke="rgba(56,189,248,0.18)"
-                  strokeWidth="10"
+                  stroke="rgba(56,189,248,0.16)"
+                  strokeWidth="8"
                   strokeLinejoin="round"
                 />
                 <path
                   d={toPath(poly, sx, sz, true)}
                   fill="#243f34"
                   stroke="#6d8d7d"
-                  strokeWidth="2.2"
+                  strokeWidth="1.8"
                   strokeLinejoin="round"
                 />
               </g>
@@ -161,53 +254,51 @@ export function FullMapModal({
                 d={toPath(poly, sx, sz, true)}
                 fill="#394654"
                 stroke="#64748b"
-                strokeWidth="1.2"
+                strokeWidth="1.0"
                 opacity="0.82"
               />
             ))}
 
             {/* Sandy Beach Zone */}
             {data?.beachPoly && data.beachPoly.length > 2 && (
-              <g>
-                <path
-                  d={toPath(data.beachPoly, sx, sz, true)}
-                  fill="#e5c88e"
-                  stroke="#f8e8c2"
-                  strokeWidth="1.4"
-                  opacity="0.92"
-                />
-                <text
-                  x={sx(-485)}
-                  y={sz(252)}
-                  fill="#fef3c7"
-                  fontSize="12"
-                  fontWeight="600"
-                  textAnchor="middle"
-                  style={{ textShadow: '0 1px 4px rgba(0,0,0,0.85)' }}
-                >
-                  Strand
-                </text>
-              </g>
+              <path
+                d={toPath(data.beachPoly, sx, sz, true)}
+                fill="#e5c88e"
+                stroke="#f8e8c2"
+                strokeWidth="1.1"
+                opacity="0.92"
+              />
             )}
 
             {/* Roads */}
             {data?.roads.map((r, i) => {
               const isBridge = r.kind === 'bridge' || r.kind === 'viaduct';
               const isMountain = r.kind === 'mountain';
+              const isGravel = r.kind === 'gravel';
+              const isForest = r.kind === 'forest';
+              const isTunnel = r.kind === 'tunnel';
               const strokeColor = isBridge
                 ? '#e2e8f0'
-                : isMountain
-                  ? '#d4aa78'
-                  : r.kind === 'highway'
-                    ? '#94a3b8'
-                    : '#5f6f82';
+                : isTunnel
+                  ? '#7dd3fc'
+                  : isGravel
+                    ? '#d6c3a1'
+                    : isForest
+                      ? '#8da677'
+                      : isMountain
+                        ? '#d4aa78'
+                        : r.kind === 'highway'
+                          ? '#94a3b8'
+                          : '#5f6f82';
               const strokeW = isBridge
-                ? 7.2
+                ? 4.4
                 : r.kind === 'highway'
-                  ? 6.4
-                  : isMountain
-                    ? 4.6
-                    : 3.6;
+                  ? 3.6
+                  : isMountain || isTunnel
+                    ? 2.9
+                    : isGravel || isForest
+                      ? 2.3
+                      : 1.9;
               return (
                 <path
                   key={`rd-${i}`}
@@ -215,87 +306,59 @@ export function FullMapModal({
                   fill="none"
                   stroke={strokeColor}
                   strokeWidth={strokeW}
+                  strokeDasharray={isTunnel ? '6 4' : undefined}
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
               );
             })}
 
-            {/* Landmark labels */}
-            <text
-              x={sx(-10)}
-              y={sz(-192)}
-              textAnchor="middle"
-              fill="#e2e8f0"
-              fontSize="13"
-              fontFamily="Plus Jakarta Sans, sans-serif"
-              fontWeight="600"
-            >
+            {/* Landmark Labels */}
+            <text x={sx(-10)} y={sz(-210)} textAnchor="middle" fill="#e2e8f0" fontSize="11.5" fontFamily="Plus Jakarta Sans, sans-serif" fontWeight="600">
               Innenstadt
             </text>
-            <text
-              x={sx(34)}
-              y={sz(296)}
-              textAnchor="middle"
-              fill="#cbd5e1"
-              fontSize="11.5"
-              fontFamily="Plus Jakarta Sans, sans-serif"
-              fontWeight="600"
-            >
+            <text x={sx(34)} y={sz(335)} textAnchor="middle" fill="#cbd5e1" fontSize="10.5" fontFamily="Plus Jakarta Sans, sans-serif" fontWeight="600">
               Hafen
             </text>
-            <text
-              x={sx(418)}
-              y={sz(116)}
-              textAnchor="middle"
-              fill="#e2e8f0"
-              fontSize="11"
-              fontFamily="Plus Jakarta Sans, sans-serif"
-              fontWeight="500"
-            >
-              Südbrücke
-            </text>
-            <text
-              x={sx(418)}
-              y={sz(-156)}
-              textAnchor="middle"
-              fill="#e2e8f0"
-              fontSize="11"
-              fontFamily="Plus Jakarta Sans, sans-serif"
-              fontWeight="500"
-            >
-              Nordviadukt
-            </text>
-            <text
-              x={sx(712)}
-              y={sz(-186)}
-              textAnchor="middle"
-              fill="#e2e8f0"
-              fontSize="12"
-              fontFamily="Plus Jakarta Sans, sans-serif"
-              fontWeight="600"
-            >
+            <text x={sx(712)} y={sz(-205)} textAnchor="middle" fill="#e2e8f0" fontSize="10.5" fontFamily="Plus Jakarta Sans, sans-serif" fontWeight="600">
               Ostdorf
             </text>
+            {data?.forestLabel && (
+              <text x={sx(data.forestLabel.x)} y={sz(data.forestLabel.z - 60)} textAnchor="middle" fill="#b7d39c" fontSize="11.5" fontFamily="Plus Jakarta Sans, sans-serif" fontWeight="600">
+                {data.forestLabel.label}
+              </text>
+            )}
+            {data?.tunnel && (
+              <text x={sx((data.tunnel.x0 + data.tunnel.x1) * 0.5)} y={sz(data.tunnel.z0 - 55)} textAnchor="middle" fill="#bae6fd" fontSize="10" fontFamily="Plus Jakarta Sans, sans-serif" fontWeight="600">
+                {data.tunnel.label}
+              </text>
+            )}
+
+            {/* Quarry Marker */}
+            {data?.quarry && (
+              <g>
+                <polygon
+                  points={`${sx(data.quarry.x)},${sz(data.quarry.z) - 7} ${sx(data.quarry.x) + 7},${sz(data.quarry.z)} ${sx(data.quarry.x)},${sz(data.quarry.z) + 7} ${sx(data.quarry.x) - 7},${sz(data.quarry.z)}`}
+                  fill="#d6c3a1"
+                  stroke="#1f2937"
+                  strokeWidth="1.2"
+                />
+                <text x={sx(data.quarry.x)} y={sz(data.quarry.z) + 21} textAnchor="middle" fill="#efe3c8" fontSize="10.5" fontFamily="Plus Jakarta Sans, sans-serif" fontWeight="600">
+                  {data.quarry.label}
+                </text>
+              </g>
+            )}
 
             {/* Mountain Peak Marker */}
             {data && (
               <g>
                 <polygon
-                  points={`${sx(data.mountainPeak.x)},${sz(data.mountainPeak.z) - 9} ${sx(data.mountainPeak.x) + 8},${sz(data.mountainPeak.z) + 6} ${sx(data.mountainPeak.x) - 8},${sz(data.mountainPeak.z) + 6}`}
+                  points={`${sx(data.mountainPeak.x)},${sz(data.mountainPeak.z) - 7} ${sx(data.mountainPeak.x) + 6.5},${sz(data.mountainPeak.z) + 5} ${sx(data.mountainPeak.x) - 6.5},${sz(data.mountainPeak.z) + 5}`}
                   fill="#e5d4b7"
                   stroke="#1f2937"
-                  strokeWidth="1.5"
+                  strokeWidth="1.2"
                 />
-                <text
-                  x={sx(data.mountainPeak.x)}
-                  y={sz(data.mountainPeak.z) + 21}
-                  textAnchor="middle"
-                  fill="#f3e5c8"
-                  fontSize="12"
-                  fontFamily="Plus Jakarta Sans, sans-serif"
-                  fontWeight="600"
-                >
+                <text x={sx(data.mountainPeak.x)} y={sz(data.mountainPeak.z) + 18} textAnchor="middle" fill="#f3e5c8" fontSize="10" fontFamily="Plus Jakarta Sans, sans-serif" fontWeight="600">
                   {data.mountainPeak.label}
                 </text>
               </g>
@@ -304,100 +367,81 @@ export function FullMapModal({
             {/* Lighthouse Marker */}
             {data && (
               <g>
-                <circle
-                  cx={sx(data.lighthouse.x)}
-                  cy={sz(data.lighthouse.z)}
-                  r={6.5}
-                  fill="#fde68a"
-                  stroke="#0f172a"
-                  strokeWidth="1.8"
-                />
-                <text
-                  x={sx(data.lighthouse.x)}
-                  y={sz(data.lighthouse.z) + 20}
-                  textAnchor="middle"
-                  fill="#fef08a"
-                  fontSize="11.5"
-                  fontFamily="Plus Jakarta Sans, sans-serif"
-                  fontWeight="600"
-                >
+                <circle cx={sx(data.lighthouse.x)} cy={sz(data.lighthouse.z)} r={5} fill="#fde68a" stroke="#0f172a" strokeWidth="1.4" />
+                <text x={sx(data.lighthouse.x)} y={sz(data.lighthouse.z) + 17} textAnchor="middle" fill="#fef08a" fontSize="10" fontFamily="Plus Jakarta Sans, sans-serif" fontWeight="600">
                   Leuchtturm
                 </text>
               </g>
             )}
 
-            {/* Live NPC traffic dots */}
-            {trafficDots?.map((d, i) => (
-              <circle
-                key={`trf-${i}`}
-                cx={sx(d.x)}
-                cy={sz(d.z)}
-                r={3.2}
-                fill="#cbd5e1"
-                stroke="#0f172a"
-                strokeWidth="0.9"
-                opacity="0.82"
-              />
+            {/* Service Stations (Werkstatt & Tankstellen) */}
+            {data?.serviceStations?.map((st) => (
+              <g key={st.id}>
+                <rect
+                  x={sx(st.x) - 3.6}
+                  y={sz(st.z) - 3.6}
+                  width={7.2}
+                  height={7.2}
+                  rx={1.5}
+                  fill={st.kind === 'garage' ? '#f59e0b' : '#38bdf8'}
+                  stroke="#091522"
+                  strokeWidth="1.1"
+                />
+              </g>
             ))}
 
-            {/* Compass Rose (top-right) */}
-            <g transform={`translate(${width - 42}, 42)`}>
-              <circle r="18" fill="rgba(11,14,22,0.7)" stroke="rgba(255,255,255,0.18)" strokeWidth="1" />
-              <polygon points="0,-12 3.5,-2 -3.5,-2" fill="#f59e0b" />
-              <text
-                y="9"
-                textAnchor="middle"
-                fill="#e2e8f0"
-                fontSize="9"
-                fontFamily="JetBrains Mono, monospace"
-                fontWeight="600"
-              >
+            {/* Live NPC traffic dots */}
+            {trafficDots?.map((d, i) => (
+              <circle key={`trf-${i}`} cx={sx(d.x)} cy={sz(d.z)} r={2.3} fill="#cbd5e1" stroke="#0f172a" strokeWidth="0.7" opacity="0.82" />
+            ))}
+
+            {/* Compass Rose (anchored top-right of current viewBox) */}
+            <g transform={`translate(${vbX + viewW - 34 / zoom}, ${vbY + 34 / zoom}) scale(${1 / zoom})`}>
+              <circle r="17" fill="rgba(11,14,22,0.72)" stroke="rgba(255,255,255,0.18)" strokeWidth="1" />
+              <polygon points="0,-11 3.2,-2 -3.2,-2" fill="#f59e0b" />
+              <text y="8.5" textAnchor="middle" fill="#e2e8f0" fontSize="8.5" fontFamily="JetBrains Mono, monospace" fontWeight="600">
                 N
               </text>
             </g>
 
-            {/* Player Vehicle Arrow + Heading Cone */}
+            {/* Player Vehicle Arrow */}
             <g transform={`translate(${px}, ${py}) rotate(${deg})`}>
-              <polygon
-                points="0,-10 14,-38 -14,-38"
-                fill="rgba(245,158,11,0.18)"
-              />
-              <polygon
-                points="0,-12 8.5,8.5 0,4 -8.5,8.5"
-                fill="#f59e0b"
-                stroke="#091522"
-                strokeWidth="2"
-              />
+              <polygon points="0,-8 10,-28 -10,-28" fill="rgba(245,158,11,0.2)" />
+              <polygon points="0,-9.5 7,7 0,3.2 -7,7" fill="#f59e0b" stroke="#091522" strokeWidth="1.6" />
             </g>
           </svg>
         </div>
 
-        {/* Simple Legend */}
+        {/* Legend */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3 text-[11px] text-slate-300">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
             <span className="flex items-center gap-1.5">
               <span className="inline-block h-2.5 w-2.5 rounded-sm bg-amber-500" />
-              Dein Auto
+              Auto / Werkstatt
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="inline-block h-2 w-2 rounded-full bg-slate-300" />
-              Verkehr
+              <span className="inline-block h-2.5 w-2.5 rounded-sm bg-sky-400" />
+              Tankstelle
             </span>
             <span className="flex items-center gap-1.5">
               <span className="inline-block h-1.5 w-4 rounded-full bg-[#94a3b8]" />
               Küstenstraße
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="inline-block h-1.5 w-4 rounded-full bg-[#d4aa78]" />
-              Bergpass
+              <span className="inline-block h-1.5 w-4 rounded-full bg-[#d6c3a1]" />
+              Schotterstraße
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="inline-block h-1.5 w-4 rounded-full bg-[#e2e8f0]" />
-              Brücken
+              <span className="inline-block h-1.5 w-4 rounded-full bg-[#8da677]" />
+              Waldweg
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block h-1.5 w-4 border-t-2 border-dashed border-sky-300" />
+              Tunnel
             </span>
           </div>
           <span className="text-slate-400">
-            Ziehe auf leerer Fläche oder mit Rechtsklick zum Kamera-Drehen
+            Mausrad zum Zoomen · Ziehen zum Verschieben
           </span>
         </div>
       </div>

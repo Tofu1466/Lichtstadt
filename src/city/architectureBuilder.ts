@@ -304,6 +304,133 @@ export function buildIslandArchitecture(
   const fountainRings: THREE.Mesh[] = [];
   const mooredBoats: THREE.Group[] = [];
 
+  interface AnimatedCrane {
+    baseZ: number;
+    trolley: THREE.Group;
+    cableL: THREE.Mesh;
+    cableR: THREE.Mesh;
+    spreader: THREE.Group;
+    hangingCargo: THREE.Mesh;
+    quayExportSlot: THREE.Mesh;
+    quayImportSlot: THREE.Mesh;
+    importMat: THREE.Material;
+    exportMat: THREE.Material;
+  }
+  interface ActiveShip {
+    group: THREE.Group;
+    wake: THREE.Mesh;
+    activeSlot: THREE.Mesh;
+    craneIdx: number;
+    startX: number;
+    dockX: number;
+    endX: number;
+    z: number;
+    phase: number;
+    cycleDur: number;
+    dir: 1 | -1;
+  }
+  const animatedCranes: AnimatedCrane[] = [];
+  const activeShips: ActiveShip[] = [];
+
+  const createSignTexture = (text: string, bg: string, fg: string, accent: string) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, 256, 64);
+      ctx.fillStyle = accent;
+      ctx.fillRect(0, 0, 256, 8);
+      ctx.fillRect(0, 56, 256, 8);
+      ctx.fillStyle = fg;
+      ctx.font = 'bold 30px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, 128, 33);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    disposables.push(tex);
+    return tex;
+  };
+
+  const createGasPylonTexture = (accent: string) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 192;
+    canvas.height = 440;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#0f1a28';
+      ctx.fillRect(0, 0, 192, 440);
+      ctx.fillStyle = accent;
+      ctx.fillRect(0, 0, 192, 42);
+      ctx.fillRect(0, 404, 192, 36);
+
+      ctx.fillStyle = '#eef6ff';
+      ctx.font = 'bold 24px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('TANKSTELLE', 96, 22);
+
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.fillRect(18, 72, 156, 2);
+
+      const fuels: Array<[string, string, string]> = [
+        ['SUPER', '1.79', '#ffd166'],
+        ['E10', '1.73', '#6ce5b1'],
+        ['DIESEL', '1.65', '#8cc8ff'],
+      ];
+      fuels.forEach(([name, price, col], idx) => {
+        const y = 114 + idx * 90;
+        ctx.fillStyle = '#17283b';
+        ctx.fillRect(16, y - 30, 160, 68);
+        ctx.fillStyle = '#b9c9da';
+        ctx.font = 'bold 17px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(name, 26, y - 6);
+        ctx.fillStyle = col;
+        ctx.font = 'bold 28px monospace';
+        ctx.textAlign = 'right';
+        ctx.fillText(price, 166, y + 14);
+      });
+
+      ctx.fillStyle = '#0f1a28';
+      ctx.font = 'bold 16px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('24h GEÖFFNET', 96, 422);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    disposables.push(tex);
+    return tex;
+  };
+
+  const shopDefs: Array<{ label: string; bg: string; awning: number }> = [
+    { label: 'CAFÉ', bg: '#2c1e16', awning: 0x9b392c },
+    { label: 'BÄCKEREI', bg: '#382515', awning: 0xc2812b },
+    { label: 'MARKT', bg: '#133128', awning: 0x1f6e52 },
+    { label: 'BOUTIQUE', bg: '#291e34', awning: 0x6f437e },
+    { label: 'BISTRO', bg: '#18283d', awning: 0x26598a },
+    { label: 'APOTHEKE', bg: '#172e28', awning: 0x22705a },
+  ];
+  const shopSignMats = shopDefs.map((s) => {
+    const tex = createSignTexture(s.label, s.bg, '#f5efe6', '#d9a452');
+    return trackMat(
+      new THREE.MeshStandardMaterial({
+        map: tex,
+        emissiveMap: tex,
+        emissive: 0xffffff,
+        emissiveIntensity: 0.25 + initialMood.windowGlow * 0.45,
+        roughness: 0.35,
+        metalness: 0.08,
+      })
+    );
+  });
+  const awningMats = shopDefs.map((s) =>
+    trackMat(new THREE.MeshStandardMaterial({ color: s.awning, roughness: 0.85, metalness: 0.04 }))
+  );
+
   const registerBoxCollider = (cx: number, cz: number, w: number, d: number, rotY: number, kind: CityCollider['kind']) => {
     const c = Math.abs(Math.cos(rotY));
     const s = Math.abs(Math.sin(rotY));
@@ -441,6 +568,36 @@ export function buildIslandArchitecture(
       g.add(bb);
     }
 
+    // Ground-floor retail shop awning & illuminated German shop sign
+    if (w > 11) {
+      const shopIdx = Math.floor(rng() * shopDefs.length);
+      const sideSign = rng() < 0.5 ? 1 : -1;
+      const shopAwning = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(w * 0.72, 0.48, 2.2)),
+        awningMats[shopIdx]
+      );
+      shopAwning.position.set(0, 3.65, sideSign * (d * 0.5 + 1.05));
+      shopAwning.rotation.x = sideSign * 0.28;
+      shopAwning.castShadow = true;
+      g.add(shopAwning);
+
+      const signBoard = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(Math.min(w * 0.58, 7.6), 1.35, 0.24)),
+        shopSignMats[shopIdx]
+      );
+      signBoard.position.set(0, 4.95, sideSign * (d * 0.5 + 0.62));
+      if (sideSign < 0) signBoard.rotation.y = Math.PI;
+      g.add(signBoard);
+    }
+
+    // Rooftop HVAC & parapet details for richer city skyline silhouette
+    const hvac = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(crownW * 0.32, 1.35, crownD * 0.28)),
+      concreteMat
+    );
+    hvac.position.set(crownW * 0.16, topY + 0.68, -crownD * 0.12);
+    g.add(hvac);
+
     group.add(g);
     registerBoxCollider(x, z, w + 0.85, d + 0.85, rotY, 'building');
   };
@@ -545,6 +702,202 @@ export function buildIslandArchitecture(
     const bd = block.maxZ - block.minZ;
     const bcx = (block.minX + block.maxX) * 0.5;
     const bcz = (block.minZ + block.maxZ) * 0.5;
+
+    // Dedicated drivable Garage / Workshop block (col 1, row 3)
+    if (block.col === 1 && block.row === 3) {
+      const baseY = CITY_Y + 0.14;
+      const gGroup = new THREE.Group();
+      gGroup.position.set(bcx, baseY, bcz);
+
+      // Clean paved forecourt & amber service bay outline
+      const apron = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(bw - 4, 0.08, bd - 4)), concreteMat);
+      apron.position.y = 0.04;
+      apron.receiveShadow = true;
+      gGroup.add(apron);
+
+      const bayPaintMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xe6a635 }));
+      for (const sx of [-11.5, 11.5]) {
+        const line = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.45, 0.06, 16)), bayPaintMat);
+        line.position.set(sx, 0.09, 6);
+        gGroup.add(line);
+      }
+      const frontLine = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(23.5, 0.06, 0.45)), bayPaintMat);
+      frontLine.position.set(0, 0.09, 14);
+      gGroup.add(frontLine);
+
+      // Open-bay steel garage hall positioned along the north edge so the front apron is fully drivable
+      const hallW = 30;
+      const hallD = 15;
+      const hallH = 8.4;
+      const hallZ = -13;
+      const hallWallMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x363d48, roughness: 0.72, metalness: 0.25 }));
+      const roofTrimMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xd98a1f, roughness: 0.52, metalness: 0.2 }));
+
+      const backWall = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(hallW, hallH, 1.2)), hallWallMat);
+      backWall.position.set(0, hallH * 0.5, hallZ - hallD * 0.5);
+      backWall.castShadow = true;
+      backWall.receiveShadow = true;
+      const sideL = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.2, hallH, hallD)), hallWallMat);
+      sideL.position.set(-hallW * 0.5, hallH * 0.5, hallZ);
+      sideL.castShadow = true;
+      const sideR = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.2, hallH, hallD)), hallWallMat);
+      sideR.position.set(hallW * 0.5, hallH * 0.5, hallZ);
+      sideR.castShadow = true;
+      const hallRoof = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(hallW + 2.2, 0.9, hallD + 4.5)), roofSlateMat);
+      hallRoof.position.set(0, hallH + 0.45, hallZ + 1.2);
+      hallRoof.castShadow = true;
+      const fascia = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(hallW + 2.4, 1.2, 0.55)), roofTrimMat);
+      fascia.position.set(0, hallH + 0.2, hallZ + hallD * 0.5 + 3.4);
+
+      const garageSignTex = createSignTexture('WERKSTATT', '#1c2029', '#ffd166', '#e08b26');
+      const garageSignMat = trackMat(
+        new THREE.MeshStandardMaterial({
+          map: garageSignTex,
+          emissiveMap: garageSignTex,
+          emissive: 0xffffff,
+          emissiveIntensity: 0.45 + initialMood.windowGlow * 0.55,
+          roughness: 0.3,
+        })
+      );
+      shopSignMats.push(garageSignMat);
+      const gSign = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(13.5, 2.3, 0.38)), garageSignMat);
+      gSign.position.set(0, hallH + 2.1, hallZ + hallD * 0.5 + 3.4);
+
+      // Steel 2-post car lift silhouette inside the bay
+      const liftMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2663a8, roughness: 0.45, metalness: 0.6 }));
+      for (const lx of [-6.5, -1.5, 5.5, 10.5]) {
+        const post = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.45, 4.4, 0.45)), liftMat);
+        post.position.set(lx, 2.2, hallZ - 2.0);
+        gGroup.add(post);
+      }
+
+      // Warm interior ceiling strip lights
+      const bayLightMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xffe4b5 }));
+      for (const lx of [-8, 0, 8]) {
+        const strip = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(5.5, 0.16, 0.8)), bayLightMat);
+        strip.position.set(lx, hallH - 0.15, hallZ);
+        gGroup.add(strip);
+      }
+
+      gGroup.add(backWall, sideL, sideR, hallRoof, fascia, gSign);
+      group.add(gGroup);
+
+      // Colliders only on walls, leaving the entire front apron & drive-in bay open!
+      registerBoxCollider(bcx, bcz + hallZ - hallD * 0.5, hallW, 1.4, 0, 'building');
+      registerBoxCollider(bcx - hallW * 0.5, bcz + hallZ, 1.4, hallD, 0, 'building');
+      registerBoxCollider(bcx + hallW * 0.5, bcz + hallZ, 1.4, hallD, 0, 'building');
+      addSidewalkTree(bcx - 22, bcz + 18, baseY, 0.9);
+      addSidewalkTree(bcx + 22, bcz + 18, baseY, 0.9);
+      continue;
+    }
+
+    // Dedicated drive-through Gas Station blocks: col 0 row 3 (Tankstelle Süd) & col 3 row 0 (Tankstelle Nord)
+    if ((block.col === 0 && block.row === 3) || (block.col === 3 && block.row === 0)) {
+      const isNorth = block.row === 0;
+      const baseY = CITY_Y + 0.14;
+      const stGroup = new THREE.Group();
+      stGroup.position.set(bcx, baseY, bcz);
+      if (isNorth) stGroup.rotation.y = Math.PI;
+
+      const apron = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(bw - 4, 0.08, bd - 4)), concreteMat);
+      apron.position.y = 0.04;
+      apron.receiveShadow = true;
+      stGroup.add(apron);
+
+      const canopyAccent = trackMat(
+        new THREE.MeshStandardMaterial({ color: isNorth ? 0x1e6b5e : 0x1d5b96, roughness: 0.42, metalness: 0.25 })
+      );
+      const canopyWhite = trackMat(
+        new THREE.MeshStandardMaterial({ color: 0xe6eaf0, roughness: 0.5, metalness: 0.15 })
+      );
+
+      // Drive-through canopy (tall clearance = 6.2 m, wide lanes between pillars!)
+      const canW = 28;
+      const canD = 18;
+      const canY = 6.4;
+      const canopy = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(canW, 1.15, canD)), canopyWhite);
+      canopy.position.set(0, canY, 4);
+      canopy.castShadow = true;
+      canopy.receiveShadow = true;
+      const stripe = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(canW + 0.3, 0.65, canD + 0.3)), canopyAccent);
+      stripe.position.set(0, canY + 0.22, 4);
+      stGroup.add(canopy, stripe);
+
+      // Canopy downlights
+      const downMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xfff0d4 }));
+      for (const lx of [-8, 0, 8]) {
+        const panel = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.2, 0.1, 1.4)), downMat);
+        panel.position.set(lx, canY - 0.6, 4);
+        stGroup.add(panel);
+      }
+
+      // 2 fuel pump islands positioned symmetrically with generous drive-through lanes
+      const islandMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x515966, roughness: 0.85 }));
+      const pumpMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xd9dce2, roughness: 0.42, metalness: 0.3 }));
+      for (const ix of [-8.0, 8.0]) {
+        const isl = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.2, 0.28, 7.6)), islandMat);
+        isl.position.set(ix, 0.14, 4);
+        const p1 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.1, 2.0, 0.9)), pumpMat);
+        p1.position.set(ix, 1.25, 2.2);
+        const p2 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.1, 2.0, 0.9)), pumpMat);
+        p2.position.set(ix, 1.25, 5.8);
+        const colL = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.28, 0.32, canY - 0.4, 8)), canopyWhite);
+        colL.position.set(ix, (canY - 0.4) * 0.5, 4);
+        stGroup.add(isl, p1, p2, colL);
+
+        const worldIx = isNorth ? bcx - ix : bcx + ix;
+        const worldIz = isNorth ? bcz - 4 : bcz + 4;
+        registerBoxCollider(worldIx, worldIz, 2.4, 7.8, 0, 'container');
+      }
+
+      // Small convenience shop at the back edge of the block
+      const shopZ = -16;
+      const shopBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(22, 4.6, 9.5)), concreteMat);
+      shopBody.position.set(0, 2.3, shopZ);
+      shopBody.castShadow = true;
+      const shopWin = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(18, 2.4, 0.28)), storefrontMat);
+      shopWin.position.set(0, 1.9, shopZ + 4.8);
+      const shopRoof = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(23.2, 0.55, 10.6)), canopyAccent);
+      shopRoof.position.set(0, 4.8, shopZ);
+      stGroup.add(shopBody, shopWin, shopRoof);
+      registerBoxCollider(bcx, isNorth ? bcz - shopZ : bcz + shopZ, 22.4, 9.8, 0, 'building');
+
+      // Illuminated upright Tankstelle & Price Pylon at corner (1:1 portrait texture aspect!)
+      const pylonAccentHex = isNorth ? '#22a38a' : '#2f82d1';
+      const tankSignTex = createGasPylonTexture(pylonAccentHex);
+      const tankSignMat = trackMat(
+        new THREE.MeshStandardMaterial({
+          map: tankSignTex,
+          emissiveMap: tankSignTex,
+          emissive: 0xffffff,
+          emissiveIntensity: 0.42 + initialMood.windowGlow * 0.55,
+          roughness: 0.28,
+        })
+      );
+      const pylonSideMat = trackMat(
+        new THREE.MeshStandardMaterial({
+          color: isNorth ? 0x185c52 : 0x1e4d7a,
+          roughness: 0.38,
+          metalness: 0.42,
+        })
+      );
+      shopSignMats.push(tankSignMat);
+      const pylon = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.4, 7.8, 0.9)), [
+        pylonSideMat,
+        pylonSideMat,
+        pylonSideMat,
+        pylonSideMat,
+        tankSignMat,
+        tankSignMat,
+      ]);
+      pylon.position.set(17.5, 3.9, 15.5);
+      pylon.castShadow = true;
+      stGroup.add(pylon);
+      registerBoxCollider(bcx + (isNorth ? -17.5 : 17.5), bcz + (isNorth ? -15.5 : 15.5), 3.6, 1.1, 0, 'pylon');
+
+      group.add(stGroup);
+      continue;
+    }
 
     // One crisp manicured green urban park block (col 0, row 1) for charming contrast
     if (block.col === 0 && block.row === 1) {
@@ -830,11 +1183,48 @@ export function buildIslandArchitecture(
       registerBoxCollider(cx, cz, 3.0, 10.8, 0, 'container');
     });
 
-    // Two yellow gantry cranes along the south quay (portal legs allow driving underneath!)
+    // Harbor delivery lane & loading apron markings
+    const lanePaintMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xe2b13c,
+        transparent: true,
+        opacity: 0.78,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      })
+    );
+    for (let zOff = -36; zOff <= 32; zOff += 14) {
+      const mark = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(18, 0.45)), lanePaintMat);
+      mark.rotation.x = -Math.PI / 2;
+      mark.position.set(hx + 2, dy + 0.04, hz + zOff);
+      group.add(mark);
+    }
+    for (const sideX of [-18, 18]) {
+      const truckLine = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.42, 82)), lanePaintMat);
+      truckLine.rotation.x = -Math.PI / 2;
+      truckLine.position.set(hx + sideX, dy + 0.04, hz - 4);
+      group.add(truckLine);
+    }
+
+    // Two animated yellow gantry cranes along the south quay synchronized 1:1 with the two cargo freighters!
     const craneMat = trackMat(
       new THREE.MeshStandardMaterial({ color: 0xc28127, roughness: 0.52, metalness: 0.45 })
     );
-    const addGantryCrane = (craneX: number, craneZ: number) => {
+    const cableDarkMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x1c2028, roughness: 0.6, metalness: 0.75 })
+    );
+    const quayContainerGeo = trackGeo(new THREE.BoxGeometry(7.8, 2.6, 3.0));
+    const addGantryCrane = (
+      craneX: number,
+      craneZ: number,
+      importColorIdx: number,
+      exportColorIdx: number,
+      boomReachZ: number
+    ) => {
+      const importMat = containerMats[importColorIdx % containerMats.length];
+      const exportMat = containerMats[exportColorIdx % containerMats.length];
+
       const legGeo = trackGeo(new THREE.BoxGeometry(1.15, 29, 1.15));
       for (const dx of [-5.2, 5.2]) {
         for (const dz of [-4.2, 4.2]) {
@@ -849,16 +1239,69 @@ export function buildIslandArchitecture(
       girder.position.set(craneX, dy + 28.5, craneZ);
       girder.castShadow = true;
       group.add(girder);
-      const boom = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.2, 1.8, 38)), craneMat);
-      boom.position.set(craneX, dy + 29.5, craneZ + 11);
+      // Boom spans cleanly over BOTH quay staging slots (-16m) and ship deck centerline (+boomReachZ)
+      const backReach = 16;
+      const boomLen = backReach + boomReachZ;
+      const boom = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.2, 1.8, boomLen)), craneMat);
+      boom.position.set(craneX, dy + 29.5, craneZ + (boomReachZ - backReach) * 0.5);
       boom.castShadow = true;
       group.add(boom);
-      const cab = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.8, 2.4, 3.2)), trimMat);
-      cab.position.set(craneX + 2.2, dy + 26.2, craneZ + 6);
-      group.add(cab);
+
+      // Quay staging slots directly under the rear boom (export waits at -8.5m, import drops at -12.8m)
+      const quayExportSlot = new THREE.Mesh(quayContainerGeo, exportMat);
+      quayExportSlot.position.set(craneX, dy + 1.3, craneZ - 8.5);
+      quayExportSlot.castShadow = true;
+      quayExportSlot.receiveShadow = true;
+      group.add(quayExportSlot);
+
+      const quayImportSlot = new THREE.Mesh(quayContainerGeo, importMat);
+      quayImportSlot.position.set(craneX, dy + 1.3, craneZ - 12.8);
+      quayImportSlot.castShadow = true;
+      quayImportSlot.receiveShadow = true;
+      quayImportSlot.visible = false;
+      group.add(quayImportSlot);
+
+      // Animated trolley + hoist cables + spreader + shipping container (matched to ship orientation along X!)
+      const trolley = new THREE.Group();
+      trolley.position.set(craneX, dy + 28.0, craneZ - 8.5);
+      const trolleyBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.2, 1.6, 3.6)), trimMat);
+      trolley.add(trolleyBody);
+
+      const cableGeo = trackGeo(new THREE.CylinderGeometry(0.08, 0.08, 1, 5));
+      const cableL = new THREE.Mesh(cableGeo, cableDarkMat);
+      cableL.position.set(-2.4, -3.5, 0);
+      const cableR = new THREE.Mesh(cableGeo, cableDarkMat);
+      cableR.position.set(2.4, -3.5, 0);
+      trolley.add(cableL, cableR);
+
+      const spreader = new THREE.Group();
+      spreader.position.set(0, -7, 0);
+      const spFrame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(8.1, 0.55, 3.2)), craneMat);
+      spreader.add(spFrame);
+      const hangingCargo = new THREE.Mesh(quayContainerGeo, importMat);
+      hangingCargo.position.y = -1.6;
+      hangingCargo.castShadow = true;
+      hangingCargo.visible = false;
+      spreader.add(hangingCargo);
+      trolley.add(spreader);
+
+      group.add(trolley);
+      animatedCranes.push({
+        baseZ: craneZ,
+        trolley,
+        cableL,
+        cableR,
+        spreader,
+        hangingCargo,
+        quayExportSlot,
+        quayImportSlot,
+        importMat,
+        exportMat,
+      });
     };
-    addGantryCrane(hx - 6, hz + halfD - 10);
-    addGantryCrane(hx + 34, hz + halfD - 10);
+    const southCraneZ = hz + halfD - 10;
+    addGantryCrane(hx - 20, southCraneZ, 0, 3, 29);
+    addGantryCrane(hx + 30, southCraneZ, 2, 1, 41);
 
     // Warm harbor floodlight masts lighting up the apron
     const mastPoleGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.28, 13, 8));
@@ -948,8 +1391,112 @@ export function buildIslandArchitecture(
       mooredBoats.push(boat);
     };
 
-    // Cargo freighter moored along the south quay
-    buildMooredBoat(hx + 8, hz + halfD + 16, Math.PI / 2, 46, 9.6, true);
+    const wakeMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xd8eef8,
+        transparent: true,
+        opacity: 0.36,
+        depthWrite: false,
+      })
+    );
+    const buildActiveFreighter = (
+      craneIdx: number,
+      startX: number,
+      dockX: number,
+      endX: number,
+      z: number,
+      dir: 1 | -1,
+      phase: number,
+      cycleDur: number,
+      length: number,
+      beam: number,
+      importColorIdx: number
+    ) => {
+      const boat = new THREE.Group();
+      boat.position.set(dockX, 0.15, z);
+      boat.rotation.y = dir === 1 ? Math.PI / 2 : -Math.PI / 2;
+
+      const lower = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(beam, 1.8, length * 0.86)), hullRedMat);
+      lower.position.y = 0.2;
+      boat.add(lower);
+
+      const hull = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(beam + 0.4, 2.2, length)), hullDarkMat);
+      hull.position.y = 1.9;
+      hull.castShadow = true;
+      boat.add(hull);
+
+      const bow = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(beam * 0.56, length * 0.26, 4)), hullDarkMat);
+      bow.rotation.x = Math.PI / 2;
+      bow.rotation.y = Math.PI / 4;
+      bow.scale.set(1.0, 1.0, 0.65);
+      bow.position.set(0, 1.8, length * 0.58);
+      boat.add(bow);
+
+      const cabinLen = length * 0.22;
+      const cabinH = 5.4;
+      const cabinZ = -length * 0.34;
+      const cabin = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(beam * 0.72, cabinH, cabinLen)), cabinWhiteMat);
+      cabin.position.set(0, 3.0 + cabinH * 0.5, cabinZ);
+      cabin.castShadow = true;
+      boat.add(cabin);
+
+      const winStrip = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(beam * 0.75, 0.9, cabinLen * 0.78)),
+        cabinWinMat
+      );
+      winStrip.position.set(0, 3.0 + cabinH * 0.72, cabinZ + 0.15);
+      boat.add(winStrip);
+
+      const mast = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.12, 0.22, 6.4, 6)), cabinWhiteMat);
+      mast.position.set(0, 3.0 + cabinH + 2.8, cabinZ);
+      boat.add(mast);
+
+      // Center cargo slot (localZ = 0) is actively unloaded & reloaded by the gantry crane!
+      const activeSlot = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(3.0, 2.6, 7.8)),
+        containerMats[importColorIdx % containerMats.length]
+      );
+      activeSlot.position.set(0, 4.3, 0);
+      activeSlot.castShadow = true;
+      boat.add(activeSlot);
+
+      // Flanking fixed deck cargo containers on bow & stern
+      for (const zOff of [-8.8, 8.8]) {
+        const cargo = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(3.0, 2.6, 7.8)),
+          containerMats[(importColorIdx + (zOff > 0 ? 1 : 4)) % containerMats.length]
+        );
+        cargo.position.set(0, 4.3, zOff);
+        cargo.castShadow = true;
+        boat.add(cargo);
+      }
+
+      // Subtle trailing foam wake when moving
+      const wake = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(beam * 1.15, 22)), wakeMat);
+      wake.rotation.x = -Math.PI / 2;
+      wake.position.set(0, 0.08, -length * 0.72);
+      boat.add(wake);
+
+      group.add(boat);
+      activeShips.push({
+        group: boat,
+        wake,
+        activeSlot,
+        craneIdx,
+        startX,
+        dockX,
+        endX,
+        z,
+        phase,
+        cycleDur,
+        dir,
+      });
+    };
+
+    // Both cargo freighters berth directly beneath their gantry cranes along the south quay!
+    const shipBerthZ = hz + halfD + 14;
+    buildActiveFreighter(0, hx - 460, hx - 20, hx + 460, shipBerthZ, 1, 0.25, 68, 38, 9.2, 0);
+    buildActiveFreighter(1, hx + 480, hx + 30, hx - 480, shipBerthZ + 12, -1, 0.75, 68, 38, 9.2, 2);
     // Coastal trawler moored along the east quay
     buildMooredBoat(hx + halfW + 13, hz + 6, 0, 26, 6.2, false);
   }
@@ -1404,6 +1951,7 @@ export function buildIslandArchitecture(
     storefrontMat.emissiveIntensity = mood.windowGlow * 0.52;
     crownGlowMat.opacity = Math.min(0.65, 0.1 + mood.windowGlow * 0.36);
     for (const bm of billboardMats) bm.emissiveIntensity = 0.24 + mood.windowGlow * 0.34;
+    for (const sm of shopSignMats) sm.emissiveIntensity = 0.28 + mood.windowGlow * 0.52;
     lighthouseBeamMat.uniforms.uOpacity.value = mood.autoHeadlights ? 0.12 : 0.0;
     if (lighthouseBeam) lighthouseBeam.visible = mood.autoHeadlights;
   };
@@ -1422,6 +1970,138 @@ export function buildIslandArchitecture(
       const boat = mooredBoats[i];
       boat.position.y = 0.15 + Math.sin(elapsed * 1.35 + i * 2.1) * 0.18;
       boat.rotation.z = Math.sin(elapsed * 0.95 + i * 1.7) * 0.024;
+    }
+
+    // Synchronized Harbor Ships + Gantry Cranes (real container UNLOAD & LOAD state machine!)
+    const smooth = (t: number) => t * t * (3 - 2 * t);
+    for (let i = 0; i < activeShips.length; i++) {
+      const s = activeShips[i];
+      const p = (elapsed / s.cycleDur + s.phase) % 1;
+      const c = animatedCranes[s.craneIdx];
+      let wx = s.dockX;
+      let moving = false;
+
+      // Default parked crane state over quay
+      let tz = -8.5;
+      let drop = 6.5;
+      let shipSlotVisible = true;
+      let shipSlotMat = c.importMat;
+      let quayExportVisible = true;
+      let quayImportVisible = false;
+      let hangingVisible = false;
+      let hangingMat = c.importMat;
+      const shipTargetZ = s.z - c.baseZ; // exact world offset from crane center to ship deck center!
+
+      if (p < 0.22) {
+        // 1. Ship arrives from open sea with import container aboard
+        const t = p / 0.22;
+        const ease = 1 - Math.pow(1 - t, 2);
+        wx = THREE.MathUtils.lerp(s.startX, s.dockX, ease);
+        moving = t < 0.96;
+      } else if (p < 0.50) {
+        // 2. DOCKED — UNLOAD import container from ship onto quay slot
+        wx = s.dockX;
+        const u = (p - 0.22) / 0.28; // 0..1 unload phase
+        if (u < 0.18) {
+          tz = THREE.MathUtils.lerp(-8.5, shipTargetZ, smooth(u / 0.18));
+          drop = 6.5;
+        } else if (u < 0.34) {
+          tz = shipTargetZ;
+          drop = THREE.MathUtils.lerp(6.5, 25.95, (u - 0.18) / 0.16);
+        } else if (u < 0.52) {
+          tz = shipTargetZ;
+          drop = THREE.MathUtils.lerp(25.95, 6.5, (u - 0.34) / 0.18);
+          shipSlotVisible = false;
+          hangingVisible = true;
+          hangingMat = c.importMat;
+        } else if (u < 0.72) {
+          tz = THREE.MathUtils.lerp(shipTargetZ, -12.8, smooth((u - 0.52) / 0.20));
+          drop = 6.5;
+          shipSlotVisible = false;
+          hangingVisible = true;
+          hangingMat = c.importMat;
+        } else if (u < 0.88) {
+          tz = -12.8;
+          drop = THREE.MathUtils.lerp(6.5, 25.1, (u - 0.72) / 0.16);
+          shipSlotVisible = false;
+          hangingVisible = true;
+          hangingMat = c.importMat;
+        } else {
+          tz = -12.8;
+          drop = THREE.MathUtils.lerp(25.1, 6.5, (u - 0.88) / 0.12);
+          shipSlotVisible = false;
+          quayImportVisible = true;
+        }
+      } else if (p < 0.78) {
+        // 3. DOCKED — LOAD waiting export container from quay onto ship deck
+        wx = s.dockX;
+        const u = (p - 0.50) / 0.28; // 0..1 load phase
+        shipSlotVisible = false;
+        quayImportVisible = true;
+        if (u < 0.16) {
+          tz = THREE.MathUtils.lerp(-12.8, -8.5, smooth(u / 0.16));
+          drop = 6.5;
+        } else if (u < 0.32) {
+          tz = -8.5;
+          drop = THREE.MathUtils.lerp(6.5, 25.1, (u - 0.16) / 0.16);
+        } else if (u < 0.50) {
+          tz = -8.5;
+          drop = THREE.MathUtils.lerp(25.1, 6.5, (u - 0.32) / 0.18);
+          quayExportVisible = false;
+          hangingVisible = true;
+          hangingMat = c.exportMat;
+        } else if (u < 0.70) {
+          tz = THREE.MathUtils.lerp(-8.5, shipTargetZ, smooth((u - 0.50) / 0.20));
+          drop = 6.5;
+          quayExportVisible = false;
+          hangingVisible = true;
+          hangingMat = c.exportMat;
+        } else if (u < 0.86) {
+          tz = shipTargetZ;
+          drop = THREE.MathUtils.lerp(6.5, 25.95, (u - 0.70) / 0.16);
+          quayExportVisible = false;
+          hangingVisible = true;
+          hangingMat = c.exportMat;
+        } else {
+          tz = shipTargetZ;
+          drop = THREE.MathUtils.lerp(25.95, 6.5, (u - 0.86) / 0.14);
+          quayExportVisible = false;
+          shipSlotVisible = true;
+          shipSlotMat = c.exportMat;
+        }
+      } else {
+        // 4. Depart out into open water carrying newly loaded export container!
+        const t = (p - 0.78) / 0.22;
+        const ease = t * t;
+        wx = THREE.MathUtils.lerp(s.dockX, s.endX, ease);
+        moving = true;
+        shipSlotVisible = true;
+        shipSlotMat = c.exportMat;
+        quayExportVisible = false;
+        quayImportVisible = true;
+        tz = THREE.MathUtils.lerp(shipTargetZ, -8.5, smooth(Math.min(1, t * 2.5)));
+        drop = 6.5;
+      }
+
+      // Apply ship transform & cargo slot
+      s.group.position.x = wx;
+      s.group.position.y = 0.15 + Math.sin(elapsed * 1.15 + i * 2.4) * 0.18;
+      s.group.rotation.z = Math.sin(elapsed * 0.85 + i * 1.9) * 0.018;
+      s.wake.visible = moving;
+      s.activeSlot.visible = shipSlotVisible;
+      if (s.activeSlot.material !== shipSlotMat) s.activeSlot.material = shipSlotMat;
+
+      // Apply crane trolley, hoist cables, spreader & quay slot visibility
+      c.trolley.position.z = c.baseZ + tz;
+      c.cableL.scale.y = Math.max(0.5, drop);
+      c.cableR.scale.y = Math.max(0.5, drop);
+      c.cableL.position.y = -drop * 0.5;
+      c.cableR.position.y = -drop * 0.5;
+      c.spreader.position.y = -drop;
+      c.hangingCargo.visible = hangingVisible;
+      if (c.hangingCargo.material !== hangingMat) c.hangingCargo.material = hangingMat;
+      c.quayExportSlot.visible = quayExportVisible;
+      c.quayImportSlot.visible = quayImportVisible;
     }
   };
 

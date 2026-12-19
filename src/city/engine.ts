@@ -27,10 +27,17 @@ import {
   matchesKeybind,
 } from './keybinds';
 import { createSkySystem, SkySystem } from './lighting';
+import {
+  DAY_CYCLE_SECONDS,
+  moodToHour,
+  sampleDayMood,
+} from './dayNight';
 import { createCityTextureAtlas, CityTextureAtlas } from './textures';
 import { createTrafficSystem, TrafficSystem } from './traffic';
 import {
   CameraMode,
+  CarUpgrades,
+  DayCycleMode,
   HudSnapshot,
   LIGHTING_MOODS,
   LightingMood,
@@ -38,6 +45,12 @@ import {
   MiniMapData,
   PlayerMode,
 } from './types';
+import {
+  clampUpgradeLevel,
+  DEFAULT_UPGRADES,
+  loadCarUpgrades,
+  saveCarUpgrades,
+} from './upgrades';
 
 export interface EngineCallbacks {
   onHudUpdate: (snapshot: HudSnapshot) => void;
@@ -162,10 +175,22 @@ export class CityDriveEngine {
     elevation: 4,
   };
 
-  // Current vehicle state
+  // Current vehicle state & continuous day-night cycle
   private mood: LightingMood;
+  private liveMood: LightingMood;
+  private dayTimeHours = 19.2;
+  private dayCycleMode: DayCycleMode = 'auto1x';
+  private lastDayApplyTime = 0;
+  private lastMoodAudioId: LightingMoodId = 'abendrot';
+  private manualHeadlightOverride: boolean | null = null;
   private cameraMode: CameraMode = 'chase';
   private headlightsOn = true;
+  private upgrades: CarUpgrades = loadCarUpgrades();
+  private fuel = 100;
+  private currentSurfaceKind: 'road' | 'gravel' | 'forest' | 'offroad' | 'tunnel' = 'road';
+  private inTunnelNow = false;
+  private tunnelRoofY = 16.8;
+  private nearService: { id: string; kind: 'garage' | 'gas'; label: string } | null = null;
   private carX = 0;
   private carY = 4.3;
   private carZ = 0;
@@ -279,8 +304,15 @@ export class CityDriveEngine {
   ) {
     this.container = container;
     this.callbacks = callbacks;
-    this.mood =
+    const baseMood =
       LIGHTING_MOODS.find((m) => m.id === initialMoodId) ?? LIGHTING_MOODS[0];
+    this.dayTimeHours = moodToHour(baseMood.id);
+    this.lastMoodAudioId = baseMood.id;
+    this.liveMood = {
+      ...baseMood,
+      sunDirection: [...baseMood.sunDirection] as [number, number, number],
+    };
+    this.mood = sampleDayMood(this.dayTimeHours, this.liveMood);
     this.headlightsOn = this.mood.autoHeadlights;
     this.isSoftwareGl = detectSoftwareGl();
 
@@ -315,7 +347,7 @@ export class CityDriveEngine {
 
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
-    this.camera = new THREE.PerspectiveCamera(58, width / Math.max(1, height), 0.3, 3400);
+    this.camera = new THREE.PerspectiveCamera(58, width / Math.max(1, height), 0.3, 3800);
 
     // UNCHANGED warm/cool outdoor lighting rig (1 shadow caster!)
     this.hemiLight = new THREE.HemisphereLight(
@@ -568,15 +600,17 @@ export class CityDriveEngine {
     this.sunLight.target.updateMatrixWorld();
   }
 
-  public setLightingMood(moodId: LightingMoodId) {
-    const next = LIGHTING_MOODS.find((m) => m.id === moodId);
-    if (!next) return;
+  private applyContinuousMood(next: LightingMood) {
     this.mood = next;
     this.sky.applyMood(next);
 
     this.fog.color.setHex(next.fogColor);
     this.fog.density = next.fogDensity;
-    this.scene.background = new THREE.Color(next.skyHorizon);
+    if (this.scene.background instanceof THREE.Color) {
+      this.scene.background.setHex(next.skyHorizon);
+    } else {
+      this.scene.background = new THREE.Color(next.skyHorizon);
+    }
     this.scene.environmentIntensity = next.envIntensity;
     this.renderer.toneMappingExposure = next.exposure;
 
@@ -596,12 +630,58 @@ export class CityDriveEngine {
     }
 
     this.world.updateLighting(next);
-    this.headlightsOn = next.autoHeadlights;
+    if (this.manualHeadlightOverride === null && this.headlightsOn !== next.autoHeadlights) {
+      this.headlightsOn = next.autoHeadlights;
+      this.car.setHeadlights(this.headlightsOn);
+      this.traffic.setLightsIntensity(this.headlightsOn);
+      this.callbacks.onHeadlightsChange(this.headlightsOn);
+    }
+    if (this.lastMoodAudioId !== next.id) {
+      this.lastMoodAudioId = next.id;
+      this.audio.setMood(next.id);
+    }
+    this.updateSunPosition();
+  }
+
+  public setLightingMood(moodId: LightingMoodId) {
+    const next = LIGHTING_MOODS.find((m) => m.id === moodId);
+    if (!next) return;
+    this.dayTimeHours = moodToHour(moodId);
+    this.manualHeadlightOverride = null;
+    const sampled = sampleDayMood(this.dayTimeHours, this.liveMood);
+    this.applyContinuousMood(sampled);
+    this.headlightsOn = sampled.autoHeadlights;
     this.car.setHeadlights(this.headlightsOn);
     this.traffic.setLightsIntensity(this.headlightsOn);
-    this.audio.setMood(next.id);
     this.callbacks.onHeadlightsChange(this.headlightsOn);
-    this.updateSunPosition();
+  }
+
+  public setDayCycleMode(mode: DayCycleMode) {
+    this.dayCycleMode = mode;
+  }
+
+  public setDayTimeHour(hour: number) {
+    this.dayTimeHours = ((hour % 24) + 24) % 24;
+    this.manualHeadlightOverride = null;
+    const sampled = sampleDayMood(this.dayTimeHours, this.liveMood);
+    this.applyContinuousMood(sampled);
+  }
+
+  public setUpgrade(key: keyof CarUpgrades, level: number) {
+    this.upgrades = {
+      ...this.upgrades,
+      [key]: clampUpgradeLevel(level),
+    };
+    saveCarUpgrades(this.upgrades);
+  }
+
+  public resetUpgrades() {
+    this.upgrades = { ...DEFAULT_UPGRADES };
+    saveCarUpgrades(this.upgrades);
+  }
+
+  public refuelCar() {
+    this.fuel = 100;
   }
 
   public setCameraMode(mode: CameraMode) {
@@ -614,7 +694,9 @@ export class CityDriveEngine {
 
   public toggleHeadlights(): boolean {
     this.headlightsOn = !this.headlightsOn;
+    this.manualHeadlightOverride = this.headlightsOn;
     this.car.setHeadlights(this.headlightsOn);
+    this.traffic.setLightsIntensity(this.headlightsOn);
     this.callbacks.onHeadlightsChange(this.headlightsOn);
     return this.headlightsOn;
   }
@@ -1077,11 +1159,31 @@ export class CityDriveEngine {
     let lateralVel = this.carVx * rx + this.carVz * rz;
     let travelSpeed = Math.hypot(this.carVx, this.carVz);
 
-    // Smoothly track offroad factor from previous surface sample
+    // Smoothly track surface kind (road / tunnel / gravel / forest / offroad)
     const prevSurf = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY);
-    const targetOffroad = !prevSurf.onRoad && !prevSurf.isBridge ? 1 : 0;
-    this.offroadBlend = THREE.MathUtils.damp(this.offroadBlend, targetOffroad, 6.5, dt);
-    this.isOffroadNow = this.offroadBlend > 0.45;
+    const onGravel = prevSurf.onRoad && prevSurf.roadKind === 'gravel';
+    const onForest = prevSurf.onRoad && prevSurf.roadKind === 'forest';
+    const inTunnelPrev = Boolean(prevSurf.inTunnel);
+    const rawOffroadTarget =
+      !prevSurf.onRoad && !prevSurf.isBridge && !inTunnelPrev
+        ? 1.0
+        : onGravel
+          ? 0.42
+          : onForest
+            ? 0.25
+            : 0.0;
+    const suspPenaltyScale = Math.max(0.32, 1 - this.upgrades.suspension * 0.22);
+    this.offroadBlend = THREE.MathUtils.damp(this.offroadBlend, rawOffroadTarget, 6.5, dt);
+    this.isOffroadNow = !prevSurf.onRoad && !prevSurf.isBridge && !inTunnelPrev && this.offroadBlend > 0.45;
+    this.currentSurfaceKind = inTunnelPrev
+      ? 'tunnel'
+      : onGravel
+        ? 'gravel'
+        : onForest
+          ? 'forest'
+          : prevSurf.onRoad || prevSurf.isBridge
+            ? 'road'
+            : 'offroad';
 
     // --- Sequential 6-Speed Gearbox with Clutch/Thrust Cut ("kurz kein Schub & Schalten") ---
     const travelDisplayMs = travelSpeed / WORLD_SPEED_FACTOR;
@@ -1127,15 +1229,25 @@ export class CityDriveEngine {
     const shiftProgress =
       isShifting && this.shiftTotal > 0 ? 1 - this.shiftTimer / this.shiftTotal : 0;
 
-    // Offroad noticeably degrades speed, acceleration & grip
-    const speedLimitMult = 1 - this.offroadBlend * 0.4;
-    const accelMult = 1 - this.offroadBlend * 0.42;
-    const maxSpeed = (boosting ? 44 : 30) * WORLD_SPEED_FACTOR * speedLimitMult;
-    const maxRev = -12 * WORLD_SPEED_FACTOR * (1 - this.offroadBlend * 0.3);
+    // Apply vehicle upgrades (Motor, Fahrwerk, Boost & Tank) + gentle fuel consumption
+    const effectiveOffroad = this.offroadBlend * suspPenaltyScale;
+    const engineSpeedMult = 1 + this.upgrades.engine * 0.07;
+    const engineAccelMult = 1 + this.upgrades.engine * 0.10;
+    const boostMult = 1 + this.upgrades.boost * 0.12;
+    const fuelEfficiency = Math.max(0.55, 1 - this.upgrades.boost * 0.14);
+    const speedLimitMult = (1 - effectiveOffroad * 0.36) * engineSpeedMult * (this.fuel > 0.1 ? 1 : 0.48);
+    const accelMult = (1 - effectiveOffroad * 0.38) * engineAccelMult * (this.fuel > 0.1 ? 1 : 0.55);
+    const maxSpeed = (boosting ? 44 * boostMult : 30) * WORLD_SPEED_FACTOR * speedLimitMult;
+    const maxRev = -12 * WORLD_SPEED_FACTOR * (1 - effectiveOffroad * 0.28);
     // Low gears deliver stronger mechanical punch!
     const gearTorqueMult =
       this.gearNum >= 1 ? 1.14 - (this.gearNum - 1) * 0.045 : 1.0;
-    const accel = (boosting ? 29.0 : 20.5) * WORLD_SPEED_FACTOR * accelMult * gearTorqueMult;
+    const accel = (boosting ? 29.0 * boostMult : 20.5) * WORLD_SPEED_FACTOR * accelMult * gearTorqueMult;
+
+    if (fwdInput !== 0 && !this.airborne) {
+      const burnRate = (boosting ? 0.95 : 0.22) * fuelEfficiency;
+      this.fuel = Math.max(0, this.fuel - burnRate * dt);
+    }
 
     const displaySpeedRef = travelDisplayMs;
     const driftActive = !this.airborne && driftHeld && displaySpeedRef > 3.8 && forwardVel > -1.0;
@@ -1263,8 +1375,10 @@ export class CityDriveEngine {
       lateralVel = rotLat;
 
       // Low lateral grip during drift lets rear glide gracefully without killing speed
-      const normalGrip = THREE.MathUtils.lerp(9.6, 4.0, this.offroadBlend);
-      const driftGrip = steerInput === 0 ? 1.85 : 0.78;
+      const gripUpgradeMult = 1 + this.upgrades.grip * 0.10;
+      const surfaceGripMult = this.currentSurfaceKind === 'gravel' ? 0.78 : this.currentSurfaceKind === 'forest' ? 0.88 : 1.0;
+      const normalGrip = THREE.MathUtils.lerp(9.6, 4.0, effectiveOffroad) * gripUpgradeMult * surfaceGripMult;
+      const driftGrip = (steerInput === 0 ? 1.85 : 0.78) * (1 + this.upgrades.grip * 0.05);
       const grip = THREE.MathUtils.lerp(normalGrip, driftGrip, this.driftBlend);
       const latBefore = lateralVel;
       lateralVel *= Math.exp(-grip * dt);
@@ -1332,6 +1446,9 @@ export class CityDriveEngine {
         this.carZ + carRadius < c.minZ ||
         this.carZ - carRadius > c.maxZ
       ) {
+        continue;
+      }
+      if (c.maxY !== undefined && this.carY > c.maxY) {
         continue;
       }
 
@@ -1416,6 +1533,10 @@ export class CityDriveEngine {
     // Re-sample exact rendered terrain/road height after collisions
     const finalSurf = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY);
     const groundY = finalSurf.y;
+    this.inTunnelNow = Boolean(finalSurf.inTunnel);
+    if (finalSurf.tunnelRoofY !== undefined) {
+      this.tunnelRoofY = finalSurf.tunnelRoofY;
+    }
 
     // --- Real Vertical Gravity, Hill Crests & Airtime (no longer glued to hills!) ---
     const GRAVITY = 28.0;
@@ -1486,9 +1607,10 @@ export class CityDriveEngine {
           0.075
         : 0;
 
-    // --- Water Detection & Reset to Nearest Road ---
+    // --- Water Detection & Reset to Nearest Road (skipped inside mountain tunnel!) ---
     if (
       !finalSurf.isBridge &&
+      !finalSurf.inTunnel &&
       finalSurf.y < WATER_LEVEL - 0.12 &&
       this.carY < WATER_LEVEL + 0.42 &&
       this.waterResetCooldown <= 0
@@ -1610,17 +1732,22 @@ export class CityDriveEngine {
         this.puffEmitTimer = this.driftSlipNorm > 0.4 ? 0.038 : 0.065;
         const backX = this.carX - nfx * 1.45;
         const backZ = this.carZ - nfz * 1.45;
-        const col = this.offroadBlend > 0.45 ? 0x9b8262 : 0xe8ecf2;
+        const col = this.currentSurfaceKind === 'gravel'
+          ? 0xc9beab
+          : this.offroadBlend > 0.45
+            ? 0x9b8262
+            : 0xe8ecf2;
         const op = 0.22 + this.driftSlipNorm * 0.24;
         const endSc = 2.0 + this.driftSlipNorm * 1.1;
         this.spawnPuff(backX - nrx * 1.0, this.carY + 0.16, backZ - nrz * 1.0, col, op, endSc);
         this.spawnPuff(backX + nrx * 1.0, this.carY + 0.16, backZ + nrz * 1.0, col, op, endSc);
-      } else if (this.offroadBlend > 0.5 && displaySpeedMs > 5.0) {
+      } else if ((this.offroadBlend > 0.5 || this.currentSurfaceKind === 'gravel') && displaySpeedMs > 5.0) {
         this.puffEmitTimer = 0.09;
         const backX = this.carX - nfx * 1.5;
         const backZ = this.carZ - nfz * 1.5;
-        this.spawnPuff(backX - nrx * 0.95, this.carY + 0.14, backZ - nrz * 0.95, 0x9e8868, 0.24, 1.9);
-        this.spawnPuff(backX + nrx * 0.95, this.carY + 0.14, backZ + nrz * 0.95, 0x9e8868, 0.24, 1.9);
+        const dustCol = this.currentSurfaceKind === 'gravel' ? 0xc8beac : 0x9e8868;
+        this.spawnPuff(backX - nrx * 0.95, this.carY + 0.14, backZ - nrz * 0.95, dustCol, 0.24, 1.9);
+        this.spawnPuff(backX + nrx * 0.95, this.carY + 0.14, backZ + nrz * 0.95, dustCol, 0.24, 1.9);
       }
     }
     this.updatePuffs(dt);
@@ -1745,6 +1872,18 @@ export class CityDriveEngine {
       0.25 + this.driftSlipNorm * 0.95
     );
 
+    // Service station proximity (Werkstatt / Tankstellen)
+    let hitService: { id: string; kind: 'garage' | 'gas'; label: string } | null = null;
+    if (speedKmh < 24) {
+      for (const st of this.world.island.serviceStations) {
+        if (Math.hypot(this.carX - st.x, this.carZ - st.z) <= st.radius) {
+          hitService = { id: st.id, kind: st.kind, label: st.label };
+          break;
+        }
+      }
+    }
+    this.nearService = hitService;
+
     // Push throttled HUD updates (smooth needle responsiveness at ~25Hz)
     const now = performance.now();
     if (now - this.lastHudPush > 40) {
@@ -1767,6 +1906,13 @@ export class CityDriveEngine {
         boosting,
         drifting: driftActive,
         offroad: this.isOffroadNow,
+        inTunnel: this.inTunnelNow,
+        surfaceKind: this.currentSurfaceKind,
+        fuel: Math.round(this.fuel),
+        dayTimeHours: this.dayTimeHours,
+        dayCycleMode: this.dayCycleMode,
+        nearService: this.nearService,
+        upgrades: this.upgrades,
         airborne: this.airborne,
         headlightsOn: this.headlightsOn,
         camOffsetActive,
@@ -1973,6 +2119,13 @@ export class CityDriveEngine {
       boosting: false,
       drifting: false,
       offroad: false,
+      inTunnel: false,
+      surfaceKind: 'road',
+      fuel: Math.round(this.fuel),
+      dayTimeHours: this.dayTimeHours,
+      dayCycleMode: this.dayCycleMode,
+      nearService: null,
+      upgrades: this.upgrades,
       airborne: false,
       headlightsOn: this.headlightsOn,
       camOffsetActive,
@@ -2072,7 +2225,9 @@ export class CityDriveEngine {
       const desZ = this.carZ - fz * dist * pitchCos;
       const groundAtCam = this.world.island.terrainHeightAt(desX, desZ);
       const desiredHeight = 3.9 + THREE.MathUtils.clamp(displaySpeed * 0.018, 0, 0.7) + pitchSin * dist * 0.85;
-      const desY = Math.max(groundAtCam + 1.6, this.carY + Math.max(1.2, desiredHeight));
+      const desY = this.inTunnelNow
+        ? Math.min(this.tunnelRoofY - 1.25, Math.max(this.carY + 1.8, this.carY + Math.min(desiredHeight, 3.6)))
+        : Math.max(groundAtCam + 1.6, this.carY + Math.max(1.2, desiredHeight));
       _camDesired.set(desX, desY, desZ);
       const carFx = -Math.sin(this.carHeading);
       const carFz = -Math.cos(this.carHeading);
@@ -2154,6 +2309,17 @@ export class CityDriveEngine {
     } else {
       this.stepOnFoot(dt);
     }
+    // Smooth continuous automatic day-night cycle (throttled uniform updates for crisp FPS)
+    if (this.dayCycleMode !== 'paused') {
+      const speedMult = this.dayCycleMode === 'auto4x' ? 4.0 : 1.0;
+      this.dayTimeHours = (this.dayTimeHours + (dt * 24 * speedMult) / DAY_CYCLE_SECONDS) % 24;
+      if (now - this.lastDayApplyTime > 120) {
+        this.lastDayApplyTime = now;
+        const sampled = sampleDayMood(this.dayTimeHours, this.liveMood);
+        this.applyContinuousMood(sampled);
+      }
+    }
+
     const px = this.playerMode === 'car' ? this.carX : this.charX;
     const py = this.playerMode === 'car' ? this.carY : this.charY;
     const pz = this.playerMode === 'car' ? this.carZ : this.charZ;

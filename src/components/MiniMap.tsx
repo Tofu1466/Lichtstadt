@@ -34,14 +34,16 @@ export function MiniMap({
   onOpen,
   mapKeyLabel = 'K',
 }: MiniMapProps) {
-  const width = 112;
-  const height = 58;
-  const halfX = data?.halfX ?? 1080;
-  const halfZ = data?.halfZ ?? 480;
+  const width = 122;
+  const height = 66;
+  const halfX = data?.halfX ?? 2450;
+  const halfZ = data?.halfZ ?? 1320;
+  const centerX = data?.centerX ?? -120;
+  const centerZ = data?.centerZ ?? -120;
   const pad = 4;
 
-  const sx = (x: number) => pad + ((x + halfX) / (halfX * 2)) * (width - pad * 2);
-  const sz = (z: number) => pad + ((z + halfZ) / (halfZ * 2)) * (height - pad * 2);
+  const sx = (x: number) => pad + ((x - centerX + halfX) / (halfX * 2)) * (width - pad * 2);
+  const sz = (z: number) => pad + ((z - centerZ + halfZ) / (halfZ * 2)) * (height - pad * 2);
 
   const px = Math.max(4, Math.min(width - 4, sx(carX)));
   const py = Math.max(4, Math.min(height - 4, sz(carZ)));
@@ -86,14 +88,23 @@ export function MiniMap({
         {data?.roads.map((r, i) => {
           const isBridge = r.kind === 'bridge' || r.kind === 'viaduct';
           const isMountain = r.kind === 'mountain';
+          const isGravel = r.kind === 'gravel';
+          const isForest = r.kind === 'forest';
+          const isTunnel = r.kind === 'tunnel';
           const strokeColor = isBridge
             ? '#cbd5e1'
-            : isMountain
-              ? '#c29c70'
-              : r.kind === 'highway'
-                ? '#7b8ba1'
-                : '#475569';
-          const strokeW = r.kind === 'highway' || isBridge ? 1.85 : isMountain ? 1.2 : 1.05;
+            : isTunnel
+              ? '#7dd3fc'
+              : isGravel
+                ? '#d6c3a1'
+                : isForest
+                  ? '#8da677'
+                  : isMountain
+                    ? '#c29c70'
+                    : r.kind === 'highway'
+                      ? '#7b8ba1'
+                      : '#475569';
+          const strokeW = r.kind === 'highway' || isBridge ? 1.65 : isMountain || isTunnel ? 1.25 : 0.95;
           return (
             <path
               key={`rd-${i}`}
@@ -101,6 +112,7 @@ export function MiniMap({
               fill="none"
               stroke={strokeColor}
               strokeWidth={strokeW}
+              strokeDasharray={isTunnel ? '2 1.6' : undefined}
               strokeLinecap="round"
               strokeLinejoin="round"
             />
@@ -113,15 +125,23 @@ export function MiniMap({
             key={`tr-${i}`}
             cx={sx(d.x)}
             cy={sz(d.z)}
-            r={0.9}
+            r={0.8}
             fill="rgba(226,232,240,0.55)"
           />
         ))}
 
+        {/* Quarry Marker */}
+        {data?.quarry && (
+          <polygon
+            points={`${sx(data.quarry.x)},${sz(data.quarry.z) - 2.3} ${sx(data.quarry.x) + 2.3},${sz(data.quarry.z)} ${sx(data.quarry.x)},${sz(data.quarry.z) + 2.3} ${sx(data.quarry.x) - 2.3},${sz(data.quarry.z)}`}
+            fill="#d6c3a1"
+          />
+        )}
+
         {/* Mountain Peak Marker */}
         {data && (
           <polygon
-            points={`${sx(data.mountainPeak.x)},${sz(data.mountainPeak.z) - 2.6} ${sx(data.mountainPeak.x) + 2.3},${sz(data.mountainPeak.z) + 1.8} ${sx(data.mountainPeak.x) - 2.3},${sz(data.mountainPeak.z) + 1.8}`}
+            points={`${sx(data.mountainPeak.x)},${sz(data.mountainPeak.z) - 2.4} ${sx(data.mountainPeak.x) + 2.1},${sz(data.mountainPeak.z) + 1.6} ${sx(data.mountainPeak.x) - 2.1},${sz(data.mountainPeak.z) + 1.6}`}
             fill="#d6c5a9"
           />
         )}
@@ -131,15 +151,28 @@ export function MiniMap({
           <circle
             cx={sx(data.lighthouse.x)}
             cy={sz(data.lighthouse.z)}
-            r={1.7}
+            r={1.6}
             fill="#fde68a"
           />
         )}
 
+        {/* Service Station Markers (Werkstatt & Tankstellen) */}
+        {data?.serviceStations?.map((st) => (
+          <rect
+            key={st.id}
+            x={sx(st.x) - 1.3}
+            y={sz(st.z) - 1.3}
+            width={2.6}
+            height={2.6}
+            rx={0.5}
+            fill={st.kind === 'garage' ? '#f59e0b' : '#38bdf8'}
+          />
+        ))}
+
         {/* Player Car Arrow */}
         <g transform={`translate(${px}, ${py}) rotate(${deg})`}>
           <polygon
-            points="0,-4.6 3.2,3.4 0,1.8 -3.2,3.4"
+            points="0,-4.4 3.0,3.2 0,1.7 -3.0,3.2"
             fill="#f59e0b"
             stroke="#091522"
             strokeWidth="0.6"

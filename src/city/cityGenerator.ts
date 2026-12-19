@@ -2,14 +2,18 @@ import * as THREE from 'three';
 import { buildIslandArchitecture } from './architectureBuilder';
 import { BenchSpot, buildBeachArea } from './beachBuilder';
 import { createPedestrianSystem } from './characters';
+import { createChunkedTerrain } from './chunkTerrain';
 import {
   CITY_Y,
   createIslandModel,
+  FOREST_CLEARING,
   getRoadSidePoint,
   IslandModel,
   JunctionSpec,
   LIGHTHOUSE_POS,
   MOUNTAIN_PEAK,
+  NORTH_TUNNEL,
+  QUARRY_CENTER,
   RoadDefinition,
   RoadSample,
   ROUNDABOUT_CENTER,
@@ -17,6 +21,7 @@ import {
   SUMMIT_TURNAROUND_R,
 } from './islandTerrain';
 import { buildIslandNature } from './natureBuilder';
+import { buildWorldLandmarks } from './worldLandmarks';
 import {
   buildRoadFurniture,
   RoadSignSpec,
@@ -288,78 +293,14 @@ export function generateIslandWorld(
     return m;
   };
 
-  // --- 1. Sculpted Enlarged Island Terrain Mesh ---
-  const terrainW = 2440;
-  const terrainD = 1220;
-  const segX = 244;
-  const segZ = 136;
-  const tGeo = trackGeo(new THREE.PlaneGeometry(terrainW, terrainD, segX, segZ));
-  tGeo.rotateX(-Math.PI / 2);
-
-  const posAttr = tGeo.attributes.position as THREE.BufferAttribute;
-  const gridHeights = new Float32Array(posAttr.count);
-  for (let i = 0; i < posAttr.count; i++) {
-    const x = posAttr.getX(i);
-    const z = posAttr.getZ(i);
-    const h = island.terrainHeightAt(x, z);
-    posAttr.setY(i, h);
-    gridHeights[i] = h;
-  }
-  island.bindTerrainGrid(terrainW, terrainD, segX, segZ, gridHeights);
-  tGeo.computeVertexNormals();
-
-  const normAttr = tGeo.attributes.normal as THREE.BufferAttribute;
-  const colors = new Float32Array(posAttr.count * 3);
-  const cSeabed = new THREE.Color(0x162b33);
-  const cShallow = new THREE.Color(0x4b6e66);
-  const cSand = new THREE.Color(0x9a8969);
-  const cMeadow = new THREE.Color(0x3a5435);
-  const cHillGrass = new THREE.Color(0x2f482f);
-  const cCliff = new THREE.Color(0x52514d);
-  const cPeak = new THREE.Color(0x63605b);
-  const cTemp = new THREE.Color();
-
-  for (let i = 0; i < posAttr.count; i++) {
-    const x = posAttr.getX(i);
-    const y = posAttr.getY(i);
-    const z = posAttr.getZ(i);
-    const ny = normAttr.getY(i);
-    const micro = Math.sin(x * 0.045) * Math.cos(z * 0.052) * 0.06;
-
-    if (y < -2.4) {
-      cTemp.copy(cSeabed);
-    } else if (y < 0.25) {
-      cTemp.copy(cSeabed).lerp(cShallow, (y + 2.4) / 2.65);
-    } else if (y < 2.2) {
-      cTemp.copy(cSand).lerp(cMeadow, Math.pow((y - 0.25) / 1.95, 1.8));
-    } else if (y < 16) {
-      cTemp.copy(cMeadow).lerp(cHillGrass, (y - 2.2) / 13.8);
-    } else {
-      cTemp.copy(cHillGrass).lerp(cPeak, Math.min(1, (y - 16) / 24) * 0.52);
-    }
-
-    if (y > 1.2 && ny < 0.89) {
-      cTemp.lerp(cCliff, Math.min(1, (0.89 - ny) / 0.22));
-    }
-
-    cTemp.offsetHSL(0, 0, micro);
-    colors[i * 3] = cTemp.r;
-    colors[i * 3 + 1] = cTemp.g;
-    colors[i * 3 + 2] = cTemp.b;
-  }
-  tGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-
-  const terrainMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      map: atlas.terrainDetailMap,
-      roughness: 0.94,
-      metalness: 0.02,
-    })
+  // --- 1. Chunked 2-Stage LOD Island Terrain (16x9 tiles, skirts & world-space PBR splat shader) ---
+  const chunkedTerrain = createChunkedTerrain(
+    island,
+    atlas,
+    island.spawnPoint.x,
+    island.spawnPoint.z
   );
-  const terrainMesh = new THREE.Mesh(tGeo, terrainMat);
-  terrainMesh.receiveShadow = true;
-  group.add(terrainMesh);
+  group.add(chunkedTerrain.group);
 
   // --- 2. Roads, Solid Edge Lines, Flared Intersections, Zebra Crosswalks & Right-Lane Stop Lines ---
   const roadAsphaltTex = atlas.asphaltMap.clone();
@@ -379,6 +320,30 @@ export function generateIslandWorld(
       roughness: initialMood.roadRoughness,
       metalness: 0.04,
       color: 0x626a78,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    })
+  );
+
+  const gravelRoadMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: atlas.terrainDetailMap,
+      roughness: 0.96,
+      metalness: 0.01,
+      color: 0x9b907a,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    })
+  );
+
+  const forestRoadMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: atlas.forestMudMap,
+      roughness: 0.99,
+      metalness: 0.0,
+      color: 0xffffff,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
@@ -472,16 +437,31 @@ export function generateIslandWorld(
     const isRoundabout = road.id === 'central_roundabout';
     const isMainHw = road.id === 'coastal_highway';
     const isMountain = road.id === 'mountain_pass';
+    const isGravel = road.kind === 'gravel';
+    const isForest = road.kind === 'forest';
+    const isTunnel = road.kind === 'tunnel';
 
     // Crisp layer hierarchy avoids Z-fighting between intersecting road ribbons!
-    const topYOffset = isRoundabout ? 0.074 : isMainHw ? 0.068 : isMountain ? 0.056 : 0.062;
+    const topYOffset = isRoundabout
+      ? 0.074
+      : isMainHw
+        ? 0.068
+        : isTunnel
+          ? 0.052
+          : isMountain
+            ? 0.056
+            : isGravel || isForest
+              ? 0.08
+              : 0.062;
 
-    const ribbonGeo = trackGeo(createRoadRibbonGeo(road, road.width * 0.5, topYOffset, 0));
-    const ribbon = new THREE.Mesh(ribbonGeo, roadMat);
+    const rMat = isGravel ? gravelRoadMat : isForest ? forestRoadMat : roadMat;
+    const ribbonDepth = isGravel || isForest ? 0.55 : 0;
+    const ribbonGeo = trackGeo(createRoadRibbonGeo(road, road.width * 0.5, topYOffset, ribbonDepth));
+    const ribbon = new THREE.Mesh(ribbonGeo, rMat);
     ribbon.receiveShadow = true;
     group.add(ribbon);
 
-    if (road.kind !== 'city' || road.id === 'harbor_pier') {
+    if (road.kind !== 'city' && !isTunnel && !isGravel && !isForest || road.id === 'harbor_pier') {
       const shoulderGeo = trackGeo(
         createRoadRibbonGeo(road, road.width * 0.5 + 0.85, -0.14, 1.4)
       );
@@ -493,28 +473,30 @@ export function generateIslandWorld(
     const samples = road.samples;
     const n = samples.length;
 
-    // 1. Dashed Center Markings (every 2nd sample, skipped cleanly inside intersections!)
-    for (let i = 0; i < n; i += 2) {
-      const sp = samples[i];
-      if (
-        !isRoundabout &&
-        (isInsideAnyJunction(sp.x, sp.z, 2.2) ||
-          isNearRoundabout(sp.x, sp.z, 5.2) ||
-          (isMountain && isNearSummit(sp.x, sp.z, 1.4)))
-      ) {
-        continue;
+    // 1. Dashed Center Markings (skip gravel & forest trails for authentic natural look!)
+    if (!isGravel && !isForest) {
+      for (let i = 0; i < n; i += 2) {
+        const sp = samples[i];
+        if (
+          !isRoundabout &&
+          (isInsideAnyJunction(sp.x, sp.z, 2.2) ||
+            isNearRoundabout(sp.x, sp.z, 5.2) ||
+            (isMountain && isNearSummit(sp.x, sp.z, 1.4)))
+        ) {
+          continue;
+        }
+
+        _fwd.set(sp.tx, sp.ty, sp.tz).normalize();
+        _right.set(sp.rx, 0, sp.rz).normalize();
+        _up.crossVectors(_right, _fwd).normalize();
+        _rotMat.makeBasis(_right, _up, _fwd.clone().negate());
+        _q.setFromRotationMatrix(_rotMat);
+
+        _p.set(sp.x, sp.y + topYOffset + 0.04, sp.z);
+        _s.set(0.26, 0.04, isRoundabout ? 2.5 : 3.2);
+        _m.compose(_p, _q, _s);
+        dashMatrices.push(_m.clone());
       }
-
-      _fwd.set(sp.tx, sp.ty, sp.tz).normalize();
-      _right.set(sp.rx, 0, sp.rz).normalize();
-      _up.crossVectors(_right, _fwd).normalize();
-      _rotMat.makeBasis(_right, _up, _fwd.clone().negate());
-      _q.setFromRotationMatrix(_rotMat);
-
-      _p.set(sp.x, sp.y + topYOffset + 0.04, sp.z);
-      _s.set(0.26, 0.04, isRoundabout ? 2.5 : 3.2);
-      _m.compose(_p, _q, _s);
-      dashMatrices.push(_m.clone());
     }
 
     // 2. SOLID Continuous White Outer Edge Lines on Highway, Bridges & Mountain Road!
@@ -553,8 +535,8 @@ export function generateIslandWorld(
       }
     }
 
-    // 3. Streetlamps
-    if (isRoundabout) continue;
+    // 3. Streetlamps (skip roundabout, gravel, forest, and tunnel interiors)
+    if (isRoundabout || isGravel || isForest || isTunnel) continue;
     const isEastVillage =
       road.id === 'east_village_ns' || road.id === 'east_lighthouse_road';
     const lampEvery = road.kind === 'city' ? (isEastVillage ? 5 : 6) : road.kind === 'highway' ? 9 : 11;
@@ -1029,10 +1011,14 @@ export function generateIslandWorld(
     group.add(instPoles, instArms, instBulbs, instCones, instPools);
   }
 
-  // --- 8. Nature & Expanded Architecture ---
+  // --- 8. Nature, World Landmarks & Expanded Architecture ---
   const nature = buildIslandNature(island, atlas, initialMood);
   group.add(nature.group);
   colliders.push(...nature.colliders);
+
+  const landmarks = buildWorldLandmarks(island);
+  group.add(landmarks.group);
+  colliders.push(...landmarks.colliders);
 
   const arch = buildIslandArchitecture(island, atlas, initialMood);
   group.add(arch.group);
@@ -1100,15 +1086,27 @@ export function generateIslandWorld(
     });
   }
 
-  // --- 10. MiniMap Data ---
+  // --- 10. MiniMap Data (expanded bounds + quarry, forest, tunnel, service stations) ---
   const miniMap: MiniMapData = {
-    halfX: 1080,
-    halfZ: 480,
+    halfX: 2450,
+    halfZ: 1320,
+    centerX: -120,
+    centerZ: -120,
     islands: island.coastlines,
     cityZones: island.cityZones,
     beachPoly: beach.beachPoly,
     mountainPeak: { x: MOUNTAIN_PEAK.x, z: MOUNTAIN_PEAK.z, label: MOUNTAIN_PEAK.label },
     lighthouse: { x: LIGHTHOUSE_POS.x, z: LIGHTHOUSE_POS.z },
+    quarry: { x: QUARRY_CENTER.x, z: QUARRY_CENTER.z, label: QUARRY_CENTER.label },
+    forestLabel: { x: FOREST_CLEARING.x, z: FOREST_CLEARING.z, label: FOREST_CLEARING.label },
+    tunnel: {
+      x0: NORTH_TUNNEL.minX,
+      z0: NORTH_TUNNEL.z,
+      x1: NORTH_TUNNEL.maxX,
+      z1: NORTH_TUNNEL.z,
+      label: 'Tunnel',
+    },
+    serviceStations: island.serviceStations,
     roads: island.roads.map((r) => ({
       points: r.samples
         .filter((_, idx) => idx % 2 === 0 || idx === r.samples.length - 1)
@@ -1138,6 +1136,7 @@ export function generateIslandWorld(
     lampPoolMat.visible = mood.streetLampIntensity > 0.05;
     bulbMat.color.setHex(mood.streetLampIntensity > 0.35 ? 0xf5c98a : 0x9aa4b2);
     nature.updateLighting(mood);
+    landmarks.updateLighting(mood);
     arch.updateLighting(mood);
     beach.updateLighting(mood);
   };
@@ -1150,8 +1149,14 @@ export function generateIslandWorld(
   ) => {
     const on = Math.sin(elapsed * 3.1) > 0.2;
     beaconMat.color.setHex(on ? 0xff3b30 : 0x451212);
+    if (playerX < 90000) {
+      chunkedTerrain.update(playerX, playerZ, 2);
+      nature.updateVisibility(playerX, playerZ);
+      nature.updateOceanCenter(playerX, playerZ);
+    }
     furniture.updateAnimation(elapsed);
     nature.updateAnimation(elapsed);
+    landmarks.updateAnimation(elapsed);
     arch.updateAnimation(elapsed);
     beach.updateAnimation(elapsed);
     pedestrians.update(elapsed, dt, playerX, playerZ);
@@ -1169,8 +1174,10 @@ export function generateIslandWorld(
     updateLighting,
     updateAnimation,
     dispose: () => {
+      chunkedTerrain.dispose();
       furniture.dispose();
       nature.dispose();
+      landmarks.dispose();
       arch.dispose();
       beach.dispose();
       pedestrians.dispose();

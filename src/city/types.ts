@@ -201,7 +201,37 @@ export const LIGHTING_MOODS: LightingMood[] = [
   },
 ];
 
-export type RoadKind = 'highway' | 'city' | 'mountain' | 'bridge' | 'viaduct';
+export type RoadKind = 'highway' | 'city' | 'mountain' | 'bridge' | 'viaduct' | 'gravel' | 'forest' | 'tunnel';
+
+export type DayCycleMode = 'auto1x' | 'auto4x' | 'paused';
+
+export interface CarUpgrades {
+  engine: number;     // 0..3
+  grip: number;       // 0..3
+  suspension: number; // 0..3
+  boost: number;      // 0..3
+}
+
+export interface ServiceStationSpec {
+  id: string;
+  kind: 'garage' | 'gas';
+  label: string;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+}
+
+export interface TunnelSpec {
+  id: string;
+  /** Straight east-west tunnel spanning [minX, maxX] centered at z */
+  minX: number;
+  maxX: number;
+  z: number;
+  halfW: number;
+  floorY: number;
+  roofY: number;
+}
 
 export interface CityCollider {
   minX: number;
@@ -217,8 +247,10 @@ export interface CityCollider {
   rotY?: number;
   /** Optional circular collision radius (rocks, fountain, pylons) */
   radius?: number;
-  /** Optional max height of collider so player can't clip inside */
+  /** Optional base Y of collider */
   baseY?: number;
+  /** Optional max Y so car can drive under elevated beams if needed */
+  maxY?: number;
 }
 
 export interface Point2D {
@@ -236,11 +268,17 @@ export interface MiniMapRoadPath {
 export interface MiniMapData {
   halfX: number;
   halfZ: number;
+  centerX?: number;
+  centerZ?: number;
   islands: Point2D[][];
   cityZones: Point2D[][];
   beachPoly?: Point2D[];
   mountainPeak: { x: number; z: number; label: string };
   lighthouse: { x: number; z: number };
+  quarry?: { x: number; z: number; label: string };
+  forestLabel?: { x: number; z: number; label: string };
+  tunnel?: { x0: number; z0: number; x1: number; z1: number; label: string };
+  serviceStations?: ServiceStationSpec[];
   roads: MiniMapRoadPath[];
 }
 
@@ -281,6 +319,13 @@ export interface HudSnapshot {
   boosting: boolean;
   drifting: boolean;
   offroad: boolean;
+  inTunnel?: boolean;
+  surfaceKind?: 'road' | 'gravel' | 'forest' | 'offroad' | 'tunnel';
+  fuel?: number;
+  dayTimeHours?: number;
+  dayCycleMode?: DayCycleMode;
+  nearService?: { id: string; kind: 'garage' | 'gas'; label: string } | null;
+  upgrades?: CarUpgrades;
   airborne: boolean;
   headlightsOn: boolean;
   camOffsetActive: boolean;
@@ -292,4 +337,3 @@ export interface HudSnapshot {
   nearBench: boolean;
   benchLabel?: string;
 }
-
