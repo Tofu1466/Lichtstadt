@@ -191,6 +191,8 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
       halfW: len * 0.5,
       halfD: 1.1,
       kind: 'building',
+      baseY: t.floorY,
+      maxY: t.roofY + 1.0,
     });
     colliders.push({
       minX: t.minX,
@@ -202,6 +204,8 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
       halfW: len * 0.5,
       halfD: 1.1,
       kind: 'building',
+      baseY: t.floorY,
+      maxY: t.roofY + 1.0,
     });
   }
 
@@ -237,6 +241,7 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
       pile.castShadow = true;
       pile.receiveShadow = true;
       group.add(pile);
+      const pileBaseY = Math.max(qy, pileY) - 1.2;
       colliders.push({
         minX: px - rad * 0.72,
         maxX: px + rad * 0.72,
@@ -246,6 +251,8 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
         cz: pz,
         radius: rad * 0.72,
         kind: 'rock',
+        baseY: pileBaseY,
+        maxY: pileBaseY + h * 0.92,
       });
     }
 
@@ -278,6 +285,8 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
       halfW: 5.5,
       halfD: 5.5,
       kind: 'building',
+      baseY: qy,
+      maxY: qy + 13.5,
     });
 
     // Articulated Heavy Mining Excavator on the EAST rim watching over the drivable haul road
@@ -321,6 +330,8 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
       cz: exZ,
       radius: 4.5,
       kind: 'container',
+      baseY: qy,
+      maxY: qy + 6.5,
     });
 
     // Quarry Container Site Office + Warning Beacon on South-East side clear of entry lane
@@ -345,6 +356,8 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
       halfW: 4.7,
       halfD: 2.4,
       kind: 'building',
+      baseY: qy,
+      maxY: qy + 3.4,
     });
   }
 
@@ -398,6 +411,8 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
         halfD: 1.6,
         rotY: yaw,
         kind: 'container',
+        baseY: sy,
+        maxY: sy + 2.2,
       });
     };
     addLogStack(fx - 14, fz + 22, 0.24);
@@ -429,6 +444,8 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
       cz: fz + 18,
       radius: 3.6,
       kind: 'kiosk',
+      baseY: fy,
+      maxY: fy + 5.4,
     });
   }
 

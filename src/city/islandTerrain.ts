@@ -1535,6 +1535,7 @@ export function createIslandModel(): IslandModel {
 
     let bestWeight = plateauW;
     let bestTargetY = plateauY;
+    let bestRoadDist = Infinity;
 
     const cands = spatial.queryCandidates(x, z);
     if (cands && cands.length > 0) {
@@ -1571,11 +1572,14 @@ export function createIslandModel(): IslandModel {
         if (dist < outerR) {
           const w = (1 - smoothstep(innerR, outerR, dist)) * tunnelApproachFade;
           const effectiveW = s.kind === 'mountain' || s.kind === 'gravel' || s.kind === 'forest' ? w : Math.max(w, plateauW);
+          const allowed = s.kind === 'mountain' || s.kind === 'gravel' || s.kind === 'forest' || plateauW < 0.92;
           if (
-            effectiveW > bestWeight &&
-            (s.kind === 'mountain' || s.kind === 'gravel' || s.kind === 'forest' || plateauW < 0.92)
+            allowed &&
+            (effectiveW > bestWeight + 1e-6 ||
+              (Math.abs(effectiveW - bestWeight) <= 1e-6 && dist < bestRoadDist))
           ) {
             bestWeight = w;
+            bestRoadDist = dist;
             bestTargetY = s.kind === 'gravel' || s.kind === 'forest' ? s.y - 0.16 : s.y - 0.34;
           }
         }

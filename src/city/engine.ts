@@ -1565,6 +1565,9 @@ export class CityDriveEngine {
       if (c.maxY !== undefined && this.carY > c.maxY) {
         continue;
       }
+      if (c.baseY !== undefined && this.carY + 1.8 < c.baseY) {
+        continue;
+      }
 
       if (c.radius !== undefined && c.cx !== undefined && c.cz !== undefined) {
         const dx = this.carX - c.cx;
@@ -2127,6 +2130,12 @@ export class CityDriveEngine {
       ) {
         continue;
       }
+      if (c.maxY !== undefined && this.charY > c.maxY) {
+        continue;
+      }
+      if (c.baseY !== undefined && this.charY + 1.8 < c.baseY) {
+        continue;
+      }
       if (c.radius !== undefined && c.cx !== undefined && c.cz !== undefined) {
         const dx = this.charX - c.cx;
         const dz = this.charZ - c.cz;
@@ -2349,9 +2358,10 @@ export class CityDriveEngine {
     const surf = this.world.island.getDriveSurface(this.planeX, this.planeZ, this.planeY);
     const groundY = surf.y;
 
-    // Collide horizontally only when flying/taxiing near obstacle elevation (buildings, hangars, cliffs)
+    // Collide horizontally only when actually overlapping an obstacle's real 3D footprint & height
     let hitBuilding = false;
     const planeR = 2.6;
+    const planeTopY = this.planeY + 2.4;
     for (const c of this.world.colliders) {
       if (
         this.planeX + planeR < c.minX ||
@@ -2361,16 +2371,71 @@ export class CityDriveEngine {
       ) {
         continue;
       }
-      const topH = c.maxY ?? (c.kind === 'pylon' ? 28 : c.kind === 'building' ? 22 : 12);
-      if (this.planeY > groundY + topH) continue;
-      if (c.cx !== undefined && c.cz !== undefined) {
+      const colBaseY = c.baseY ?? groundY;
+      const colMaxY =
+        c.maxY ??
+        (colBaseY + (c.kind === 'pylon' ? 12 : c.kind === 'building' ? 14 : 4.5));
+      if (this.planeY > colMaxY || planeTopY < colBaseY) continue;
+
+      if (c.radius !== undefined && c.cx !== undefined && c.cz !== undefined) {
         const dx = this.planeX - c.cx;
         const dz = this.planeZ - c.cz;
-        const minR = (c.radius ?? Math.max(c.halfW ?? 2, c.halfD ?? 2)) + planeR;
+        const minR = c.radius + planeR;
         const d = Math.hypot(dx, dz);
         if (d < minR && d > 0.001) {
           this.planeX += (dx / d) * (minR - d);
           this.planeZ += (dz / d) * (minR - d);
+          if (this.planeAirborne && this.planeSpeed > 18) {
+            hitBuilding = true;
+          } else {
+            this.planeSpeed *= 0.45;
+          }
+        }
+      } else if (
+        c.cx !== undefined &&
+        c.cz !== undefined &&
+        c.halfW !== undefined &&
+        c.halfD !== undefined
+      ) {
+        const rot = c.rotY ?? 0;
+        const cosR = Math.cos(-rot);
+        const sinR = Math.sin(-rot);
+        const relX = this.planeX - c.cx;
+        const relZ = this.planeZ - c.cz;
+        const lx = relX * cosR - relZ * sinR;
+        const lz = relX * sinR + relZ * cosR;
+        const clampedX = THREE.MathUtils.clamp(lx, -c.halfW, c.halfW);
+        const clampedZ = THREE.MathUtils.clamp(lz, -c.halfD, c.halfD);
+        const dlx = lx - clampedX;
+        const dlz = lz - clampedZ;
+        const distSq = dlx * dlx + dlz * dlz;
+        if (distSq < planeR * planeR) {
+          const dist = Math.sqrt(distSq);
+          let lnx = 0;
+          let lnz = 1;
+          let push = planeR - dist;
+          if (dist > 0.0001) {
+            lnx = dlx / dist;
+            lnz = dlz / dist;
+          } else {
+            const ox = c.halfW - Math.abs(lx);
+            const oz = c.halfD - Math.abs(lz);
+            if (ox < oz) {
+              lnx = lx >= 0 ? 1 : -1;
+              lnz = 0;
+              push = ox + planeR;
+            } else {
+              lnx = 0;
+              lnz = lz >= 0 ? 1 : -1;
+              push = oz + planeR;
+            }
+          }
+          const cosW = Math.cos(rot);
+          const sinW = Math.sin(rot);
+          const nx = lnx * cosW - lnz * sinW;
+          const nz = lnx * sinW + lnz * cosW;
+          this.planeX += nx * push;
+          this.planeZ += nz * push;
           if (this.planeAirborne && this.planeSpeed > 18) {
             hitBuilding = true;
           } else {

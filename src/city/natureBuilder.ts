@@ -773,6 +773,8 @@ export function buildIslandNature(
         cz: z,
         radius: sc * 0.7,
         kind: 'rock',
+        baseY: h - sc * 0.6,
+        maxY: h + sc * 0.45,
       });
     }
   }

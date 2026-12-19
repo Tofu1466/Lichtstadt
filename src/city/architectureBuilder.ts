@@ -441,7 +441,16 @@ export function buildIslandArchitecture(
     trackMat(new THREE.MeshStandardMaterial({ color: s.awning, roughness: 0.85, metalness: 0.04 }))
   );
 
-  const registerBoxCollider = (cx: number, cz: number, w: number, d: number, rotY: number, kind: CityCollider['kind']) => {
+  const registerBoxCollider = (
+    cx: number,
+    cz: number,
+    w: number,
+    d: number,
+    rotY: number,
+    kind: CityCollider['kind'],
+    baseY?: number,
+    maxY?: number
+  ) => {
     const c = Math.abs(Math.cos(rotY));
     const s = Math.abs(Math.sin(rotY));
     const ex = w * 0.5 * c + d * 0.5 * s + 0.35;
@@ -457,6 +466,8 @@ export function buildIslandArchitecture(
       halfD: d * 0.5 + 0.35,
       rotY,
       kind,
+      baseY,
+      maxY,
     });
   };
 
@@ -609,7 +620,7 @@ export function buildIslandArchitecture(
     g.add(hvac);
 
     group.add(g);
-    registerBoxCollider(x, z, w + 0.85, d + 0.85, rotY, 'building');
+    registerBoxCollider(x, z, w + 0.85, d + 0.85, rotY, 'building', baseY, baseY + topY + (h > 44 ? 11.4 : 1.4));
   };
 
   /** Multi-part urban townhouse / apartment block with balconies & pitched gable roof */
@@ -692,7 +703,7 @@ export function buildIslandArchitecture(
     g.add(chim);
 
     group.add(g);
-    registerBoxCollider(x, z, w + 0.5, d + 0.5, rotY, 'building');
+    registerBoxCollider(x, z, w + 0.5, d + 0.5, rotY, 'building', baseY, baseY + h + roofH + 0.6);
   };
 
   // --- 1. 16 EXTRUDED RAISED CITY SIDEWALK BLOCKS (DENSE OLD-CITY FEEL!) ---
@@ -793,9 +804,9 @@ export function buildIslandArchitecture(
       group.add(gGroup);
 
       // Colliders only on walls, leaving the entire front apron & drive-in bay open!
-      registerBoxCollider(bcx, bcz + hallZ - hallD * 0.5, hallW, 1.4, 0, 'building');
-      registerBoxCollider(bcx - hallW * 0.5, bcz + hallZ, 1.4, hallD, 0, 'building');
-      registerBoxCollider(bcx + hallW * 0.5, bcz + hallZ, 1.4, hallD, 0, 'building');
+      registerBoxCollider(bcx, bcz + hallZ - hallD * 0.5, hallW, 1.4, 0, 'building', baseY, baseY + hallH + 1.0);
+      registerBoxCollider(bcx - hallW * 0.5, bcz + hallZ, 1.4, hallD, 0, 'building', baseY, baseY + hallH + 1.0);
+      registerBoxCollider(bcx + hallW * 0.5, bcz + hallZ, 1.4, hallD, 0, 'building', baseY, baseY + hallH + 1.0);
       addSidewalkTree(bcx - 22, bcz + 18, baseY, 0.9);
       addSidewalkTree(bcx + 22, bcz + 18, baseY, 0.9);
       continue;
@@ -857,7 +868,7 @@ export function buildIslandArchitecture(
 
         const worldIx = isNorth ? bcx - ix : bcx + ix;
         const worldIz = isNorth ? bcz - 4 : bcz + 4;
-        registerBoxCollider(worldIx, worldIz, 2.4, 7.8, 0, 'container');
+        registerBoxCollider(worldIx, worldIz, 2.4, 7.8, 0, 'container', baseY, baseY + canY + 0.6);
       }
 
       // Small convenience shop at the back edge of the block
@@ -870,7 +881,7 @@ export function buildIslandArchitecture(
       const shopRoof = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(23.2, 0.55, 10.6)), canopyAccent);
       shopRoof.position.set(0, 4.8, shopZ);
       stGroup.add(shopBody, shopWin, shopRoof);
-      registerBoxCollider(bcx, isNorth ? bcz - shopZ : bcz + shopZ, 22.4, 9.8, 0, 'building');
+      registerBoxCollider(bcx, isNorth ? bcz - shopZ : bcz + shopZ, 22.4, 9.8, 0, 'building', baseY, baseY + 5.1);
 
       // Illuminated upright Tankstelle & Price Pylon at corner (1:1 portrait texture aspect!)
       const pylonAccentHex = isNorth ? '#22a38a' : '#2f82d1';
@@ -903,7 +914,7 @@ export function buildIslandArchitecture(
       pylon.position.set(17.5, 3.9, 15.5);
       pylon.castShadow = true;
       stGroup.add(pylon);
-      registerBoxCollider(bcx + (isNorth ? -17.5 : 17.5), bcz + (isNorth ? -15.5 : 15.5), 3.6, 1.1, 0, 'pylon');
+      registerBoxCollider(bcx + (isNorth ? -17.5 : 17.5), bcz + (isNorth ? -15.5 : 15.5), 3.6, 1.1, 0, 'pylon', baseY, baseY + 7.8);
 
       group.add(stGroup);
       continue;
@@ -1066,6 +1077,8 @@ export function buildIslandArchitecture(
       cz: rz,
       radius: ROUNDABOUT_INNER_R,
       kind: 'fountain',
+      baseY: ry,
+      maxY: ry + 3.4,
     });
   }
 
@@ -1101,7 +1114,7 @@ export function buildIslandArchitecture(
       curb.receiveShadow = true;
       curb.castShadow = true;
       group.add(curb);
-      registerBoxCollider(ex, ez, w, d, 0, 'container');
+      registerBoxCollider(ex, ez, w, d, 0, 'container', dy, dy + copingH);
     };
     // West, South & East sea-wall edges keep the car safely on the pier
     addSeaWallEdge(hx - halfW + copingThick * 0.5, hz, copingThick, HARBOR_DECK_D);
@@ -1158,7 +1171,7 @@ export function buildIslandArchitecture(
         wg.add(door);
       }
       group.add(wg);
-      registerBoxCollider(wx, wz, ww + 0.5, wd + 0.5, 0, 'building');
+      registerBoxCollider(wx, wz, ww + 0.5, wd + 0.5, 0, 'building', dy, dy + wh + 3.1);
     };
     addWarehouse(hx - 40, hz - 22, 22, 32, 8.2);
     addWarehouse(hx - 40, hz + 24, 22, 30, 7.6);
@@ -1190,7 +1203,7 @@ export function buildIslandArchitecture(
         cm.receiveShadow = true;
         group.add(cm);
       }
-      registerBoxCollider(cx, cz, 3.0, 10.8, 0, 'container');
+      registerBoxCollider(cx, cz, 3.0, 10.8, 0, 'container', dy, dy + levels * 2.84);
     });
 
     // Harbor delivery lane & loading apron markings
@@ -1242,7 +1255,7 @@ export function buildIslandArchitecture(
           leg.position.set(craneX + dx, dy + 14.5, craneZ + dz);
           leg.castShadow = true;
           group.add(leg);
-          registerBoxCollider(craneX + dx, craneZ + dz, 1.25, 1.25, 0, 'pylon');
+          registerBoxCollider(craneX + dx, craneZ + dz, 1.25, 1.25, 0, 'pylon', dy, dy + 30.2);
         }
       }
       const girder = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(12.2, 1.8, 10.0)), craneMat);
@@ -1541,7 +1554,7 @@ export function buildIslandArchitecture(
         curb.position.set(ex, wdy + wCurbH * 0.5, ez);
         curb.receiveShadow = true;
         group.add(curb);
-        registerBoxCollider(ex, ez, cw, cd, 0, 'container');
+        registerBoxCollider(ex, ez, cw, cd, 0, 'container', wdy, wdy + wCurbH);
       };
       // Coping along West, North (quay), and South water edges; leave East road entrance clear!
       addWestCurb(whx - whW * 0.5 + 0.6, whz, 1.2, whD);
@@ -1566,7 +1579,7 @@ export function buildIslandArchitecture(
       whRoof.position.set(whx - 16, wdy + 7.2, whz + 17);
       whRoof.castShadow = true;
       group.add(whRoof);
-      registerBoxCollider(whx - 16, whz + 17, 20.5, 16.5, 0, 'building');
+      registerBoxCollider(whx - 16, whz + 17, 20.5, 16.5, 0, 'building', wdy, wdy + 9.8);
 
       // Containers stacked neatly beside depot
       const wContGeo = trackGeo(new THREE.BoxGeometry(7.8, 2.6, 2.9));
@@ -1581,7 +1594,7 @@ export function buildIslandArchitecture(
           cm.castShadow = true;
           group.add(cm);
         }
-        registerBoxCollider(cx, cz, 8.0, 3.1, 0, 'container');
+        registerBoxCollider(cx, cz, 8.0, 3.1, 0, 'container', wdy, wdy + levels * 2.65);
       }
 
       // Floodlight masts for West Harbor
@@ -1609,7 +1622,7 @@ export function buildIslandArchitecture(
           leg.position.set(wcX + dx, wdy + 13.5, wcZ + dz);
           leg.castShadow = true;
           group.add(leg);
-          registerBoxCollider(wcX + dx, wcZ + dz, 1.2, 1.2, 0, 'pylon');
+          registerBoxCollider(wcX + dx, wcZ + dz, 1.2, 1.2, 0, 'pylon', wdy, wdy + 28.2);
         }
       }
       const wGirder = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(11.6, 1.7, 9.6)), craneMat);
@@ -2016,7 +2029,7 @@ export function buildIslandArchitecture(
       hangar.add(hSign);
 
       group.add(hangar);
-      registerBoxCollider(hxPos, hzPos, hW + 0.8, hD + 0.8, 0, 'building');
+      registerBoxCollider(hxPos, hzPos, hW + 0.8, hD + 0.8, 0, 'building', ay, ay + hH + 3.3);
     }
 
     // Modern Regional Terminal Building facing airport_road & apron (x = 314, z = -742)
@@ -2049,7 +2062,7 @@ export function buildIslandArchitecture(
       term.add(glassStrip);
 
       group.add(term);
-      registerBoxCollider(txPos, tzPos, tW + 0.8, tD + 0.8, 0, 'building');
+      registerBoxCollider(txPos, tzPos, tW + 0.8, tD + 0.8, 0, 'building', ay, ay + tH + 0.8);
     }
 
     // Airport Control Tower with illuminated glass cab, rotating radar dish & green/white beacon!
@@ -2108,7 +2121,7 @@ export function buildIslandArchitecture(
       airportBeacons.push(aBeacon);
 
       group.add(tw);
-      registerBoxCollider(twX, twZ, 7.2, 7.2, 0, 'building');
+      registerBoxCollider(twX, twZ, 7.2, 7.2, 0, 'building', ay, ay + 25.0);
     }
 
     // Orange striped airport windsock beside runway
@@ -2361,7 +2374,7 @@ export function buildIslandArchitecture(
     }
 
     // Protect the raised viewing balcony edge while keeping the entire circular asphalt plaza free!
-    registerBoxCollider(deckX + 1.6, deckZ, deckW - 2.6, deckD, 0, 'container');
+    registerBoxCollider(deckX + 1.6, deckZ, deckW - 2.6, deckD, 0, 'container', my, deckTopY + 1.1);
 
     // B. Lookout Pavilion placed cleanly to the NORTH-EAST outside the turnaround road (zero overlap!)
     const px = mx + 17.5;
@@ -2414,6 +2427,8 @@ export function buildIslandArchitecture(
       cz: pz,
       radius: 6.6,
       kind: 'kiosk',
+      baseY: py,
+      maxY: py + 8.4,
     });
 
     // C. Low curved perimeter stone bollards around the circular turnaround edge (open gap for incoming mountain road & East viewing deck!)
@@ -2501,7 +2516,7 @@ export function buildIslandArchitecture(
       curb.position.set(cx, pkY + 0.25, cz);
       curb.receiveShadow = true;
       group.add(curb);
-      registerBoxCollider(cx, cz, w, d, 0, 'container');
+      registerBoxCollider(cx, cz, w, d, 0, 'container', pkY, pkY + 0.5);
     };
     addLotCurb(pkX, pkZ - pkD * 0.5 + 0.4, pkW, 0.8);
     addLotCurb(pkX, pkZ + pkD * 0.5 - 0.4, pkW, 0.8);
@@ -2575,6 +2590,7 @@ export function buildIslandArchitecture(
     lh.add(beam);
 
     group.add(lh);
+    // Low plaza retaining collar (cars stay off the terrace) + narrow tall lighthouse tower shaft
     colliders.push({
       minX: lx - 16.0,
       maxX: lx + 16.0,
@@ -2584,6 +2600,20 @@ export function buildIslandArchitecture(
       cz: lz,
       radius: 16.0,
       kind: 'kiosk',
+      baseY: ly - 0.5,
+      maxY: ly + 0.7,
+    });
+    colliders.push({
+      minX: lx - 4.6,
+      maxX: lx + 4.6,
+      minZ: lz - 4.6,
+      maxZ: lz + 4.6,
+      cx: lx,
+      cz: lz,
+      radius: 4.5,
+      kind: 'pylon',
+      baseY: ly,
+      maxY: ly + 28.0,
     });
 
     // Keeper's cottage seated flush right beside the parking lot facing North onto it!

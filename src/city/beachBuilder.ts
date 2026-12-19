@@ -953,6 +953,8 @@ export function buildBeachArea(
     cx: lgAnchor.x,
     cz: lgAnchor.z,
     radius: 2.35,
+    baseY: lgAnchor.y,
+    maxY: lgAnchor.y + 6.2,
   });
 
   // --- 6. Palm Trees along the promenade & sand ---
@@ -994,6 +996,8 @@ export function buildBeachArea(
       cx: pt.x,
       cz: pt.z,
       radius: 0.52,
+      baseY: pt.y,
+      maxY: pt.y + p.h,
     });
   }
 
