@@ -16,6 +16,7 @@ import {
   RoadEdge,
   TrafficNetwork,
 } from './trafficNetwork';
+import { NpcAudioSource } from './audio';
 import { TrafficLane } from './types';
 
 type BlinkerState = 'none' | 'left' | 'right' | 'hazard';
@@ -106,6 +107,16 @@ export interface TrafficSystem {
     carZ: number,
     radius: number
   ) => { hit: boolean; pushX: number; pushZ: number };
+  getAudibleVehicles: (
+    playerX: number,
+    playerY: number,
+    playerZ: number,
+    playerVx: number,
+    playerVz: number,
+    rightX: number,
+    rightZ: number,
+    out: NpcAudioSource[]
+  ) => void;
   dispose: () => void;
 }
 
@@ -270,6 +281,13 @@ export function createTrafficSystem(
 
   const shared = createSharedTrafficAssets(atlas, lightsInitiallyOn);
   const network = buildTrafficNetwork(island);
+  // Precompute reverse highway link map so oncoming checks can walk multiple curved segments ahead!
+  const prevHighwayEdge = new Map<string, RoadEdge>();
+  for (const e of network.edgeList) {
+    if (e.nextHighwayEdgeId) {
+      prevHighwayEdge.set(e.nextHighwayEdgeId, e);
+    }
+  }
   const vehicles: TrafficVehicle[] = [];
   const stallReservedBy = new Array<number>(network.parkingStalls.length).fill(-1);
   let headlightsGlobalOn = lightsInitiallyOn;
@@ -444,7 +462,7 @@ export function createTrafficSystem(
           : archetype === 'coupe' || archetype === 'compact'
             ? randRange(rng, 1.06, 1.18)
             : randRange(rng, 0.94, 1.06),
-      hornCooldown: randRange(rng, 0.5, 2.0),
+      hornCooldown: 0,
       highBeamFlashTimer: 0,
       playerBlockTimer: 0,
       stopHoldTimer: 0,
@@ -547,19 +565,38 @@ export function createTrafficSystem(
     .filter((e) => e.kind === 'highway' && e.length > 80)
     .map((e) => e.id);
 
-  // Place 18 cars across the long coastal highway stretches (both directions)
+  // Place 18 cars across the long coastal highway stretches (both directions), avoiding spawn overlaps!
+  const spawnWithClearance = (edgeId: string, preferredFrac: number) => {
+    const edge = network.edges.get(edgeId);
+    if (!edge) return;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const f = attempt === 0 ? preferredFrac : randRange(rng, 0.1, 0.88);
+      const s = edge.length * f;
+      const occupied = vehicles.some((o) => {
+        if (o.edge.id !== edgeId) return false;
+        const gap = Math.abs(o.s - s);
+        const minSpan = o.kind === 'tractor' ? 24 : 17;
+        return gap < minSpan;
+      });
+      if (!occupied) {
+        spawnOnEdge(edgeId, f);
+        return;
+      }
+    }
+  };
+
   for (let i = 0; i < 18; i++) {
     const eid = highwaySpawnEdges[i % highwaySpawnEdges.length];
-    spawnOnEdge(eid, randRange(rng, 0.12, 0.85));
+    spawnWithClearance(eid, randRange(rng, 0.12, 0.85));
   }
 
-  // Place 12 cars inside the city grid (near signalized intersections & roundabout!)
+  // Place 12 cars inside the city grid (near signalized intersections & roundabout!), avoiding spawn overlaps!
   const citySpawnEdges = network.edgeList
     .filter((e) => e.kind === 'city' && e.length > 26)
     .map((e) => e.id);
   for (let i = 0; i < 12; i++) {
     const eid = citySpawnEdges[Math.floor((i / 12) * citySpawnEdges.length) % citySpawnEdges.length];
-    spawnOnEdge(eid, randRange(rng, 0.15, 0.72));
+    spawnWithClearance(eid, randRange(rng, 0.15, 0.72));
   }
 
   // Place 2 cars circling the central roundabout
@@ -659,13 +696,13 @@ export function createTrafficSystem(
       const dx = ox - v.x;
       const dz = oz - v.z;
       const along = dx * v.fx + dz * v.fz;
-      if (along <= 0.2 || along > 48) return;
+      if (along <= 0.15 || along > 68) return;
       const latDiff = Math.abs(dx * v.rx + dz * v.rz);
-      const laneThresh = v.model.halfWidth + ohWid + 0.55;
+      const laneThresh = v.model.halfWidth + ohWid + 0.65;
       if (latDiff > laneThresh) return;
-      // Ignore oncoming vehicles unless we are actively in the oncoming lane
+      // Ignore oncoming vehicles ONLY when strictly inside our own right lane
       const headingDot = v.fx * ofx + v.fz * ofz;
-      if (headingDot < -0.4 && Math.abs(myLatLane) < 2.2) return;
+      if (headingDot < -0.4 && Math.abs(myLatLane) < 1.35) return;
 
       const gap = along - (v.model.halfLength + ohLen);
       if (gap < bestGap) {
@@ -677,7 +714,7 @@ export function createTrafficSystem(
       }
     };
 
-    // Other NPC vehicles (and tractor trailer!)
+    // Other NPC vehicles (world-space + same-edge curved-road arc check so curves NEVER hide a car ahead!)
     for (const o of vehicles) {
       if (o.id === v.id) continue;
       if (o.parkState === 'parked') continue;
@@ -695,6 +732,27 @@ export function createTrafficSystem(
         o.id,
         isSigStopped
       );
+
+      // Arc-length backup check on same highway/city edge or immediately following highway edge
+      const sameEdgeAhead = o.edge.id === v.edge.id && o.s > v.s;
+      const nextEdgeAhead =
+        v.edge.nextHighwayEdgeId !== undefined && o.edge.id === v.edge.nextHighwayEdgeId;
+      if (
+        (sameEdgeAhead || nextEdgeAhead) &&
+        Math.abs(o.lateralOffset - v.lateralOffset) < v.model.halfWidth + o.model.halfWidth + 0.6
+      ) {
+        const arcAlong = sameEdgeAhead ? o.s - v.s : v.edge.length - v.s + o.s;
+        if (arcAlong > 0.1 && arcAlong < 68) {
+          const arcGap = arcAlong - (v.model.halfLength + o.model.halfLength);
+          if (arcGap < bestGap) {
+            bestGap = arcGap;
+            bestSpeed = o.speed;
+            bestId = o.id;
+            bestHalfLen = o.model.halfLength;
+            bestStoppedSig = isSigStopped;
+          }
+        }
+      }
       if (o.kind === 'tractor' && o.model.lights.trailerGroup) {
         testBox(
           o.trailerX,
@@ -793,6 +851,39 @@ export function createTrafficSystem(
     return true;
   };
 
+  // Walk up to 3 chained preceding opposing edges to detect oncoming cars accurately around curves!
+  const hasOncomingOnOppChain = (v: TrafficVehicle, horizonDist: number): boolean => {
+    if (!v.edge.oppositeEdgeId) return false;
+    const opp = network.edges.get(v.edge.oppositeEdgeId);
+    if (!opp) return false;
+    const myPosOnOpp = Math.max(0, Math.min(opp.length, opp.length - v.s));
+
+    // Walk backward from `opp` (since oncoming cars travel INTO `opp` toward `s = opp.length`)
+    let curEdge: RoadEdge | undefined = opp;
+    let distOffset = myPosOnOpp; // distance along chain from start of `curEdge`
+    for (let hop = 0; hop < 3 && curEdge; hop++) {
+      const eId = curEdge.id;
+      for (const o of vehicles) {
+        if (o.id === v.id || o.id === v.overtakeTargetId || o.parkState === 'parked') continue;
+        if (o.edge.id !== eId) continue;
+        if (hop === 0) {
+          // On same opposing edge: oncoming ahead has `s < myPosOnOpp`
+          const distAhead = myPosOnOpp - o.s;
+          if (distAhead >= -22 && distAhead <= horizonDist) return true;
+        } else {
+          const distAhead = distOffset + (curEdge.length - o.s);
+          if (distAhead >= -20 && distAhead <= horizonDist) return true;
+        }
+      }
+      if (hop > 0) {
+        distOffset += curEdge.length;
+      }
+      if (distOffset > horizonDist) break;
+      curEdge = prevHighwayEdge.get(eId);
+    }
+    return false;
+  };
+
   // Curved-spline + world-space oncoming lane safety check so cars NEVER drive through oncoming traffic on curves!
   const isOvertakeLaneClear = (
     v: TrafficVehicle,
@@ -800,49 +891,34 @@ export function createTrafficSystem(
     playerX: number,
     playerY: number,
     playerZ: number,
-    horizonDist = 160,
-    ignorePlayer = false
+    horizonDist = 180,
+    ignorePlayer = false,
+    allowSelfActive = false
   ): boolean => {
-    // 1. Check actual curved opposing lane along `oppositeEdgeId` + chained preceding highway edge!
-    // Note: an oncoming vehicle travelling toward us approaches along `oppEdge` toward `s = oppEdge.length`
-    // at our current position `(oppS ≈ edge.length - v.s)`.
-    const checkOppChain = (oppEdge: RoadEdge | undefined, myPosOnOpp: number) => {
-      if (!oppEdge) return true;
-      // Incoming traffic toward us sits at `s` SMALLER than `myPosOnOpp` (heading toward larger `s` = toward us!)
-      const minS = myPosOnOpp - horizonDist;
-      const maxS = myPosOnOpp + 22; // include cars that just passed or are beside us
+    // 1. Check actual curved opposing lane along `oppositeEdgeId` + up to 2 preceding opposing edges!
+    if (leftLatOffset < -0.5 && hasOncomingOnOppChain(v, horizonDist)) {
+      return false;
+    }
+
+    // 2. STRICT SINGLE-OVERTAKER LOCK: forbid tandem overtaking by a 2nd fast car behind an overtaker!
+    if (!allowSelfActive) {
       for (const o of vehicles) {
-        if (o.id === v.id || o.id === v.overtakeTargetId || o.parkState === 'parked') continue;
-        if (o.edge.id === oppEdge.id) {
-          if (o.s >= minS && o.s <= maxS) return false;
-        } else if (o.edge.nextHighwayEdgeId === oppEdge.id) {
-          // Oncoming car on the previous opposing highway segment approaching oppEdge!
-          const distBeforeOpp = o.edge.length - o.s;
-          const totalDistAhead = myPosOnOpp + distBeforeOpp;
-          if (totalDistAhead >= -20 && totalDistAhead <= horizonDist) return false;
+        if (o.id === v.id || o.parkState === 'parked') continue;
+        if (o.overtakeState === 'none') continue;
+        const sameCorridor =
+          o.edge.id === v.edge.id ||
+          (v.edge.nextHighwayEdgeId !== undefined && o.edge.id === v.edge.nextHighwayEdgeId) ||
+          (o.edge.nextHighwayEdgeId !== undefined && o.edge.nextHighwayEdgeId === v.edge.id);
+        if (sameCorridor) {
+          const dx = o.x - v.x;
+          const dz = o.z - v.z;
+          const along = dx * v.fx + dz * v.fz;
+          if (along > -45 && along < 140) return false;
         }
       }
-      return true;
-    };
-
-    if (v.edge.oppositeEdgeId && leftLatOffset < -0.5) {
-      const opp = network.edges.get(v.edge.oppositeEdgeId);
-      if (opp) {
-        const myPosOnOpp = Math.max(0, Math.min(opp.length, opp.length - v.s));
-        if (!checkOppChain(opp, myPosOnOpp)) return false;
-      }
     }
 
-    // Also check if another car on our SAME highway edge is already overtaking/bypassing in that lane!
-    for (const o of vehicles) {
-      if (o.id === v.id || o.id === v.overtakeTargetId || o.parkState === 'parked') continue;
-      if (o.edge.id === v.edge.id && Math.abs(o.lateralOffset - leftLatOffset) < 2.1) {
-        const ds = o.s - v.s;
-        if (ds > -18 && ds < 60 && Math.abs(o.lateralOffset) > 1.2) return false;
-      }
-    }
-
-    // 2. Also check world-space corridor (catches trailers, turning cars, AND the player car when not bypassing player!)
+    // 3. Also check world-space corridor (catches trailers, turning cars, AND the player car when not bypassing player!)
     const checkWorldOther = (
       ox: number,
       oy: number,
@@ -857,7 +933,7 @@ export function createTrafficSystem(
       const along = dx * v.fx + dz * v.fz;
       if (along < -14 - oHalfLen || along > extraAhead + oHalfLen) return true;
       const lat = dx * v.rx + dz * v.rz;
-      if (Math.abs(lat - leftLatOffset) < v.model.halfWidth + oHalfW + 2.0) {
+      if (Math.abs(lat - leftLatOffset) < v.model.halfWidth + oHalfW + 2.15) {
         return false;
       }
       return true;
@@ -865,25 +941,62 @@ export function createTrafficSystem(
 
     for (const o of vehicles) {
       if (o.id === v.id || o.id === v.overtakeTargetId || o.parkState === 'parked') continue;
-      const ahead = o.fx * v.fx + o.fz * v.fz < -0.2 ? horizonDist : 60;
+      const ahead = o.fx * v.fx + o.fz * v.fz < -0.2 ? horizonDist : 65;
       if (!checkWorldOther(o.x, o.y, o.z, o.model.halfLength, o.model.halfWidth, ahead)) return false;
       if (o.kind === 'tractor' && o.model.lights.trailerGroup) {
         if (!checkWorldOther(o.trailerX, o.trailerY, o.trailerZ, 2.5, 1.3, ahead)) return false;
       }
     }
     // Never overtake into the player on the left/oncoming lane (unless specifically bypassing the stopped player!)
-    if (!ignorePlayer && !checkWorldOther(playerX, playerY, playerZ, 2.8, 1.6, 155)) return false;
+    if (!ignorePlayer && !checkWorldOther(playerX, playerY, playerZ, 2.8, 1.6, 165)) return false;
     return true;
+  };
+
+  // Detect imminent oncoming danger while already out in the left lane (even if curve-projected)!
+  const hasImminentOncomingInPass = (
+    v: TrafficVehicle,
+    playerX: number,
+    playerY: number,
+    playerZ: number,
+    playerVx: number,
+    playerVz: number,
+    horizonDist: number,
+    ignorePlayer: boolean
+  ): boolean => {
+    if (hasOncomingOnOppChain(v, horizonDist)) return true;
+    for (const o of vehicles) {
+      if (o.id === v.id || o.id === v.overtakeTargetId || o.parkState === 'parked') continue;
+      if (Math.abs(v.y - o.y) > 3.2) continue;
+      if (v.fx * o.fx + v.fz * o.fz > -0.25) continue;
+      const dx = o.x - v.x;
+      const dz = o.z - v.z;
+      const along = dx * v.fx + dz * v.fz;
+      const lat = Math.abs(dx * v.rx + dz * v.rz);
+      if (along > -4 && along < horizonDist && lat < v.model.halfWidth + o.model.halfWidth + 2.8) {
+        return true;
+      }
+    }
+    if (!ignorePlayer && Math.abs(v.y - playerY) <= 3.2) {
+      const pSpd = Math.hypot(playerVx, playerVz);
+      if (pSpd > 2.5 && (playerVx * v.fx + playerVz * v.fz) / pSpd < -0.25) {
+        const pdx = playerX - v.x;
+        const pdz = playerZ - v.z;
+        const along = pdx * v.fx + pdz * v.fz;
+        const lat = Math.abs(pdx * v.rx + pdz * v.rz);
+        if (along > -4 && along < horizonDist && lat < v.model.halfWidth + 3.8) return true;
+      }
+    }
+    return false;
   };
 
   const triggerHorn = (
     v: TrafficVehicle,
     style: TrafficHornStyle,
-    cooldown = 5.5
+    cooldown = 4.0
   ) => {
     if (v.hornCooldown > 0) return;
     v.hornCooldown = cooldown;
-    v.highBeamFlashTimer = style === 'double' ? 0.48 : style === 'long' ? 0.56 : 0.32;
+    v.highBeamFlashTimer = style === 'double' ? 0.54 : style === 'long' ? 0.62 : 0.38;
     onHorn?.(v.x, v.y, v.z, style, v.hornPitch);
   };
 
@@ -1426,53 +1539,78 @@ export function createTrafficSystem(
           mustStopAtSign = true;
         }
 
-        // 4. Obstacle / car-following check (tractor queues, red-light queues, EXTRA-polite player awareness!)
+        // 4. Obstacle / car-following check (physics braking curve + anti-overlap floor!)
         const obs = checkObstacleAhead(v, playerX, playerY, playerZ, playerVx, playerVz);
         if (obs.playerBlockingStop) {
           targetSpeed = 0;
           mustStopAtSign = true;
         }
         const safeFollowGap =
-          obs.obsId === -999 ? 6.8 : v.overtakeState === 'none' ? 4.6 : 3.2;
+          obs.obsId === -999
+            ? 7.8
+            : v.overtakeState === 'none'
+              ? 6.2 + v.speed * 0.36
+              : 5.0;
         const passingThisLead =
           (v.overtakeState === 'moving_out' || v.overtakeState === 'passing') &&
           obs.obsId === v.overtakeTargetId &&
           Math.abs(v.lateralOffset) > 1.8;
-        if (!passingThisLead && obs.gap < (obs.obsId === -999 ? 54 : 38)) {
-          const excessGap = obs.gap - safeFollowGap;
-          if (excessGap <= 0) {
+        if (!passingThisLead && obs.gap < 64) {
+          const brakeDist = obs.gap - safeFollowGap;
+          if (brakeDist <= 0) {
             targetSpeed = Math.min(
               targetSpeed,
-              obs.obsId === -999 ? 0 : Math.max(0, obs.obsSpeed * 0.35)
+              obs.obsId === -999 || obs.obsSpeed < 1.2 ? 0 : Math.max(0, obs.obsSpeed * 0.55)
             );
           } else {
-            const matchSpeed = obs.obsSpeed + excessGap * (obs.obsId === -999 ? 0.58 : 0.72);
-            targetSpeed = Math.min(targetSpeed, Math.max(0, matchSpeed));
+            const safeApproach = Math.sqrt(
+              Math.max(0, obs.obsSpeed * obs.obsSpeed + 2 * 7.6 * brakeDist)
+            );
+            targetSpeed = Math.min(targetSpeed, safeApproach);
           }
         }
 
-        // 4b. Track if the player is parked/stopped right in the middle of our driving lane!
+        // 4b. Track if the player is parked/stopped right in the middle of our driving lane (front car OR queued car behind!)
         const pSpeedNow = Math.hypot(playerVx, playerVz);
         const roadPtNow = sampleEdgeAt(v.edge, v.s);
+        const pdxNow = playerX - v.x;
+        const pdzNow = playerZ - v.z;
+        const pAlongNow = pdxNow * v.fx + pdzNow * v.fz;
         const playerRoadLatNow =
           (playerX - roadPtNow.x) * roadPtNow.rx + (playerZ - roadPtNow.z) * roadPtNow.rz;
-        const playerIsStoppedAheadInLane =
+        const playerBlockingDirectLane =
           Math.abs(v.y - playerY) <= 3.0 &&
-          pSpeedNow < 2.2 &&
+          pSpeedNow < 2.6 &&
           !mustStopAtSignal &&
           !mustStopAtSign &&
-          obs.obsId === -999 &&
-          obs.gap < 19.5 &&
-          Math.abs(playerRoadLatNow) < v.model.halfWidth + 1.85;
+          pAlongNow > 0 &&
+          pAlongNow < 42 &&
+          Math.abs(playerRoadLatNow) < v.model.halfWidth + 2.55;
+        const playerIsStoppedAheadInLane =
+          playerBlockingDirectLane && obs.obsId === -999 && obs.gap < 24;
+        const queuedBehindPlayerBlock =
+          playerBlockingDirectLane &&
+          !playerIsStoppedAheadInLane &&
+          v.speed < 2.4 &&
+          obs.obsId > 0;
 
-        if (playerIsStoppedAheadInLane && v.overtakeState === 'none') {
+        if ((playerIsStoppedAheadInLane || queuedBehindPlayerBlock) && v.overtakeState === 'none') {
           v.playerBlockTimer += dt;
-          // Politely honk + flash high beams if the player stays stopped in the middle of the lane!
-          if (v.playerBlockTimer > 1.35 && v.hornCooldown <= 0) {
-            triggerHorn(v, v.playerBlockTimer > 4.5 ? 'double' : 'short', randRange(rng, 5.2, 8.2));
+          const firstHonkDelay = playerIsStoppedAheadInLane ? 0.65 : 1.45;
+          if (v.playerBlockTimer > firstHonkDelay && v.hornCooldown <= 0) {
+            const style: TrafficHornStyle =
+              v.playerBlockTimer > 6.0
+                ? 'long'
+                : v.playerBlockTimer > 2.6
+                  ? 'double'
+                  : 'short';
+            const nextCd = playerIsStoppedAheadInLane
+              ? randRange(rng, 2.4, 4.0)
+              : randRange(rng, 3.2, 5.2);
+            triggerHorn(v, style, nextCd);
           }
         } else {
-          v.playerBlockTimer = Math.max(0, v.playerBlockTimer - dt * 1.8);
+          v.playerBlockTimer = Math.max(0, v.playerBlockTimer - dt * 1.6);
         }
 
         // 5. Smart Arcing Overtaking & Bypassing-Around-Player state machine
@@ -1512,7 +1650,8 @@ export function createTrafficSystem(
                 playerY,
                 playerZ,
                 v.edge.canOvertake ? 135 : 85,
-                true
+                true,
+                false
               )
             ) {
               v.overtakeState = 'announcing';
@@ -1535,11 +1674,11 @@ export function createTrafficSystem(
                 !mustStopAtSignal &&
                 !mustStopAtSign &&
                 !obs.playerBlockingStop &&
-                obs.gap < 24 &&
-                remainingOnEdge > 82 &&
+                obs.gap < 28 &&
+                remainingOnEdge > 90 &&
                 v.overtakeCooldown <= 0 &&
-                isRoadStraightEnoughForOvertake(v, 118) &&
-                isOvertakeLaneClear(v, leftTargetLat, playerX, playerY, playerZ, 165, false)
+                isRoadStraightEnoughForOvertake(v, 130) &&
+                isOvertakeLaneClear(v, leftTargetLat, playerX, playerY, playerZ, 185, false, false)
               ) {
                 v.overtakeState = 'announcing';
                 v.overtakeTargetId = lead.id;
@@ -1563,19 +1702,20 @@ export function createTrafficSystem(
                   playerY,
                   playerZ,
                   v.edge.canOvertake ? 125 : 75,
+                  true,
                   true
                 )
-              : remainingOnEdge < 62 ||
+              : remainingOnEdge < 66 ||
                 mustStopAtSignal ||
                 mustStopAtSign ||
-                !isRoadStraightEnoughForOvertake(v, 100) ||
-                !isOvertakeLaneClear(v, targetLat, playerX, playerY, playerZ, 160, false);
+                !isRoadStraightEnoughForOvertake(v, 110) ||
+                !isOvertakeLaneClear(v, targetLat, playerX, playerY, playerZ, 175, false, true);
 
             if (abort) {
               v.overtakeState = 'none';
               v.overtakeTargetId = -1;
               v.overtakeTargetIsPlayer = false;
-              v.overtakeCooldown = 1.6;
+              v.overtakeCooldown = 1.8;
             } else if (v.overtakeTimer <= 0) {
               v.overtakeState = 'moving_out';
               v.overtakePhase = 0;
@@ -1583,23 +1723,25 @@ export function createTrafficSystem(
             }
           } else if (v.overtakeState === 'moving_out') {
             const targetLat = v.overtakeLatTarget;
-            // Abort early if oncoming traffic suddenly appears before committing!
-            if (
-              v.overtakePhase < 0.45 &&
-              !isOvertakeLaneClear(
-                v,
-                targetLat,
-                playerX,
-                playerY,
-                playerZ,
-                v.overtakeTargetIsPlayer && !v.edge.canOvertake ? 65 : 120,
-                v.overtakeTargetIsPlayer
-              )
-            ) {
+            const oncomingNow = hasImminentOncomingInPass(
+              v,
+              playerX,
+              playerY,
+              playerZ,
+              playerVx,
+              playerVz,
+              v.overtakeTargetIsPlayer && !v.edge.canOvertake ? 70 : 145,
+              v.overtakeTargetIsPlayer
+            );
+            // Abort immediately at ANY phase of moving_out if oncoming traffic appears ahead!
+            if (oncomingNow) {
               v.overtakeState = 'moving_in';
               v.overtakePhase = 0;
               v.overtakeLatStart = v.lateralOffset;
               v.overtakeLatTarget = 0;
+              const targetObj = vehicles.find((o) => o.id === v.overtakeTargetId);
+              if (targetObj) targetSpeed = Math.min(targetSpeed, Math.max(0, targetObj.speed - 2.0));
+              triggerHorn(v, 'long', 4.5);
             } else {
               // Smooth S-curve arc out into the bypass/left lane
               const outDur = v.overtakeTargetIsPlayer ? 1.25 : 1.45;
@@ -1636,8 +1778,19 @@ export function createTrafficSystem(
           } else if (v.overtakeState === 'passing') {
             const targetLat = v.overtakeLatTarget;
             v.lateralOffset = THREE.MathUtils.damp(v.lateralOffset, targetLat, 4.5, dt);
+            const oncomingNow = hasImminentOncomingInPass(
+              v,
+              playerX,
+              playerY,
+              playerZ,
+              playerVx,
+              playerVz,
+              v.overtakeTargetIsPlayer && !v.edge.canOvertake ? 62 : 112,
+              v.overtakeTargetIsPlayer
+            );
 
             let passed = false;
+            let abortForOncoming = false;
             if (v.overtakeTargetIsPlayer) {
               const passSpeed = v.edge.canOvertake ? 17.5 : 9.8;
               targetSpeed = Math.max(targetSpeed, passSpeed);
@@ -1647,6 +1800,9 @@ export function createTrafficSystem(
                 passed = true;
               } else if (pSpeedNow > 7.5 && alongToPlayer > 3.5) {
                 passed = true; // player drove away, gently return to lane
+              } else if (oncomingNow && alongToPlayer > 1.5) {
+                abortForOncoming = true;
+                targetSpeed = 0;
               }
             } else {
               const targetObj = vehicles.find((o) => o.id === v.overtakeTargetId);
@@ -1662,10 +1818,19 @@ export function createTrafficSystem(
                   targetObj.kind === 'tractor'
                     ? 13.0 // clear both tractor AND hay-bale trailer before merging back!
                     : targetObj.model.halfLength + v.model.halfLength + 6.5;
-                if (alongToLead < -clearRear) passed = true;
+                if (alongToLead < -clearRear) {
+                  passed = true;
+                } else if (oncomingNow) {
+                  // Tuck back behind the slow vehicle instead of driving through oncoming traffic!
+                  abortForOncoming = true;
+                  if (alongToLead > -1.5) {
+                    targetSpeed = Math.min(targetSpeed, Math.max(0, targetObj.speed - 3.0));
+                  }
+                  triggerHorn(v, 'long', 4.5);
+                }
               }
             }
-            if (passed) {
+            if (passed || abortForOncoming) {
               v.overtakeState = 'moving_in';
               v.overtakePhase = 0;
               v.overtakeLatStart = v.lateralOffset;
@@ -1727,17 +1892,25 @@ export function createTrafficSystem(
           v.blinker = 'none';
         }
 
-        // 7. Smooth acceleration / braking kinematics
+        // 7. Smooth acceleration / braking kinematics + hard anti-overlap safety floor!
         const prevSpeed = v.speed;
         if (targetSpeed < v.speed) {
           const decel =
-            obs.playerBlockingStop || mustStopAtSignal || mustStopAtSign || obs.gap < 6.5
-              ? 13.5
-              : 6.4;
+            obs.playerBlockingStop || mustStopAtSignal || mustStopAtSign || obs.gap < 10.5
+              ? 16.5
+              : 7.4;
           v.speed = Math.max(targetSpeed, v.speed - decel * dt);
         } else {
           const accel = isTractor ? 2.4 : v.archetype === 'coupe' ? 8.2 : 5.6;
           v.speed = Math.min(targetSpeed, v.speed + accel * dt);
+        }
+        // Hard anti-overlap clamp: never coast or clip inside another vehicle ahead!
+        if (!passingThisLead && obs.gap <= 3.6) {
+          if (obs.obsSpeed < 1.0) {
+            v.speed = 0;
+          } else {
+            v.speed = Math.min(v.speed, obs.obsSpeed * 0.9);
+          }
         }
         v.braking = targetSpeed < prevSpeed - 0.8 || v.speed < 0.6;
 
@@ -1910,6 +2083,53 @@ export function createTrafficSystem(
         }
       }
       return { hit: false, pushX: 0, pushZ: 0 };
+    },
+
+    getAudibleVehicles: (
+      playerX: number,
+      playerY: number,
+      playerZ: number,
+      playerVx: number,
+      playerVz: number,
+      rightX: number,
+      rightZ: number,
+      out: NpcAudioSource[]
+    ) => {
+      out.length = 0;
+      const maxDist = 68;
+      for (let i = 0; i < vehicles.length; i++) {
+        const v = vehicles[i];
+        if (v.parkState === 'parked') continue;
+        if (Math.abs(v.y - playerY) > 18) continue;
+        const dx = v.x - playerX;
+        const dz = v.z - playerZ;
+        const dist = Math.hypot(dx, dz);
+        if (dist > maxDist || dist < 0.01) continue;
+
+        const pan = Math.max(-0.9, Math.min(0.9, (dx * rightX + dz * rightZ) / Math.max(6, dist)));
+        // Line-of-sight unit vector from player to NPC
+        const ux = dx / dist;
+        const uz = dz / dist;
+        const npcVx = v.fx * v.speed;
+        const npcVz = v.fz * v.speed;
+        // Positive closingSpeed = distance shrinking (pitch up), negative = receding (pitch down)
+        const closingSpeed = (playerVx - npcVx) * ux + (playerVz - npcVz) * uz;
+
+        out.push({
+          id: v.id,
+          kind: v.kind,
+          archetype: v.archetype,
+          dist,
+          pan,
+          speed: v.speed,
+          closingSpeed,
+          idling: v.speed < 0.8,
+        });
+      }
+      if (out.length > 1) {
+        out.sort((a, b) => a.dist - b.dist);
+        if (out.length > 4) out.length = 4;
+      }
     },
 
     dispose: () => {

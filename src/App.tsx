@@ -9,6 +9,7 @@ import {
   ChevronUp,
   Lightbulb,
   LightbulbOff,
+  Music,
   RotateCcw,
   SlidersHorizontal,
   Smartphone,
@@ -120,7 +121,8 @@ export default function App() {
   const [cameraMode, setCameraMode] = useState<CameraMode>('chase');
   const [carColorId, setCarColorId] = useState<string>(CAR_COLORS[0].id);
   const [headlightsOn, setHeadlightsOn] = useState<boolean>(true);
-  const [audioMuted, setAudioMuted] = useState<boolean>(true);
+  const [audioMuted, setAudioMuted] = useState<boolean>(false);
+  const [musicEnabled, setMusicEnabled] = useState<boolean>(true);
   const [showTouch, setShowTouch] = useState<boolean>(() => detectInitialTouch());
   const [hudHidden, setHudHidden] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -206,6 +208,14 @@ export default function App() {
     });
   }, []);
 
+  const handleToggleMusic = useCallback(() => {
+    setMusicEnabled((prev) => {
+      const next = !prev;
+      engineRef.current?.setMusicEnabled(next);
+      return next;
+    });
+  }, []);
+
   const handleResetPosition = useCallback(() => {
     engineRef.current?.resetPosition();
   }, []);
@@ -214,7 +224,7 @@ export default function App() {
     engineRef.current?.setTouchControl(key, active);
   }, []);
 
-  // App-level convenience shortcuts (L, C, R, H)
+  // App-level convenience shortcuts (L, C, R, H, M)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -232,6 +242,12 @@ export default function App() {
         engineRef.current?.resetPosition();
       } else if (e.code === 'KeyH') {
         setHudHidden((prev) => !prev);
+      } else if (e.code === 'KeyM') {
+        setMusicEnabled((prev) => {
+          const next = !prev;
+          engineRef.current?.setMusicEnabled(next);
+          return next;
+        });
       }
     };
     window.addEventListener('keydown', onKey);
@@ -572,7 +588,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleToggleAudio}
-                  title={audioMuted ? 'Motorensound einschalten' : 'Ton ausschalten'}
+                  title={audioMuted ? 'Ton einschalten' : 'Ton ausschalten'}
                   aria-label={audioMuted ? 'Ton einschalten' : 'Ton ausschalten'}
                   className={`flex h-9 w-9 items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
                     !audioMuted
@@ -585,6 +601,20 @@ export default function App() {
                   ) : (
                     <Volume2 className="h-4 w-4" />
                   )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleMusic}
+                  title={musicEnabled ? 'Musik ausschalten (M)' : 'Musik einschalten (M)'}
+                  aria-label={musicEnabled ? 'Musik ausschalten' : 'Musik einschalten'}
+                  className={`flex h-9 w-9 items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                    musicEnabled && !audioMuted
+                      ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                      : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white'
+                  }`}
+                >
+                  <Music className="h-4 w-4" />
                 </button>
 
                 <button
@@ -607,6 +637,10 @@ export default function App() {
                 <span>Leertaste: Drift</span>
                 <span aria-hidden="true">·</span>
                 <span>Shift: Boost</span>
+                <span aria-hidden="true">·</span>
+                <span>E: Hupe</span>
+                <span aria-hidden="true">·</span>
+                <span>M: Musik</span>
                 <span aria-hidden="true">·</span>
                 <span>C: Kamera</span>
                 <span aria-hidden="true">·</span>

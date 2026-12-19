@@ -4,9 +4,15 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { EngineAudio } from './audio';
+import { EngineAudio, NpcAudioSource, SpatialAudioEnvironment } from './audio';
 import { createPlayerCar, PlayerCar } from './carBuilder';
 import { GeneratedWorld, generateIslandWorld } from './cityGenerator';
+import {
+  HARBOR_PIER_CENTER,
+  LIGHTHOUSE_POS,
+  ROUNDABOUT_CENTER,
+  VILLAGE_CENTER_X,
+} from './islandTerrain';
 import { createSkySystem, SkySystem } from './lighting';
 import { createCityTextureAtlas, CityTextureAtlas } from './textures';
 import { createTrafficSystem, TrafficSystem } from './traffic';
@@ -86,6 +92,15 @@ export class CityDriveEngine {
   private traffic: TrafficSystem;
   private car: PlayerCar;
   private audio: EngineAudio;
+  private audibleNpcs: NpcAudioSource[] = [];
+  private spatialEnv: SpatialAudioEnvironment = {
+    oceanProximity: 0,
+    cityProximity: 1,
+    fountainProximity: 0,
+    harborDistance: 200,
+    harborPan: 0,
+    elevation: 4,
+  };
 
   // Current vehicle state
   private mood: LightingMood;
@@ -133,6 +148,7 @@ export class CityDriveEngine {
   private onContextLostBound: (e: Event) => void;
   private onContextRestoredBound: () => void;
   private onWindowBlurBound: () => void;
+  private onFirstGestureBound: () => void;
 
   constructor(
     container: HTMLElement,
@@ -228,10 +244,15 @@ export class CityDriveEngine {
       this.mood.autoHeadlights,
       this.world.island,
       (hx, _hy, hz, style, pitch) => {
-        const dist = Math.hypot(hx - this.carX, hz - this.carZ);
+        const dx = hx - this.carX;
+        const dz = hz - this.carZ;
+        const dist = Math.hypot(dx, dz);
         if (dist > 95) return;
         const att = 1 - dist / 95;
-        this.audio.playHorn(style, att * att, pitch);
+        const rx = Math.cos(this.carHeading);
+        const rz = -Math.sin(this.carHeading);
+        const pan = (dx * rx + dz * rz) / Math.max(8, dist);
+        this.audio.playHorn(style, att * att, pitch, pan);
       }
     );
     this.scene.add(this.traffic.group);
@@ -257,6 +278,8 @@ export class CityDriveEngine {
     }
 
     this.audio = new EngineAudio();
+    this.audio.setMood(this.mood.id);
+    this.audio.unlock();
 
     this.updateSunPosition();
     if (!this.isSoftwareGl) {
@@ -284,11 +307,16 @@ export class CityDriveEngine {
         boost: false,
       };
     };
+    this.onFirstGestureBound = () => {
+      this.audio.unlock();
+    };
 
     window.addEventListener('keydown', this.onKeyDownBound);
     window.addEventListener('keyup', this.onKeyUpBound);
     window.addEventListener('resize', this.onResizeBound);
     window.addEventListener('blur', this.onWindowBlurBound);
+    window.addEventListener('pointerdown', this.onFirstGestureBound, { passive: true });
+    window.addEventListener('touchstart', this.onFirstGestureBound, { passive: true });
     this.renderer.domElement.addEventListener('webglcontextlost', this.onContextLostBound);
     this.renderer.domElement.addEventListener('webglcontextrestored', this.onContextRestoredBound);
 
@@ -368,6 +396,7 @@ export class CityDriveEngine {
     this.headlightsOn = next.autoHeadlights;
     this.car.setHeadlights(this.headlightsOn);
     this.traffic.setLightsIntensity(this.headlightsOn);
+    this.audio.setMood(next.id);
     this.callbacks.onHeadlightsChange(this.headlightsOn);
     this.updateSunPosition();
   }
@@ -389,6 +418,15 @@ export class CityDriveEngine {
 
   public setAudioMuted(muted: boolean) {
     this.audio.setMuted(muted);
+  }
+
+  public setMusicEnabled(enabled: boolean) {
+    this.audio.setMusicEnabled(enabled);
+  }
+
+  public playPlayerHorn() {
+    this.audio.unlock();
+    this.audio.playHorn('short', 0.85, 1.0, 0);
   }
 
   public resetPosition() {
@@ -421,6 +459,7 @@ export class CityDriveEngine {
     if (code === 'KeyD' || code === 'ArrowRight') this.keys.right = true;
     if (code === 'Space') this.keys.brake = true;
     if (code === 'ShiftLeft' || code === 'ShiftRight') this.keys.boost = true;
+    if (code === 'KeyE' && !e.repeat) this.playPlayerHorn();
   }
 
   private handleKeyUp(e: KeyboardEvent) {
@@ -697,7 +736,75 @@ export class CityDriveEngine {
     const speedAbs = Math.hypot(this.carVx, this.carVz);
     const displaySpeedMs = speedAbs / WORLD_SPEED_FACTOR;
     const isDrifting = handbrake && displaySpeedMs > 6;
-    this.audio.update(displaySpeedMs, isDrifting, boosting);
+    const throttleActive = fwdInput > 0 && !handbrake;
+
+    // Sample spatial audio environment (coast/ocean, downtown city, fountain, harbor ship direction)
+    const rawLand = this.world.island.rawLandHeightAt;
+    let waterHits = 0;
+    const probeR = 62;
+    if (rawLand(this.carX + probeR, this.carZ) < 1.2) waterHits++;
+    if (rawLand(this.carX - probeR, this.carZ) < 1.2) waterHits++;
+    if (rawLand(this.carX, this.carZ + probeR) < 1.2) waterHits++;
+    if (rawLand(this.carX, this.carZ - probeR) < 1.2) waterHits++;
+    if (rawLand(this.carX, this.carZ) < 1.5) waterHits += 2;
+
+    const harborDx = HARBOR_PIER_CENTER.x + 8 - this.carX;
+    const harborDz = HARBOR_PIER_CENTER.z + 55 - this.carZ;
+    const harborDist = Math.hypot(harborDx, harborDz);
+    const bayDist = Math.hypot(418 - this.carX, -15 - this.carZ);
+    const lhDist = Math.hypot(LIGHTHOUSE_POS.x - this.carX, LIGHTHOUSE_POS.z - this.carZ);
+
+    let oceanProx = Math.min(1, waterHits / 3.5);
+    if (finalSurf.isBridge) oceanProx = Math.max(oceanProx, 0.92);
+    if (harborDist < 150) oceanProx = Math.max(oceanProx, 1 - harborDist / 150);
+    if (lhDist < 150) oceanProx = Math.max(oceanProx, 1 - lhDist / 150);
+    if (this.carY > 22) {
+      oceanProx *= Math.max(0.15, 1 - (this.carY - 22) / 24);
+    }
+
+    const cityDx = Math.max(0, Math.abs(this.carX + 9) - 158);
+    const cityDz = Math.max(0, Math.abs(this.carZ + 1) - 166);
+    const cityDist = Math.hypot(cityDx, cityDz);
+    const downtownProx = Math.max(0, 1 - cityDist / 105);
+    const villageDist = Math.hypot(this.carX - VILLAGE_CENTER_X, this.carZ);
+    const villageProx = Math.max(0, 1 - villageDist / 115) * 0.35;
+
+    const rbDist = Math.hypot(this.carX - ROUNDABOUT_CENTER.x, this.carZ - ROUNDABOUT_CENTER.z);
+    const fountainProx = Math.max(0, 1 - Math.max(0, rbDist - 12) / 48);
+
+    // Pick closest maritime horn origin (harbor freighter vs bay shipping channel)
+    const shipDx = harborDist <= bayDist ? harborDx : 418 - this.carX;
+    const shipDz = harborDist <= bayDist ? harborDz : -15 - this.carZ;
+    const shipDist = Math.min(harborDist, bayDist);
+    const shipPan = (shipDx * nrx + shipDz * nrz) / Math.max(25, shipDist);
+
+    this.spatialEnv.oceanProximity = oceanProx;
+    this.spatialEnv.cityProximity = Math.max(downtownProx, villageProx);
+    this.spatialEnv.fountainProximity = fountainProx;
+    this.spatialEnv.harborDistance = shipDist;
+    this.spatialEnv.harborPan = shipPan;
+    this.spatialEnv.elevation = this.carY;
+
+    this.traffic.getAudibleVehicles(
+      this.carX,
+      this.carY,
+      this.carZ,
+      this.carVx,
+      this.carVz,
+      nrx,
+      nrz,
+      this.audibleNpcs
+    );
+
+    this.audio.update(
+      dt,
+      displaySpeedMs,
+      isDrifting,
+      boosting,
+      throttleActive,
+      this.spatialEnv,
+      this.audibleNpcs
+    );
 
     // Push throttled HUD updates (displayed km/h intentionally stays calibrated to original scale!)
     const now = performance.now();
@@ -842,6 +949,8 @@ export class CityDriveEngine {
     window.removeEventListener('keyup', this.onKeyUpBound);
     window.removeEventListener('resize', this.onResizeBound);
     window.removeEventListener('blur', this.onWindowBlurBound);
+    window.removeEventListener('pointerdown', this.onFirstGestureBound);
+    window.removeEventListener('touchstart', this.onFirstGestureBound);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLostBound);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.onContextRestoredBound);
 
