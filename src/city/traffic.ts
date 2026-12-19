@@ -117,6 +117,7 @@ export interface TrafficSystem {
     rightZ: number,
     out: NpcAudioSource[]
   ) => void;
+  getMapDots: () => Array<{ x: number; z: number }>;
   dispose: () => void;
 }
 
@@ -2130,6 +2131,15 @@ export function createTrafficSystem(
         out.sort((a, b) => a.dist - b.dist);
         if (out.length > 4) out.length = 4;
       }
+    },
+
+    getMapDots: () => {
+      const dots: Array<{ x: number; z: number }> = [];
+      for (let i = 0; i < vehicles.length; i++) {
+        const v = vehicles[i];
+        dots.push({ x: Math.round(v.x), z: Math.round(v.z) });
+      }
+      return dots;
     },
 
     dispose: () => {

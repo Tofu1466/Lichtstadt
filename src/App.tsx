@@ -7,8 +7,11 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Compass,
+  Keyboard,
   Lightbulb,
   LightbulbOff,
+  Map as MapIcon,
   Music,
   RotateCcw,
   SlidersHorizontal,
@@ -19,6 +22,13 @@ import {
 } from 'lucide-react';
 import { CityDriveEngine, ControlState } from './city/engine';
 import {
+  formatKeyCode,
+  KeybindMap,
+  loadKeybinds,
+  matchesKeybind,
+  saveKeybinds,
+} from './city/keybinds';
+import {
   CAR_COLORS,
   CameraMode,
   HudSnapshot,
@@ -26,7 +36,10 @@ import {
   LightingMoodId,
   MiniMapData,
 } from './city/types';
+import { FullMapModal } from './components/FullMapModal';
+import { KeybindsModal } from './components/KeybindsModal';
 import { MiniMap } from './components/MiniMap';
+import { SpeedometerGauge } from './components/SpeedometerGauge';
 
 const CAMERA_OPTIONS: Array<{ id: CameraMode; label: string }> = [
   { id: 'chase', label: 'Verfolgung' },
@@ -130,16 +143,29 @@ export default function App() {
   });
   const [contextLost, setContextLost] = useState<boolean>(false);
   const [miniMapData, setMiniMapData] = useState<MiniMapData | null>(null);
+  const [mapOpen, setMapOpen] = useState<boolean>(false);
+  const [keybindsOpen, setKeybindsOpen] = useState<boolean>(false);
+  const [keybinds, setKeybinds] = useState<KeybindMap>(() => loadKeybinds());
+  const [waterToastVisible, setWaterToastVisible] = useState<boolean>(false);
+  const lastWaterSeqRef = useRef<number>(0);
+  const waterToastTimerRef = useRef<number | null>(null);
+
   const [hud, setHud] = useState<HudSnapshot>({
     speedKmh: 0,
     gear: 'N',
+    rpm: 850,
+    rpmNorm: 0.105,
     headingRad: 0,
     carX: -20,
     carZ: 128,
     elevation: 4,
     boosting: false,
     drifting: false,
+    offroad: false,
+    airborne: false,
     headlightsOn: true,
+    camOffsetActive: false,
+    waterResetSeq: 0,
   });
 
   const initialMoodRef = useRef(moodId);
@@ -174,12 +200,41 @@ export default function App() {
       }
     );
     engineRef.current = engine;
+    engine.setKeybinds(keybinds);
 
     return () => {
+      if (waterToastTimerRef.current !== null) {
+        window.clearTimeout(waterToastTimerRef.current);
+      }
       engine.dispose();
       engineRef.current = null;
     };
   }, []);
+
+  // Sync keybinds to engine & localStorage
+  useEffect(() => {
+    saveKeybinds(keybinds);
+    engineRef.current?.setKeybinds(keybinds);
+  }, [keybinds]);
+
+  // Suspend driving inputs while keybinds modal is open (allow driving with map? no, safer to pause while editing keybinds)
+  useEffect(() => {
+    engineRef.current?.setControlsSuspended(keybindsOpen);
+  }, [keybindsOpen]);
+
+  // Trigger brief German toast whenever the car gets recovered from water
+  useEffect(() => {
+    if (hud.waterResetSeq > lastWaterSeqRef.current) {
+      lastWaterSeqRef.current = hud.waterResetSeq;
+      setWaterToastVisible(true);
+      if (waterToastTimerRef.current !== null) {
+        window.clearTimeout(waterToastTimerRef.current);
+      }
+      waterToastTimerRef.current = window.setTimeout(() => {
+        setWaterToastVisible(false);
+      }, 2800);
+    }
+  }, [hud.waterResetSeq]);
 
   const handleMoodChange = useCallback((nextId: LightingMoodId) => {
     setMoodId(nextId);
@@ -224,25 +279,40 @@ export default function App() {
     engineRef.current?.setTouchControl(key, active);
   }, []);
 
-  // App-level convenience shortcuts (L, C, R, H, M)
+  const handleResetCamera = useCallback(() => {
+    engineRef.current?.resetCameraOffset();
+  }, []);
+
+  // App-level customizable shortcuts (map, camera, lights, reset, hud, music)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (keybindsOpen) return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.repeat) return;
-      if (e.code === 'KeyL') {
+
+      if (mapOpen && e.code === 'Escape') {
+        e.preventDefault();
+        setMapOpen(false);
+        return;
+      }
+
+      if (matchesKeybind(e.code, 'map', keybinds)) {
+        e.preventDefault();
+        setMapOpen((prev) => !prev);
+      } else if (matchesKeybind(e.code, 'headlights', keybinds)) {
         engineRef.current?.toggleHeadlights();
-      } else if (e.code === 'KeyC') {
+      } else if (matchesKeybind(e.code, 'camera', keybinds)) {
         setCameraMode((prev) => {
           const idx = CAMERA_OPTIONS.findIndex((o) => o.id === prev);
           const next = CAMERA_OPTIONS[(idx + 1) % CAMERA_OPTIONS.length].id;
           engineRef.current?.setCameraMode(next);
           return next;
         });
-      } else if (e.code === 'KeyR') {
+      } else if (matchesKeybind(e.code, 'reset', keybinds)) {
         engineRef.current?.resetPosition();
-      } else if (e.code === 'KeyH') {
+      } else if (matchesKeybind(e.code, 'toggleHud', keybinds)) {
         setHudHidden((prev) => !prev);
-      } else if (e.code === 'KeyM') {
+      } else if (matchesKeybind(e.code, 'music', keybinds)) {
         setMusicEnabled((prev) => {
           const next = !prev;
           engineRef.current?.setMusicEnabled(next);
@@ -252,7 +322,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [keybinds, keybindsOpen, mapOpen]);
 
   const activeMood = LIGHTING_MOODS.find((m) => m.id === moodId) ?? LIGHTING_MOODS[0];
 
@@ -279,34 +349,77 @@ export default function App() {
         </p>
       </header>
 
-      {/* Compact live speed & minimap readout when dock is collapsed */}
-      {hudHidden && (
-        <div className="pointer-events-none fixed right-4 top-4 z-20 flex items-center gap-2.5 sm:right-5 sm:top-5">
-          <div className="hud-surface-subtle flex items-center gap-2.5 rounded-xl px-3 py-1.5">
-            <div className="flex flex-col items-end">
-              <div className="flex items-baseline gap-1">
-                <span
-                  className={`font-display text-xl leading-none font-bold tabular-nums ${
-                    hud.boosting ? 'text-sky-300' : 'text-white'
-                  }`}
-                >
-                  {hud.speedKmh}
-                </span>
-                <span className="text-[10px] font-medium text-slate-400">km/h</span>
-              </div>
-              <span className="font-mono-tech text-[10px] text-slate-300">
-                Gang {hud.gear}
-                {hud.drifting ? ' · Drift' : ''}
-              </span>
-            </div>
-            <div className="hidden sm:block">
-              <MiniMap
-                data={miniMapData}
-                carX={hud.carX}
-                carZ={hud.carZ}
-                headingRad={hud.headingRad}
-              />
-            </div>
+      {/* Always-accessible top-right instrument cluster: Tacho + RPM + Tappable MiniMap */}
+      <div className="fixed right-3 top-3 z-20 flex flex-col items-end gap-2 sm:right-5 sm:top-5">
+        <div className="hud-surface-subtle flex items-center gap-2 rounded-2xl px-2.5 py-1.5 sm:gap-3 sm:px-3 sm:py-2">
+          <div className="hidden sm:block">
+            <SpeedometerGauge
+              speedKmh={hud.speedKmh}
+              gear={hud.gear}
+              rpm={hud.rpm}
+              rpmNorm={hud.rpmNorm}
+              boosting={hud.boosting}
+              drifting={hud.drifting}
+              offroad={hud.offroad}
+              airborne={hud.airborne}
+            />
+          </div>
+          <div className="sm:hidden">
+            <SpeedometerGauge
+              speedKmh={hud.speedKmh}
+              gear={hud.gear}
+              rpm={hud.rpm}
+              rpmNorm={hud.rpmNorm}
+              boosting={hud.boosting}
+              drifting={hud.drifting}
+              offroad={hud.offroad}
+              airborne={hud.airborne}
+              compact
+            />
+          </div>
+          <div className="hidden sm:block">
+            <MiniMap
+              data={miniMapData}
+              carX={hud.carX}
+              carZ={hud.carZ}
+              headingRad={hud.headingRad}
+              trafficDots={hud.trafficDots}
+              onOpen={() => setMapOpen(true)}
+              mapKeyLabel={formatKeyCode(keybinds.map)}
+            />
+          </div>
+        </div>
+
+        {/* Mobile compact map open button + camera center pill */}
+        <div className="flex items-center gap-1.5">
+          {hud.camOffsetActive && (
+            <button
+              type="button"
+              onClick={handleResetCamera}
+              title={`Kamera zentrieren (${formatKeyCode(keybinds.cameraReset)})`}
+              className="touch-control-btn hud-surface-subtle flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium text-amber-200 transition-colors hover:bg-white/15 focus-visible:outline-2 focus-visible:outline-amber-400"
+            >
+              <Compass className="h-3.5 w-3.5" />
+              <span>Kamera zentrieren</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setMapOpen(true)}
+            aria-label={`Karte öffnen (${formatKeyCode(keybinds.map)})`}
+            className="touch-control-btn hud-surface-subtle flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:bg-white/15 sm:hidden"
+          >
+            <MapIcon className="h-3.5 w-3.5" />
+            <span>Karte</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Water recovery toast */}
+      {waterToastVisible && (
+        <div className="pointer-events-none fixed left-1/2 top-5 z-40 -translate-x-1/2">
+          <div className="hud-surface rounded-xl border-sky-400/35 px-4 py-2 text-xs font-medium text-sky-100 sm:text-sm">
+            Im Wasser — zurück auf die nächste Straße gesetzt
           </div>
         </div>
       )}
@@ -432,41 +545,17 @@ export default function App() {
         {!hudHidden && (
           <div className="hud-surface flex max-h-[52vh] w-full flex-col gap-2.5 overflow-y-auto rounded-2xl px-3.5 py-3 sm:w-fit sm:max-w-full sm:px-4">
             <div className="flex flex-wrap items-center justify-center gap-x-3.5 gap-y-2.5">
-              {/* Island Radar Minimap + Speedometer */}
-              <div className="flex items-center gap-2.5 pr-1 lg:border-r lg:border-white/10 lg:pr-3.5">
+              {/* Clickable MiniMap quick access inside dock on small screens */}
+              <div className="flex items-center gap-2 sm:hidden">
                 <MiniMap
                   data={miniMapData}
                   carX={hud.carX}
                   carZ={hud.carZ}
                   headingRad={hud.headingRad}
+                  trafficDots={hud.trafficDots}
+                  onOpen={() => setMapOpen(true)}
+                  mapKeyLabel={formatKeyCode(keybinds.map)}
                 />
-                <div className="flex min-w-[68px] flex-col">
-                  <div className="flex items-baseline gap-1">
-                    <span
-                      className={`font-display text-2xl leading-none font-bold tabular-nums transition-colors sm:text-3xl ${
-                        hud.boosting ? 'text-sky-300' : 'text-white'
-                      }`}
-                    >
-                      {hud.speedKmh}
-                    </span>
-                    <span className="text-[11px] font-medium text-slate-400">km/h</span>
-                  </div>
-                  <div className="mt-1 flex items-center gap-1.5 font-mono-tech text-[11px] text-slate-300">
-                    <span>Gang {hud.gear}</span>
-                    {hud.drifting && (
-                      <>
-                        <span className="opacity-50" aria-hidden="true">·</span>
-                        <span className="text-amber-300">Drift</span>
-                      </>
-                    )}
-                    {hud.boosting && (
-                      <>
-                        <span className="opacity-50" aria-hidden="true">·</span>
-                        <span className="text-sky-300">Boost</span>
-                      </>
-                    )}
-                  </div>
-                </div>
               </div>
 
               {/* Lighting Mood Selector */}
@@ -619,8 +708,28 @@ export default function App() {
 
                 <button
                   type="button"
+                  onClick={() => setMapOpen(true)}
+                  title={`Karte öffnen (${formatKeyCode(keybinds.map)})`}
+                  aria-label="Karte öffnen"
+                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
+                >
+                  <MapIcon className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setKeybindsOpen(true)}
+                  title="Tastenbelegung anpassen"
+                  aria-label="Tastenbelegung anpassen"
+                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
+                >
+                  <Keyboard className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
                   onClick={handleResetPosition}
-                  title="Zurück zur Küstenstraße (R)"
+                  title={`Zurück zur Küstenstraße (${formatKeyCode(keybinds.reset)})`}
                   aria-label="Position zurücksetzen"
                   className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
                 >
@@ -629,31 +738,57 @@ export default function App() {
               </div>
             </div>
 
-            {/* Subtle one-line German key hint on desktop non-touch viewports */}
+            {/* Subtle dynamic key hint reflecting user's custom keybinds */}
             {!showTouch && (
               <div className="hidden flex-wrap items-center justify-center gap-2 border-t border-white/10 pt-2 text-[11px] text-slate-400 lg:flex">
-                <span>WASD / Pfeile: Fahren</span>
+                <span>
+                  {formatKeyCode(keybinds.forward)}/{formatKeyCode(keybinds.left)}/{formatKeyCode(keybinds.backward)}/{formatKeyCode(keybinds.right)}: Fahren
+                </span>
                 <span aria-hidden="true">·</span>
-                <span>Leertaste: Drift</span>
+                <span>{formatKeyCode(keybinds.drift)}: Drift</span>
                 <span aria-hidden="true">·</span>
-                <span>Shift: Boost</span>
+                <span>{formatKeyCode(keybinds.boost)}: Boost</span>
                 <span aria-hidden="true">·</span>
-                <span>E: Hupe</span>
+                <span>{formatKeyCode(keybinds.map)}: Karte</span>
                 <span aria-hidden="true">·</span>
-                <span>M: Musik</span>
+                <span>{formatKeyCode(keybinds.camera)}: Kamera</span>
                 <span aria-hidden="true">·</span>
-                <span>C: Kamera</span>
+                <span>{formatKeyCode(keybinds.cameraReset)}: Zentrieren</span>
                 <span aria-hidden="true">·</span>
-                <span>L: Licht</span>
+                <span>{formatKeyCode(keybinds.headlights)}: Licht</span>
                 <span aria-hidden="true">·</span>
-                <span>R: Zurücksetzen</span>
+                <span>{formatKeyCode(keybinds.horn)}: Hupe</span>
                 <span aria-hidden="true">·</span>
-                <span>H: Ausblenden</span>
+                <span>{formatKeyCode(keybinds.reset)}: Reset</span>
+                <span aria-hidden="true">·</span>
+                <span>Maus/Touch-Ziehen: Kamera</span>
               </div>
             )}
           </div>
         )}
       </div>
+
+      {/* Expandable Island Map Modal */}
+      <FullMapModal
+        open={mapOpen}
+        onClose={() => setMapOpen(false)}
+        data={miniMapData}
+        carX={hud.carX}
+        carZ={hud.carZ}
+        headingRad={hud.headingRad}
+        elevation={hud.elevation}
+        offroad={hud.offroad}
+        trafficDots={hud.trafficDots}
+        mapKeyLabel={formatKeyCode(keybinds.map)}
+      />
+
+      {/* Custom Keyboard Keybinds Modal */}
+      <KeybindsModal
+        open={keybindsOpen}
+        onClose={() => setKeybindsOpen(false)}
+        keybinds={keybinds}
+        onChange={setKeybinds}
+      />
     </div>
   );
 }

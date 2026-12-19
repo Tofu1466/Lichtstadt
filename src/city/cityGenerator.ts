@@ -293,11 +293,15 @@ export function generateIslandWorld(
   tGeo.rotateX(-Math.PI / 2);
 
   const posAttr = tGeo.attributes.position as THREE.BufferAttribute;
+  const gridHeights = new Float32Array(posAttr.count);
   for (let i = 0; i < posAttr.count; i++) {
     const x = posAttr.getX(i);
     const z = posAttr.getZ(i);
-    posAttr.setY(i, island.terrainHeightAt(x, z));
+    const h = island.terrainHeightAt(x, z);
+    posAttr.setY(i, h);
+    gridHeights[i] = h;
   }
+  island.bindTerrainGrid(terrainW, terrainD, segX, segZ, gridHeights);
   tGeo.computeVertexNormals();
 
   const normAttr = tGeo.attributes.normal as THREE.BufferAttribute;

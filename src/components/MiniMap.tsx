@@ -1,13 +1,22 @@
-import { MiniMapData, Point2D } from '../city/types';
+import { Maximize2 } from 'lucide-react';
+import { MapTrafficDot, MiniMapData, Point2D } from '../city/types';
 
 interface MiniMapProps {
   data: MiniMapData | null;
   carX: number;
   carZ: number;
   headingRad: number;
+  trafficDots?: MapTrafficDot[];
+  onOpen?: () => void;
+  mapKeyLabel?: string;
 }
 
-function toPath(pts: Point2D[], sx: (v: number) => number, sz: (v: number) => number, closed: boolean): string {
+function toPath(
+  pts: Point2D[],
+  sx: (v: number) => number,
+  sz: (v: number) => number,
+  closed: boolean
+): string {
   if (pts.length === 0) return '';
   let d = `M ${sx(pts[0].x).toFixed(1)} ${sz(pts[0].z).toFixed(1)}`;
   for (let i = 1; i < pts.length; i++) {
@@ -16,9 +25,17 @@ function toPath(pts: Point2D[], sx: (v: number) => number, sz: (v: number) => nu
   return closed ? d + ' Z' : d;
 }
 
-export function MiniMap({ data, carX, carZ, headingRad }: MiniMapProps) {
-  const width = 104;
-  const height = 54;
+export function MiniMap({
+  data,
+  carX,
+  carZ,
+  headingRad,
+  trafficDots,
+  onOpen,
+  mapKeyLabel = 'K',
+}: MiniMapProps) {
+  const width = 112;
+  const height = 58;
   const halfX = data?.halfX ?? 1080;
   const halfZ = data?.halfZ ?? 480;
   const pad = 4;
@@ -28,15 +45,10 @@ export function MiniMap({ data, carX, carZ, headingRad }: MiniMapProps) {
 
   const px = Math.max(4, Math.min(width - 4, sx(carX)));
   const py = Math.max(4, Math.min(height - 4, sz(carZ)));
-  // headingRad=0 faces -Z (up in SVG, angle 0)
   const deg = (-headingRad * 180) / Math.PI;
 
-  return (
-    <div
-      className="relative shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#091522]"
-      style={{ width, height }}
-      aria-label="Inselkarte"
-    >
+  const content = (
+    <>
       <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="block">
         <rect x={0} y={0} width={width} height={height} fill="#0b1d30" />
 
@@ -57,11 +69,11 @@ export function MiniMap({ data, carX, carZ, headingRad }: MiniMapProps) {
             key={`cz-${i}`}
             d={toPath(poly, sx, sz, true)}
             fill="#3e4b59"
-            opacity="0.7"
+            opacity="0.72"
           />
         ))}
 
-        {/* Roads (highway, city, mountain, bridges highlighted) */}
+        {/* Roads */}
         {data?.roads.map((r, i) => {
           const isBridge = r.kind === 'bridge' || r.kind === 'viaduct';
           const isMountain = r.kind === 'mountain';
@@ -70,9 +82,9 @@ export function MiniMap({ data, carX, carZ, headingRad }: MiniMapProps) {
             : isMountain
               ? '#c29c70'
               : r.kind === 'highway'
-                ? '#64748b'
+                ? '#7b8ba1'
                 : '#475569';
-          const strokeW = r.kind === 'highway' || isBridge ? 1.85 : isMountain ? 1.15 : 1.05;
+          const strokeW = r.kind === 'highway' || isBridge ? 1.85 : isMountain ? 1.2 : 1.05;
           return (
             <path
               key={`rd-${i}`}
@@ -85,6 +97,17 @@ export function MiniMap({ data, carX, carZ, headingRad }: MiniMapProps) {
             />
           );
         })}
+
+        {/* Subtle traffic dots */}
+        {trafficDots?.map((d, i) => (
+          <circle
+            key={`tr-${i}`}
+            cx={sx(d.x)}
+            cy={sz(d.z)}
+            r={0.9}
+            fill="rgba(226,232,240,0.55)"
+          />
+        ))}
 
         {/* Mountain Peak Marker */}
         {data && (
@@ -106,9 +129,48 @@ export function MiniMap({ data, carX, carZ, headingRad }: MiniMapProps) {
 
         {/* Player Car Arrow */}
         <g transform={`translate(${px}, ${py}) rotate(${deg})`}>
-          <polygon points="0,-4.4 3.1,3.2 0,1.7 -3.1,3.2" fill="#f59e0b" stroke="#091522" strokeWidth="0.6" />
+          <polygon
+            points="0,-4.6 3.2,3.4 0,1.8 -3.2,3.4"
+            fill="#f59e0b"
+            stroke="#091522"
+            strokeWidth="0.6"
+          />
         </g>
       </svg>
+      {onOpen && (
+        <span
+          className="pointer-events-none absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded bg-black/55 text-slate-200 opacity-80 transition-opacity group-hover:opacity-100"
+          aria-hidden="true"
+        >
+          <Maximize2 className="h-2.5 w-2.5" />
+        </span>
+      )}
+    </>
+  );
+
+  if (onOpen) {
+    return (
+      <button
+        type="button"
+        onClick={onOpen}
+        onContextMenu={(e) => e.preventDefault()}
+        title={`Karte öffnen (${mapKeyLabel})`}
+        aria-label={`Inselkarte öffnen (${mapKeyLabel})`}
+        className="group relative shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#091522] transition-transform hover:border-amber-300/60 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-amber-400"
+        style={{ width, height }}
+      >
+        {content}
+      </button>
+    );
+  }
+
+  return (
+    <div
+      className="relative shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#091522]"
+      style={{ width, height }}
+      aria-label="Inselkarte"
+    >
+      {content}
     </div>
   );
 }

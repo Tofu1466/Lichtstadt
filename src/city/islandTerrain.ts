@@ -211,6 +211,8 @@ export interface IslandModel {
   getDriveSurface: (x: number, z: number, prevY?: number) => DriveSurface;
   getTerrainNormal: (x: number, z: number) => THREE.Vector3;
   isInsidePlayableLand: (x: number, z: number) => boolean;
+  bindTerrainGrid: (w: number, d: number, segX: number, segZ: number, heights: Float32Array) => void;
+  findNearestRoadPoint: (x: number, z: number) => { x: number; y: number; z: number; heading: number };
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -949,7 +951,57 @@ export function createIslandModel(): IslandModel {
 
   const spatial = new RoadSpatialIndex(roads);
 
+  // Optional bound PlaneGeometry height grid for exact GPU-triangle collision parity offroad
+  let gridW = 0;
+  let gridD = 0;
+  let gridSegX = 0;
+  let gridSegZ = 0;
+  let gridHeights: Float32Array | null = null;
+
+  const sampleGridHeightAndNormal = (
+    x: number,
+    z: number
+  ): { y: number; nx: number; ny: number; nz: number } | null => {
+    if (!gridHeights) return null;
+    const cellW = gridW / gridSegX;
+    const cellD = gridD / gridSegZ;
+    const gx = clamp((x + gridW * 0.5) / cellW, 0, gridSegX - 0.0001);
+    const gz = clamp((z + gridD * 0.5) / cellD, 0, gridSegZ - 0.0001);
+    const ix = Math.floor(gx);
+    const iz = Math.floor(gz);
+    const u = gx - ix;
+    const v = gz - iz;
+    const stride = gridSegX + 1;
+    // Matches THREE.PlaneGeometry rotated by rotateX(-Math.PI/2):
+    // a = (0,0), b = (0,1), c = (1,1), d = (1,0); triangles (a,b,d) & (b,c,d)
+    const hA = gridHeights[iz * stride + ix];
+    const hB = gridHeights[(iz + 1) * stride + ix];
+    const hC = gridHeights[(iz + 1) * stride + (ix + 1)];
+    const hD = gridHeights[iz * stride + (ix + 1)];
+
+    let y: number;
+    let dhdx: number;
+    let dhdz: number;
+    if (u + v <= 1) {
+      y = hA + u * (hD - hA) + v * (hB - hA);
+      dhdx = (hD - hA) / cellW;
+      dhdz = (hB - hA) / cellD;
+    } else {
+      y = hC + (1 - u) * (hB - hC) + (1 - v) * (hD - hC);
+      dhdx = (hC - hB) / cellW;
+      dhdz = (hC - hD) / cellD;
+    }
+    const len = Math.hypot(dhdx, 1, dhdz) || 1;
+    return { y, nx: -dhdx / len, ny: 1 / len, nz: -dhdz / len };
+  };
+
   const terrainHeightAt = (x: number, z: number): number => {
+    const gridSample = sampleGridHeightAndNormal(x, z);
+    if (gridSample) return gridSample.y;
+    return analyticalTerrainHeightAt(x, z);
+  };
+
+  const analyticalTerrainHeightAt = (x: number, z: number): number => {
     const raw = computeRawLandHeight(x, z);
 
     // Check flat rectangular plateaus FIRST so city, village & lighthouse plazas stay 100% smooth and flat!
@@ -1015,12 +1067,30 @@ export function createIslandModel(): IslandModel {
     return raw * (1 - bestWeight) + bestTargetY * bestWeight;
   };
 
+  const bindTerrainGrid = (
+    w: number,
+    d: number,
+    segX: number,
+    segZ: number,
+    heights: Float32Array
+  ) => {
+    gridW = w;
+    gridD = d;
+    gridSegX = segX;
+    gridSegZ = segZ;
+    gridHeights = heights;
+  };
+
   const getTerrainNormal = (x: number, z: number): THREE.Vector3 => {
+    const gridSample = sampleGridHeightAndNormal(x, z);
+    if (gridSample) {
+      return new THREE.Vector3(gridSample.nx, gridSample.ny, gridSample.nz);
+    }
     const eps = 2.0;
-    const hL = terrainHeightAt(x - eps, z);
-    const hR = terrainHeightAt(x + eps, z);
-    const hD = terrainHeightAt(x, z - eps);
-    const hU = terrainHeightAt(x, z + eps);
+    const hL = analyticalTerrainHeightAt(x - eps, z);
+    const hR = analyticalTerrainHeightAt(x + eps, z);
+    const hD = analyticalTerrainHeightAt(x, z - eps);
+    const hU = analyticalTerrainHeightAt(x, z + eps);
     return new THREE.Vector3(hL - hR, 2 * eps, hD - hU).normalize();
   };
 
@@ -1214,6 +1284,40 @@ export function createIslandModel(): IslandModel {
   const spawnZ = 128;
   const spawnSurface = getDriveSurface(spawnX, spawnZ, CITY_Y);
 
+  const findNearestRoadPoint = (x: number, z: number) => {
+    let bestDistSq = Infinity;
+    let best: RoadSample | null = null;
+    for (let r = 0; r < roads.length; r++) {
+      const road = roads[r];
+      // Prefer drivable main roads (never drop player on harbor pier edge)
+      const samples = road.samples;
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+        const dx = s.x - x;
+        const dz = s.z - z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < bestDistSq) {
+          bestDistSq = d2;
+          best = s;
+        }
+      }
+    }
+    if (!best) {
+      return {
+        x: spawnX,
+        y: spawnSurface.y,
+        z: spawnZ,
+        heading: 0,
+      };
+    }
+    return {
+      x: best.x,
+      y: best.y + 0.14,
+      z: best.z,
+      heading: Math.atan2(-best.tx, -best.tz),
+    };
+  };
+
   return {
     roads,
     junctions,
@@ -1236,5 +1340,7 @@ export function createIslandModel(): IslandModel {
     getDriveSurface,
     getTerrainNormal,
     isInsidePlayableLand,
+    bindTerrainGrid,
+    findNearestRoadPoint,
   };
 }

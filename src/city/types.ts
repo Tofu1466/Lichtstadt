@@ -261,14 +261,27 @@ export interface TrafficLane {
   vehicleCount?: number;
 }
 
+export interface MapTrafficDot {
+  x: number;
+  z: number;
+}
+
 export interface HudSnapshot {
   speedKmh: number;
   gear: string;
+  rpm: number;
+  rpmNorm: number;
   headingRad: number;
   carX: number;
   carZ: number;
   elevation: number;
   boosting: boolean;
   drifting: boolean;
+  offroad: boolean;
+  airborne: boolean;
   headlightsOn: boolean;
+  camOffsetActive: boolean;
+  waterResetSeq: number;
+  trafficDots?: MapTrafficDot[];
 }
+

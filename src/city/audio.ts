@@ -617,6 +617,40 @@ export class EngineAudio {
     }, 900);
   }
 
+  public playSplash() {
+    if (this.muted || !this.initialized || !this.ctx || !this.compressor || !this.pinkBuffer) return;
+    if (this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.pinkBuffer;
+
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1400, now);
+    bp.frequency.exponentialRampToValueAtTime(340, now + 0.65);
+    bp.Q.value = 0.7;
+
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(0.36, now + 0.035);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + 0.85);
+
+    src.connect(bp);
+    bp.connect(env);
+    env.connect(this.compressor);
+    src.start(now, Math.random() * 1.2, 0.9);
+    window.setTimeout(() => {
+      try {
+        src.disconnect();
+        bp.disconnect();
+        env.disconnect();
+      } catch {
+        // ignore
+      }
+    }, 1050);
+  }
+
   private playCityMicroChime(pan: number) {
     if (!this.ctx || !this.compressor || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
@@ -657,7 +691,10 @@ export class EngineAudio {
     boosting: boolean,
     throttleActive: boolean,
     env: SpatialAudioEnvironment,
-    npcSources: NpcAudioSource[]
+    npcSources: NpcAudioSource[],
+    offroadFactor = 0,
+    airborne = false,
+    rpmNormOverride?: number
   ) {
     if (!this.initialized || !this.ctx || this.ctx.state !== 'running') {
       return;
@@ -690,21 +727,23 @@ export class EngineAudio {
       const gHi = gearThresholds[gear];
       const inGearFrac = Math.max(0, Math.min(1, (speedKmh - gLo) / Math.max(12, gHi - gLo)));
       const targetRpm =
-        speedAbs < 0.8
-          ? 0.08
-          : 0.24 + inGearFrac * 0.62 + (throttleActive ? 0.1 : 0) + (boosting ? 0.16 : 0);
+        rpmNormOverride !== undefined
+          ? Math.max(0.08, Math.min(1.05, rpmNormOverride))
+          : speedAbs < 0.8
+            ? 0.08
+            : 0.24 + inGearFrac * 0.62 + (throttleActive ? 0.1 : 0) + (boosting ? 0.16 : 0);
 
       // Gentle damping smooths gear upshifts organically
-      this.smoothRpm += (targetRpm - this.smoothRpm) * Math.min(1, dt * 6.5);
+      this.smoothRpm += (targetRpm - this.smoothRpm) * Math.min(1, dt * 7.5);
 
-      const baseFreq = 34 + this.smoothRpm * 52 + (boosting ? 11 : 0);
+      const baseFreq = 34 + this.smoothRpm * 56 + (boosting ? 11 : 0);
       this.engSubOsc.frequency.setTargetAtTime(baseFreq, now, 0.06);
       this.engMidOsc.frequency.setTargetAtTime(baseFreq * 2.0, now, 0.06);
       this.engGrowlOsc.frequency.setTargetAtTime(baseFreq * 1.5, now, 0.06);
 
       // Quiet idle/coast, warm responsive swell only when accelerating/boosting
-      const loadFactor = boosting ? 1.0 : throttleActive ? 0.78 : 0.42;
-      const cutoff = 110 + this.smoothRpm * 210 * loadFactor + (boosting ? 130 : 0);
+      const loadFactor = boosting ? 1.0 : throttleActive ? 0.82 : 0.42;
+      const cutoff = 110 + this.smoothRpm * 230 * loadFactor + (boosting ? 130 : 0);
       this.engFilterA.frequency.setTargetAtTime(cutoff, now, 0.08);
       this.engFilterB.frequency.setTargetAtTime(cutoff * 1.55, now, 0.08);
       this.engGrowlGain.gain.setTargetAtTime(0.08 + loadFactor * 0.09, now, 0.08);
@@ -721,15 +760,19 @@ export class EngineAudio {
       this.turboGain.gain.setTargetAtTime(turboTarget, now, 0.12);
     }
 
-    // --- 2. Tires & Driving Wind ---
+    // --- 2. Tires & Driving Wind (hushed in mid-air, rougher offroad) ---
     if (this.tireRollGain && this.tireDriftGain) {
+      const groundMult = airborne ? 0 : 1;
+      const offroadBoost = 1 + offroadFactor * 0.85;
       this.tireRollGain.gain.setTargetAtTime(
-        speedAbs > 3 ? Math.min(0.042, normSpeed * 0.042) : 0,
+        speedAbs > 3 ? Math.min(0.085, normSpeed * 0.042 * offroadBoost) * groundMult : 0,
         now,
-        0.1
+        0.08
       );
       this.tireDriftGain.gain.setTargetAtTime(
-        drifting && speedAbs > 6 ? Math.min(0.18, normSpeed * 0.2) : 0,
+        drifting && !airborne && speedAbs > 4
+          ? Math.min(0.19, Math.max(0.05, normSpeed * 0.22) * (1 - offroadFactor * 0.35))
+          : 0,
         now,
         0.05
       );
