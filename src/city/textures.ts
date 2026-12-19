@@ -24,6 +24,12 @@ export interface CityTextureAtlas {
   headlightPoolMap: THREE.CanvasTexture;
   coneFadeMap: THREE.CanvasTexture;
   contactShadowMap: THREE.CanvasTexture;
+  broadleafClusterMap: THREE.CanvasTexture;
+  pineBoughMap: THREE.CanvasTexture;
+  palmFrondMap: THREE.CanvasTexture;
+  barkMap: THREE.CanvasTexture;
+  roofTileMap: THREE.CanvasTexture;
+  terrainDetailMap: THREE.CanvasTexture;
   billboardMaps: THREE.CanvasTexture[];
   facades: FacadeTextureSet[];
   dispose: () => void;
@@ -462,10 +468,17 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
     'rgba(0, 0, 0, 0)'
   );
 
+  const broadleafClusterMap = buildBroadleafCluster(anisotropy);
+  const pineBoughMap = buildPineBough(anisotropy);
+  const palmFrondMap = buildPalmFrond(anisotropy);
+  const barkMap = buildBark(anisotropy);
+  const roofTileMap = buildRoofTile(anisotropy);
+  const terrainDetailMap = buildTerrainDetail(anisotropy);
+
   const billboardMaps = [
     buildBillboard(anisotropy, '#13213e', '#0c1222', '#f5a553', 'LICHTWERK', 'ARCHITEKTUR & DESIGN'),
     buildBillboard(anisotropy, '#1b1730', '#12263a', '#4fd1c5', 'NORDKRAFT', 'ENERGIE DER STADT'),
-    buildBillboard(anisotropy, '#2d1a1f', '#12151f', '#f27059', 'ATELIER 09', 'GALERIE AM PARK'),
+    buildBillboard(anisotropy, '#2d1a1f', '#12151f', '#f27059', 'ATELIER 09', 'HAFEN & GALERIE'),
     buildBillboard(anisotropy, '#10242c', '#183642', '#ffd166', 'KRONENHOF', 'HOTEL & SKYBAR'),
   ];
 
@@ -591,6 +604,12 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
     headlightPoolMap,
     coneFadeMap,
     contactShadowMap,
+    broadleafClusterMap,
+    pineBoughMap,
+    palmFrondMap,
+    barkMap,
+    roofTileMap,
+    terrainDetailMap,
     ...billboardMaps,
     ...facades.flatMap((f) => [f.map, f.emissiveMap, f.roughnessMap]),
   ];
@@ -606,10 +625,279 @@ export function createCityTextureAtlas(anisotropy: number): CityTextureAtlas {
     headlightPoolMap,
     coneFadeMap,
     contactShadowMap,
+    broadleafClusterMap,
+    pineBoughMap,
+    palmFrondMap,
+    barkMap,
+    roofTileMap,
+    terrainDetailMap,
     billboardMaps,
     facades,
     dispose: () => {
       for (const tex of allTextures) tex.dispose();
     },
   };
+}
+
+function buildBroadleafCluster(anisotropy: number) {
+  const size = 256;
+  const [c, ctx] = makeCanvas(size, size);
+  const rng = createSeededRandom(901);
+  ctx.clearRect(0, 0, size, size);
+
+  // Subtle dark twig skeleton radiating from bottom center
+  ctx.strokeStyle = '#3b2f24';
+  ctx.lineWidth = 4;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 5; i++) {
+    const ang = -Math.PI * 0.85 + (i / 4) * Math.PI * 0.7;
+    ctx.beginPath();
+    ctx.moveTo(size * 0.5, size * 0.78);
+    ctx.lineTo(
+      size * 0.5 + Math.cos(ang) * (72 + rng() * 24),
+      size * 0.6 + Math.sin(ang) * (76 + rng() * 22)
+    );
+    ctx.stroke();
+  }
+
+  // Painted organic cluster of individual leaf silhouettes (no round disc look)
+  for (let i = 0; i < 155; i++) {
+    const spreadAng = rng() * Math.PI * 2;
+    const dist = Math.pow(rng(), 0.62) * 96;
+    const lx = size * 0.5 + Math.cos(spreadAng) * dist * 1.05;
+    const ly = size * 0.48 + Math.sin(spreadAng) * dist * 0.9;
+    const rx = 10 + rng() * 11;
+    const ry = 5 + rng() * 6;
+    const rot = spreadAng + (rng() - 0.5) * 1.2;
+
+    const shade = 0.74 + rng() * 0.42;
+    const r = Math.min(255, Math.round((86 + rng() * 34) * shade));
+    const g = Math.min(255, Math.round((122 + rng() * 42) * shade));
+    const b = Math.min(255, Math.round((64 + rng() * 26) * shade));
+
+    ctx.save();
+    ctx.translate(lx, ly);
+    ctx.rotate(rot);
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.beginPath();
+    ctx.moveTo(-rx, 0);
+    ctx.quadraticCurveTo(0, -ry * 1.3, rx, 0);
+    ctx.quadraticCurveTo(0, ry * 1.3, -rx, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  return configureTexture(c, {
+    isColor: true,
+    anisotropy,
+    wrap: THREE.ClampToEdgeWrapping,
+  });
+}
+
+function buildPineBough(anisotropy: number) {
+  const size = 256;
+  const [c, ctx] = makeCanvas(size, size);
+  const rng = createSeededRandom(902);
+  ctx.clearRect(0, 0, size, size);
+
+  const cx = size * 0.5;
+  const cy = size * 0.5;
+
+  // Star-shaped radiating evergreen boughs with sharp needle tufts
+  const arms = 11;
+  for (let a = 0; a < arms; a++) {
+    const baseAngle = (a / arms) * Math.PI * 2 + (rng() - 0.5) * 0.25;
+    const len = 84 + rng() * 32;
+    const ex = cx + Math.cos(baseAngle) * len;
+    const ey = cy + Math.sin(baseAngle) * len;
+
+    ctx.strokeStyle = '#332920';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(ex, ey);
+    ctx.stroke();
+
+    const steps = 26;
+    for (let s = 2; s <= steps; s++) {
+      const t = s / steps;
+      const bx = cx + Math.cos(baseAngle) * len * t;
+      const by = cy + Math.sin(baseAngle) * len * t;
+      const needleLen = (1 - t * 0.65) * (16 + rng() * 14);
+      const bright = 0.72 + t * 0.36 + rng() * 0.14;
+      const r = Math.min(255, Math.round(58 * bright));
+      const g = Math.min(255, Math.round(98 * bright));
+      const b = Math.min(255, Math.round(62 * bright));
+      ctx.strokeStyle = `rgb(${r},${g},${b})`;
+      ctx.lineWidth = 3.2;
+      for (const side of [-1, 1]) {
+        const na = baseAngle + side * (0.65 + rng() * 0.38);
+        ctx.beginPath();
+        ctx.moveTo(bx, by);
+        ctx.lineTo(bx + Math.cos(na) * needleLen, by + Math.sin(na) * needleLen);
+        ctx.stroke();
+      }
+    }
+  }
+
+  return configureTexture(c, {
+    isColor: true,
+    anisotropy,
+    wrap: THREE.ClampToEdgeWrapping,
+  });
+}
+
+function buildPalmFrond(anisotropy: number) {
+  const w = 128;
+  const h = 256;
+  const [c, ctx] = makeCanvas(w, h);
+  const rng = createSeededRandom(903);
+  ctx.clearRect(0, 0, w, h);
+
+  // Central spine
+  ctx.strokeStyle = '#526b32';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(w * 0.5, h);
+  ctx.lineTo(w * 0.5, 8);
+  ctx.stroke();
+
+  // Feathered leaflets tapering at base and tip
+  const pairs = 26;
+  for (let i = 0; i < pairs; i++) {
+    const t = i / (pairs - 1);
+    const y = h - 18 - t * (h - 32);
+    const env = Math.sin(t * Math.PI);
+    const len = 14 + env * 46;
+    for (const side of [-1, 1]) {
+      const shade = 0.78 + rng() * 0.34;
+      const r = Math.min(255, Math.round(78 * shade));
+      const g = Math.min(255, Math.round(118 * shade));
+      const b = Math.min(255, Math.round(52 * shade));
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.beginPath();
+      ctx.moveTo(w * 0.5, y);
+      ctx.quadraticCurveTo(
+        w * 0.5 + side * len * 0.55,
+        y - 8 - rng() * 4,
+        w * 0.5 + side * len,
+        y + 5
+      );
+      ctx.quadraticCurveTo(
+        w * 0.5 + side * len * 0.45,
+        y + 3,
+        w * 0.5,
+        y + 5
+      );
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  return configureTexture(c, {
+    isColor: true,
+    anisotropy,
+    wrap: THREE.ClampToEdgeWrapping,
+  });
+}
+
+function buildBark(anisotropy: number) {
+  const size = 256;
+  const [c, ctx] = makeCanvas(size, size);
+  const rng = createSeededRandom(904);
+
+  ctx.fillStyle = '#4c3a2e';
+  ctx.fillRect(0, 0, size, size);
+
+  for (let i = 0; i < 180; i++) {
+    const x = rng() * size;
+    const w = 2 + rng() * 6;
+    const tone = 42 + Math.floor(rng() * 42);
+    ctx.fillStyle = `rgba(${tone + 14},${tone + 2},${tone - 8},0.55)`;
+    ctx.fillRect(x, 0, w, size);
+  }
+  for (let i = 0; i < 900; i++) {
+    const x = rng() * size;
+    const y = rng() * size;
+    const dark = rng() < 0.5;
+    ctx.fillStyle = dark ? 'rgba(20,14,10,0.28)' : 'rgba(110,88,70,0.22)';
+    ctx.fillRect(x, y, 2, 10 + rng() * 24);
+  }
+
+  return configureTexture(c, {
+    isColor: true,
+    repeatX: 1,
+    repeatY: 2,
+    anisotropy,
+  });
+}
+
+function buildRoofTile(anisotropy: number) {
+  const size = 256;
+  const [c, ctx] = makeCanvas(size, size);
+  const rng = createSeededRandom(905);
+
+  ctx.fillStyle = '#5c3c31';
+  ctx.fillRect(0, 0, size, size);
+  const rows = 12;
+  const cols = 10;
+  const rh = size / rows;
+  const cw = size / cols;
+
+  for (let r = 0; r < rows; r++) {
+    const offset = r % 2 === 0 ? 0 : cw * 0.5;
+    for (let col = -1; col <= cols; col++) {
+      const shade = 0.8 + rng() * 0.35;
+      const cr = Math.min(255, Math.round(126 * shade));
+      const cg = Math.min(255, Math.round(78 * shade));
+      const cb = Math.min(255, Math.round(62 * shade));
+      ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
+      ctx.fillRect(col * cw + offset + 1, r * rh + 1, cw - 2, rh - 2);
+      ctx.fillStyle = 'rgba(20,10,8,0.26)';
+      ctx.fillRect(col * cw + offset, r * rh + rh - 3, cw, 3);
+    }
+  }
+
+  return configureTexture(c, {
+    isColor: true,
+    repeatX: 2,
+    repeatY: 2,
+    anisotropy,
+  });
+}
+
+function buildTerrainDetail(anisotropy: number) {
+  const size = 512;
+  const [c, ctx] = makeCanvas(size, size);
+  const rng = createSeededRandom(906);
+
+  ctx.fillStyle = '#d4d4d4';
+  ctx.fillRect(0, 0, size, size);
+
+  for (let i = 0; i < 16000; i++) {
+    const x = rng() * size;
+    const y = rng() * size;
+    const v = 175 + Math.floor(rng() * 75);
+    ctx.fillStyle = `rgb(${v},${v},${v})`;
+    ctx.fillRect(x, y, 2 + rng() * 4, 2 + rng() * 4);
+  }
+  for (let i = 0; i < 45; i++) {
+    const px = rng() * size;
+    const py = rng() * size;
+    const r = 18 + rng() * 52;
+    const g = ctx.createRadialGradient(px, py, 2, px, py, r);
+    const v = rng() < 0.5 ? 145 : 235;
+    g.addColorStop(0, `rgba(${v},${v},${v},0.22)`);
+    g.addColorStop(1, `rgba(${v},${v},${v},0)`);
+    ctx.fillStyle = g;
+    ctx.fillRect(px - r, py - r, r * 2, r * 2);
+  }
+
+  return configureTexture(c, {
+    isColor: true,
+    repeatX: 34,
+    repeatY: 20,
+    anisotropy,
+  });
 }

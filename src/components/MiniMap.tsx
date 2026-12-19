@@ -1,4 +1,4 @@
-import { MiniMapData } from '../city/types';
+import { MiniMapData, Point2D } from '../city/types';
 
 interface MiniMapProps {
   data: MiniMapData | null;
@@ -7,54 +7,106 @@ interface MiniMapProps {
   headingRad: number;
 }
 
-export function MiniMap({ data, carX, carZ, headingRad }: MiniMapProps) {
-  const size = 56;
-  const half = data?.halfSize ?? 180;
-  const toSvg = (v: number) => ((v + half) / (half * 2)) * size;
-  const toDim = (v: number) => (v / (half * 2)) * size;
+function toPath(pts: Point2D[], sx: (v: number) => number, sz: (v: number) => number, closed: boolean): string {
+  if (pts.length === 0) return '';
+  let d = `M ${sx(pts[0].x).toFixed(1)} ${sz(pts[0].z).toFixed(1)}`;
+  for (let i = 1; i < pts.length; i++) {
+    d += ` L ${sx(pts[i].x).toFixed(1)} ${sz(pts[i].z).toFixed(1)}`;
+  }
+  return closed ? d + ' Z' : d;
+}
 
-  const px = Math.max(3, Math.min(size - 3, toSvg(carX)));
-  const py = Math.max(3, Math.min(size - 3, toSvg(carZ)));
-  //headingRad=0 points toward -Z (up in SVG, angle 0)
+export function MiniMap({ data, carX, carZ, headingRad }: MiniMapProps) {
+  const width = 104;
+  const height = 54;
+  const halfX = data?.halfX ?? 1080;
+  const halfZ = data?.halfZ ?? 480;
+  const pad = 4;
+
+  const sx = (x: number) => pad + ((x + halfX) / (halfX * 2)) * (width - pad * 2);
+  const sz = (z: number) => pad + ((z + halfZ) / (halfZ * 2)) * (height - pad * 2);
+
+  const px = Math.max(4, Math.min(width - 4, sx(carX)));
+  const py = Math.max(4, Math.min(height - 4, sz(carZ)));
+  // headingRad=0 faces -Z (up in SVG, angle 0)
   const deg = (-headingRad * 180) / Math.PI;
 
   return (
     <div
-      className="relative shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#090d14]"
-      style={{ width: size, height: size }}
-      aria-label="Stadtkarte"
+      className="relative shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#091522]"
+      style={{ width, height }}
+      aria-label="Inselkarte"
     >
-      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="block">
-        <rect x={0} y={0} width={size} height={size} fill="#101622" />
-        {data?.roads.map((r, i) => (
-          <rect
-            key={`r-${i}`}
-            x={toSvg(r.x - r.w * 0.5)}
-            y={toSvg(r.z - r.d * 0.5)}
-            width={Math.max(1.2, toDim(r.w))}
-            height={Math.max(1.2, toDim(r.d))}
-            fill="#2b3446"
+      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="block">
+        <rect x={0} y={0} width={width} height={height} fill="#0b1d30" />
+
+        {/* Organic Island Coastlines */}
+        {data?.islands.map((poly, i) => (
+          <path
+            key={`isl-${i}`}
+            d={toPath(poly, sx, sz, true)}
+            fill="#284237"
+            stroke="#607a6d"
+            strokeWidth="0.9"
           />
         ))}
-        {data?.blocks.map((b, i) => (
-          <rect
-            key={`b-${i}`}
-            x={toSvg(b.x - b.w * 0.5)}
-            y={toSvg(b.z - b.d * 0.5)}
-            width={toDim(b.w)}
-            height={toDim(b.d)}
-            rx={0.8}
-            fill={
-              b.kind === 'park'
-                ? '#2d5a43'
-                : b.kind === 'downtown'
-                  ? '#475569'
-                  : '#334155'
-            }
+
+        {/* City District Footprint */}
+        {data?.cityZones.map((poly, i) => (
+          <path
+            key={`cz-${i}`}
+            d={toPath(poly, sx, sz, true)}
+            fill="#3e4b59"
+            opacity="0.7"
           />
         ))}
+
+        {/* Roads (highway, city, mountain, bridges highlighted) */}
+        {data?.roads.map((r, i) => {
+          const isBridge = r.kind === 'bridge' || r.kind === 'viaduct';
+          const isMountain = r.kind === 'mountain';
+          const strokeColor = isBridge
+            ? '#cbd5e1'
+            : isMountain
+              ? '#c29c70'
+              : r.kind === 'highway'
+                ? '#64748b'
+                : '#475569';
+          const strokeW = r.kind === 'highway' || isBridge ? 1.85 : isMountain ? 1.15 : 1.05;
+          return (
+            <path
+              key={`rd-${i}`}
+              d={toPath(r.points, sx, sz, r.closed ?? r.kind === 'highway')}
+              fill="none"
+              stroke={strokeColor}
+              strokeWidth={strokeW}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          );
+        })}
+
+        {/* Mountain Peak Marker */}
+        {data && (
+          <polygon
+            points={`${sx(data.mountainPeak.x)},${sz(data.mountainPeak.z) - 2.6} ${sx(data.mountainPeak.x) + 2.3},${sz(data.mountainPeak.z) + 1.8} ${sx(data.mountainPeak.x) - 2.3},${sz(data.mountainPeak.z) + 1.8}`}
+            fill="#d6c5a9"
+          />
+        )}
+
+        {/* Lighthouse Marker */}
+        {data && (
+          <circle
+            cx={sx(data.lighthouse.x)}
+            cy={sz(data.lighthouse.z)}
+            r={1.7}
+            fill="#fde68a"
+          />
+        )}
+
+        {/* Player Car Arrow */}
         <g transform={`translate(${px}, ${py}) rotate(${deg})`}>
-          <polygon points="0,-4.2 3.2,3.4 0,1.8 -3.2,3.4" fill="#f59e0b" />
+          <polygon points="0,-4.4 3.1,3.2 0,1.7 -3.1,3.2" fill="#f59e0b" stroke="#091522" strokeWidth="0.6" />
         </g>
       </svg>
     </div>

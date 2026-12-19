@@ -1,45 +1,262 @@
 import * as THREE from 'three';
+import { IslandModel, LIGHTHOUSE_PARKING, LIGHTHOUSE_Y } from './islandTerrain';
 import { createSeededRandom, pick, randRange } from './random';
+import { getTrafficLightPhases } from './roadFurniture';
 import { CityTextureAtlas } from './textures';
+import {
+  buildNpcCarModel,
+  buildTractorModel,
+  BuiltVehicleModel,
+  createSharedTrafficAssets,
+  VehicleArchetype,
+} from './trafficModels';
+import {
+  buildTrafficNetwork,
+  EdgeOutgoing,
+  RoadEdge,
+  TrafficNetwork,
+} from './trafficNetwork';
 import { TrafficLane } from './types';
 
+type BlinkerState = 'none' | 'left' | 'right' | 'hazard';
+type OvertakeState = 'none' | 'announcing' | 'moving_out' | 'passing' | 'moving_in';
+type ParkState =
+  | 'driving'
+  | 'entering_lot'
+  | 'parking_in'
+  | 'parked'
+  | 'backing_out'
+  | 'exiting_lot'
+  | 'lot_uturn';
+
 interface TrafficVehicle {
-  group: THREE.Group;
-  lane: TrafficLane;
-  pos: number;
+  id: number;
+  kind: 'car' | 'tractor';
+  archetype: VehicleArchetype;
+  model: BuiltVehicleModel;
+  edge: RoadEdge;
+  /** Arc-length position (meters) along current edge */
+  s: number;
+  /** Planned outgoing transition at the end of current edge */
+  plannedOut: EdgeOutgoing | null;
+  /** Individual driver speed multiplier (some faster, some slower!) */
+  speedFactor: number;
   speed: number;
-  length: number;
+  braking: boolean;
+  blinker: BlinkerState;
+  /** Lateral offset from lane center (0 = own lane, -2*laneOffset = oncoming lane for overtaking) */
+  lateralOffset: number;
+  steerVisual: number;
+  wheelSpin: number;
+  /** World-space cached pose (zero-GC reads for AI & collision) */
+  x: number;
+  y: number;
+  z: number;
+  fx: number;
+  fz: number;
+  rx: number;
+  rz: number;
+  headingRad: number;
+  /** Overtaking state machine */
+  overtakeState: OvertakeState;
+  overtakeTargetId: number;
+  overtakeTargetIsPlayer: boolean;
+  overtakeTimer: number;
+  overtakeCooldown: number;
+  overtakePhase: number;
+  overtakeLatStart: number;
+  overtakeLatTarget: number;
+  latVelSmoothed: number;
+  /** Horn & player-blocking state */
+  hornPitch: number;
+  hornCooldown: number;
+  highBeamFlashTimer: number;
+  playerBlockTimer: number;
+  /** Stop sign / yield sign hold state */
+  stopHoldTimer: number;
+  stopClearedEdgeId: string;
+  yieldWaitTimer: number;
+  /** Parking lot state machine */
+  parkState: ParkState;
+  parkStallIdx: number;
+  parkTimer: number;
+  parkProgress: number;
+  /** Tractor articulated trailer state */
+  trailerX: number;
+  trailerY: number;
+  trailerZ: number;
+  trailerHeadingRad: number;
 }
 
 export interface TrafficSystem {
   group: THREE.Group;
-  update: (dt: number, playerX: number, playerZ: number) => void;
+  update: (
+    dt: number,
+    elapsed: number,
+    playerX: number,
+    playerY: number,
+    playerZ: number,
+    playerVx?: number,
+    playerVz?: number
+  ) => void;
   setLightsIntensity: (on: boolean) => void;
   checkCollision: (
     carX: number,
+    carY: number,
     carZ: number,
     radius: number
   ) => { hit: boolean; pushX: number; pushZ: number };
   dispose: () => void;
 }
 
-const TRAFFIC_PALETTE = [
-  0x2c3e50,
-  0x8b95a5,
-  0xdbe2e8,
-  0x5b3036,
-  0x1f3d3b,
-  0x4a5568,
-  0xb08b4f,
+const CAR_PALETTE = [
+  0x2c3e50, // Slate blue
+  0x8b95a5, // Silver
+  0xdbe2e8, // Pearl white
+  0x7a2b34, // Bordeaux
+  0x1f4f4b, // Forest teal
+  0x4a5568, // Graphite
+  0xb88f4a, // Champagne gold
+  0x2e5e8a, // Steel blue
+  0xc45c2c, // Terracotta
+  0x363b42, // Charcoal
 ];
 
+const ARCHETYPE_WEIGHTS: Array<{
+  type: Exclude<VehicleArchetype, 'tractor'>;
+  weight: number;
+  speedRange: [number, number];
+}> = [
+  { type: 'sedan', weight: 34, speedRange: [0.92, 1.12] },
+  { type: 'compact', weight: 22, speedRange: [0.78, 0.96] },
+  { type: 'coupe', weight: 18, speedRange: [1.2, 1.38] },
+  { type: 'suv', weight: 16, speedRange: [0.85, 1.05] },
+  { type: 'van', weight: 10, speedRange: [0.68, 0.84] },
+];
+
+// Reusable zero-GC math helpers
+const _fwd = new THREE.Vector3();
+const _up = new THREE.Vector3(0, 1, 0);
+const _carUp = new THREE.Vector3();
+const _right = new THREE.Vector3();
+const _negFwd = new THREE.Vector3();
+const _rot = new THREE.Matrix4();
+
+function sampleEdgeAt(
+  edge: RoadEdge,
+  s: number
+): {
+  x: number;
+  y: number;
+  z: number;
+  tx: number;
+  ty: number;
+  tz: number;
+  rx: number;
+  rz: number;
+} {
+  const samples = edge.samples;
+  const n = samples.length;
+  if (s <= 0) return samples[0];
+  if (s >= edge.length) return samples[n - 1];
+
+  // Binary search on monotonic s
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (samples[mid].s <= s) lo = mid;
+    else hi = mid;
+  }
+  const a = samples[lo];
+  const b = samples[hi];
+  const span = Math.max(0.0001, b.s - a.s);
+  const f = (s - a.s) / span;
+  const tx = a.tx + (b.tx - a.tx) * f;
+  const ty = a.ty + (b.ty - a.ty) * f;
+  const tz = a.tz + (b.tz - a.tz) * f;
+  const hLen = Math.hypot(tx, tz) || 1;
+  return {
+    x: a.x + (b.x - a.x) * f,
+    y: a.y + (b.y - a.y) * f,
+    z: a.z + (b.z - a.z) * f,
+    tx,
+    ty,
+    tz,
+    rx: -tz / hLen,
+    rz: tx / hLen,
+  };
+}
+
+function chooseNextOut(
+  edge: RoadEdge,
+  rng: () => number,
+  isTractor: boolean,
+  network: TrafficNetwork
+): EdgeOutgoing | null {
+  const outs = edge.outgoing;
+  if (outs.length === 0) return null;
+  if (isTractor) {
+    // Tractor stays strictly on the scenic outer coastal highway loop forever!
+    for (const o of outs) {
+      const target = network.edges.get(o.edgeId);
+      if (target && target.isHighwayLoop) return o;
+    }
+    return outs[0];
+  }
+  let totalW = 0;
+  for (const o of outs) totalW += o.weight;
+  let r = rng() * totalW;
+  for (const o of outs) {
+    r -= o.weight;
+    if (r <= 0) return o;
+  }
+  return outs[outs.length - 1];
+}
+
+function computeTurnSide(
+  fromEdge: RoadEdge,
+  out: EdgeOutgoing | null,
+  network: TrafficNetwork
+): 'none' | 'left' | 'right' {
+  if (!out) return 'none';
+  if (out.turn === 'left') return 'left';
+  if (out.turn === 'right' || out.turn === 'exit_rb') return 'right';
+  if (out.turn === 'park') {
+    // Determine whether turning into Lighthouse Street is a left or right turn from current approach!
+    const turnEdge = network.edges.get(out.edgeId);
+    if (!turnEdge || turnEdge.samples.length < 2) return 'right';
+    const a = fromEdge.samples[fromEdge.samples.length - 1];
+    const b = turnEdge.samples[turnEdge.samples.length - 1];
+    return a.rx * b.tx + a.rz * b.tz >= 0 ? 'right' : 'left';
+  }
+  return 'none';
+}
+
+function lerpAngle(a: number, b: number, t: number): number {
+  let diff = b - a;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return a + diff * t;
+}
+
+export type TrafficHornStyle = 'short' | 'double' | 'long';
+export type TrafficHornCallback = (
+  x: number,
+  y: number,
+  z: number,
+  style: TrafficHornStyle,
+  pitch: number
+) => void;
+
 export function createTrafficSystem(
-  lanes: TrafficLane[],
-  seed: number,
+  _legacyLanes: TrafficLane[],
   atlas: CityTextureAtlas,
-  lightsInitiallyOn: boolean
+  lightsInitiallyOn: boolean,
+  island: IslandModel,
+  onHorn?: TrafficHornCallback
 ): TrafficSystem {
-  const rng = createSeededRandom(seed + 777);
+  const rng = createSeededRandom(2026);
   const group = new THREE.Group();
   const disposables: Array<{ dispose: () => void }> = [];
   const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
@@ -51,163 +268,1652 @@ export function createTrafficSystem(
     return m;
   };
 
-  const bodyGeo = trackGeo(new THREE.BoxGeometry(1.9, 0.72, 4.1));
-  const cabinGeo = trackGeo(new THREE.BoxGeometry(1.62, 0.56, 2.05));
-  const wheelGeo = trackGeo(new THREE.CylinderGeometry(0.32, 0.32, 0.24, 12));
-  wheelGeo.rotateZ(Math.PI / 2);
-  const hlGeo = trackGeo(new THREE.BoxGeometry(0.38, 0.14, 0.08));
-  const tlGeo = trackGeo(new THREE.BoxGeometry(1.48, 0.12, 0.08));
-  const poolGeo = trackGeo(new THREE.PlaneGeometry(9.6, 14.5));
-  const shadowGeo = trackGeo(new THREE.PlaneGeometry(2.8, 5.1));
-
-  const glassMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x0d1522, roughness: 0.14, metalness: 0.35 })
-  );
-  const tireMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x121417, roughness: 0.9, metalness: 0.05 })
-  );
-  const hlMat = trackMat(
-    new THREE.MeshBasicMaterial({ color: lightsInitiallyOn ? 0xfff3d1 : 0x8e96a3 })
-  );
-  const tlMat = trackMat(
-    new THREE.MeshBasicMaterial({ color: lightsInitiallyOn ? 0xff3b30 : 0x7a1c1c })
-  );
-  const hlPoolMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      map: atlas.headlightPoolMap,
-      transparent: true,
-      opacity: lightsInitiallyOn ? 0.42 : 0,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
-    })
-  );
-  const shadowMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      map: atlas.contactShadowMap,
-      transparent: true,
-      opacity: 0.55,
-      depthWrite: false,
-    })
-  );
-
+  const shared = createSharedTrafficAssets(atlas, lightsInitiallyOn);
+  const network = buildTrafficNetwork(island);
   const vehicles: TrafficVehicle[] = [];
-  const count = Math.min(20, Math.max(10, Math.floor(lanes.length * 0.65)));
+  const stallReservedBy = new Array<number>(network.parkingStalls.length).fill(-1);
+  let headlightsGlobalOn = lightsInitiallyOn;
+  let nextId = 1;
 
-  for (let i = 0; i < count; i++) {
-    const lane = lanes[i % lanes.length];
-    const g = new THREE.Group();
-    const paint = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: pick(rng, TRAFFIC_PALETTE),
-        roughness: 0.32,
-        metalness: 0.55,
-      })
-    );
-
-    const body = new THREE.Mesh(bodyGeo, paint);
-    body.position.y = 0.66;
-    body.castShadow = true;
-
-    const cabin = new THREE.Mesh(cabinGeo, glassMat);
-    cabin.position.set(0, 1.24, 0.12);
-
-    const roofCap = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.5, 0.1, 1.55)),
-      paint
-    );
-    roofCap.position.set(0, 1.52, 0.14);
-
-    for (const [wx, wz] of [
-      [-0.92, -1.25],
-      [0.92, -1.25],
-      [-0.92, 1.25],
-      [0.92, 1.25],
-    ]) {
-      const w = new THREE.Mesh(wheelGeo, tireMat);
-      w.position.set(wx, 0.32, wz);
-      g.add(w);
+  const pickArchetype = () => {
+    let total = 0;
+    for (const a of ARCHETYPE_WEIGHTS) total += a.weight;
+    let r = rng() * total;
+    for (const a of ARCHETYPE_WEIGHTS) {
+      r -= a.weight;
+      if (r <= 0) return a;
     }
+    return ARCHETYPE_WEIGHTS[0];
+  };
 
-    for (const sx of [-0.62, 0.62]) {
-      const hl = new THREE.Mesh(hlGeo, hlMat);
-      hl.position.set(sx, 0.68, -2.06);
-      g.add(hl);
+  const applyPoseToMesh = (
+    v: TrafficVehicle,
+    px: number,
+    py: number,
+    pz: number,
+    tx: number,
+    ty: number,
+    tz: number
+  ) => {
+    _fwd.set(tx, ty, tz).normalize();
+    _right.crossVectors(_fwd, _up).normalize();
+    _carUp.crossVectors(_right, _fwd).normalize();
+    _negFwd.copy(_fwd).negate();
+    _rot.makeBasis(_right, _carUp, _negFwd);
+    v.model.group.position.set(px, py, pz);
+    v.model.group.quaternion.setFromRotationMatrix(_rot);
+
+    v.x = px;
+    v.y = py;
+    v.z = pz;
+    v.fx = _fwd.x;
+    v.fz = _fwd.z;
+    v.rx = _right.x;
+    v.rz = _right.z;
+    // Note: heading = 0 faces -Z -> atan2(-fx, -fz)
+    v.headingRad = Math.atan2(-_fwd.x, -_fwd.z);
+  };
+
+  const applyFlatPose = (v: TrafficVehicle, x: number, y: number, z: number, headingRad: number) => {
+    const fx = -Math.sin(headingRad);
+    const fz = -Math.cos(headingRad);
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    v.fx = fx;
+    v.fz = fz;
+    v.rx = Math.cos(headingRad);
+    v.rz = -Math.sin(headingRad);
+    v.headingRad = headingRad;
+    v.model.group.position.set(x, y, z);
+    v.model.group.rotation.set(0, headingRad, 0);
+  };
+
+  const updateTrailerTransform = (v: TrafficVehicle, dt: number) => {
+    const tg = v.model.lights.trailerGroup;
+    if (!tg) return;
+    // Hitch point at rear of tractor
+    const hitchX = v.x - v.fx * 1.9;
+    const hitchZ = v.z - v.fz * 1.9;
+    const dx = hitchX - v.trailerX;
+    const dz = hitchZ - v.trailerZ;
+    const dist = Math.hypot(dx, dz);
+    if (dist > 0.01) {
+      const desiredHeading = Math.atan2(-dx, -dz);
+      v.trailerHeadingRad = lerpAngle(
+        v.trailerHeadingRad,
+        desiredHeading,
+        1 - Math.exp(-8 * Math.max(0.016, dt))
+      );
     }
-    const tl = new THREE.Mesh(tlGeo, tlMat);
-    tl.position.set(0, 0.72, 2.06);
+    const tfx = -Math.sin(v.trailerHeadingRad);
+    const tfz = -Math.cos(v.trailerHeadingRad);
+    // Keep hitch pin locked accurately behind tractor drawbar (length ~3.0m)
+    v.trailerX = hitchX - tfx * 3.0;
+    v.trailerZ = hitchZ - tfz * 3.0;
+    const surf = island.getDriveSurface(v.trailerX, v.trailerZ, v.y);
+    v.trailerY = THREE.MathUtils.damp(v.trailerY, surf.y, 12, Math.max(0.016, dt));
+    tg.position.set(v.trailerX, v.trailerY, v.trailerZ);
+    tg.rotation.set(0, v.trailerHeadingRad, 0);
 
-    const hlPool = new THREE.Mesh(poolGeo, hlPoolMat);
-    hlPool.rotation.x = -Math.PI / 2;
-    hlPool.position.set(0, 0.045, -8.85);
+    if (v.model.lights.trailerWheels) {
+      const spin = -v.wheelSpin * (v.model.wheelRadius / 0.46);
+      for (const tw of v.model.lights.trailerWheels) {
+        tw.rotation.x = spin;
+      }
+    }
+  };
 
-    const sh = new THREE.Mesh(shadowGeo, shadowMat);
-    sh.rotation.x = -Math.PI / 2;
-    sh.position.y = 0.025;
+  const spawnOnEdge = (
+    edgeId: string,
+    sFrac: number,
+    options?: {
+      isTractor?: boolean;
+      forcedArchetype?: Exclude<VehicleArchetype, 'tractor'>;
+      forcedSpeedFactor?: number;
+      forcedColor?: number;
+    }
+  ): TrafficVehicle | null => {
+    const edge = network.edges.get(edgeId);
+    if (!edge) return null;
+    const isTractor = options?.isTractor ?? false;
 
-    g.add(body, cabin, roofCap, tl, hlPool, sh);
+    let model: BuiltVehicleModel;
+    let archetype: VehicleArchetype;
+    let speedFactor: number;
 
-    const pos = randRange(rng, lane.min, lane.max);
-    const speed = randRange(rng, 7.5, 13.5);
-
-    if (lane.axis === 'z') {
-      g.position.set(lane.coord, 0, pos);
-      g.rotation.y = lane.dir === -1 ? 0 : Math.PI;
+    if (isTractor) {
+      archetype = 'tractor';
+      model = buildTractorModel(shared, headlightsGlobalOn, trackGeo, trackMat);
+      speedFactor = 1.0;
+      if (model.lights.trailerGroup) group.add(model.lights.trailerGroup);
     } else {
-      g.position.set(pos, 0, lane.coord);
-      g.rotation.y = lane.dir === -1 ? Math.PI / 2 : -Math.PI / 2;
+      const arch = options?.forcedArchetype
+        ? ARCHETYPE_WEIGHTS.find((a) => a.type === options.forcedArchetype) ?? ARCHETYPE_WEIGHTS[0]
+        : pickArchetype();
+      archetype = arch.type;
+      speedFactor = options?.forcedSpeedFactor ?? randRange(rng, arch.speedRange[0], arch.speedRange[1]);
+      model = buildNpcCarModel(
+        arch.type,
+        options?.forcedColor ?? pick(rng, CAR_PALETTE),
+        shared,
+        headlightsGlobalOn,
+        trackGeo,
+        trackMat
+      );
     }
 
-    group.add(g);
-    vehicles.push({ group: g, lane, pos, speed, length: 4.4 });
+    const s = Math.max(0.2, Math.min(edge.length - 0.5, edge.length * sFrac));
+    const pt = sampleEdgeAt(edge, s);
+    const v: TrafficVehicle = {
+      id: nextId++,
+      kind: isTractor ? 'tractor' : 'car',
+      archetype,
+      model,
+      edge,
+      s,
+      plannedOut: chooseNextOut(edge, rng, isTractor, network),
+      speedFactor,
+      speed: isTractor ? 7.6 : Math.min(edge.speedLimit * speedFactor, 18),
+      braking: false,
+      blinker: 'none',
+      lateralOffset: 0,
+      steerVisual: 0,
+      wheelSpin: 0,
+      x: pt.x,
+      y: pt.y,
+      z: pt.z,
+      fx: pt.tx,
+      fz: pt.tz,
+      rx: pt.rx,
+      rz: pt.rz,
+      headingRad: Math.atan2(-pt.tx, -pt.tz),
+      overtakeState: 'none',
+      overtakeTargetId: -1,
+      overtakeTargetIsPlayer: false,
+      overtakeTimer: 0,
+      overtakeCooldown: randRange(rng, 0.5, 2.5),
+      overtakePhase: 0,
+      overtakeLatStart: 0,
+      overtakeLatTarget: 0,
+      latVelSmoothed: 0,
+      hornPitch: isTractor
+        ? 0.72
+        : archetype === 'van' || archetype === 'suv'
+          ? randRange(rng, 0.82, 0.92)
+          : archetype === 'coupe' || archetype === 'compact'
+            ? randRange(rng, 1.06, 1.18)
+            : randRange(rng, 0.94, 1.06),
+      hornCooldown: randRange(rng, 0.5, 2.0),
+      highBeamFlashTimer: 0,
+      playerBlockTimer: 0,
+      stopHoldTimer: 0,
+      stopClearedEdgeId: '',
+      yieldWaitTimer: 0,
+      parkState: 'driving',
+      parkStallIdx: -1,
+      parkTimer: 0,
+      parkProgress: 0,
+      trailerX: pt.x - pt.tx * 5.0,
+      trailerY: pt.y,
+      trailerZ: pt.z - pt.tz * 5.0,
+      trailerHeadingRad: Math.atan2(-pt.tx, -pt.tz),
+    };
+
+    applyPoseToMesh(v, pt.x, pt.y, pt.z, pt.tx, pt.ty, pt.tz);
+    if (isTractor) {
+      updateTrailerTransform(v, 0.1);
+    }
+    group.add(model.group);
+    vehicles.push(v);
+    return v;
+  };
+
+  // --- 1. Spawn Hero Tractor + Convoy directly on the Coastal Highway so it's immediately alive! ---
+  spawnOnEdge('hw_cw_c_64_162__c_144_162', 0.55, { isTractor: true });
+  // Two fast/medium cars following right behind the tractor creating an authentic moving queue!
+  spawnOnEdge('hw_cw_c_64_162__c_144_162', 0.34, {
+    forcedArchetype: 'coupe',
+    forcedSpeedFactor: 1.32,
+  });
+  spawnOnEdge('hw_cw_c_64_162__c_144_162', 0.14, {
+    forcedArchetype: 'sedan',
+    forcedSpeedFactor: 1.05,
+  });
+
+  // --- 2. Pre-park 2 cars in the Lighthouse Village Parking Lot (3 stalls stay free for newcomers & player!) ---
+  const preParkStalls = [1, 3];
+  for (const stallIdx of preParkStalls) {
+    const stall = network.parkingStalls[stallIdx];
+    const arch = pickArchetype();
+    const model = buildNpcCarModel(arch.type, pick(rng, CAR_PALETTE), shared, false, trackGeo, trackMat);
+    const v: TrafficVehicle = {
+      id: nextId++,
+      kind: 'car',
+      archetype: arch.type,
+      model,
+      edge: network.edges.get(network.lotExitEdgeId)!,
+      s: 0,
+      plannedOut: null,
+      speedFactor: randRange(rng, arch.speedRange[0], arch.speedRange[1]),
+      speed: 0,
+      braking: false,
+      blinker: 'none',
+      lateralOffset: 0,
+      steerVisual: 0,
+      wheelSpin: 0,
+      x: stall.x,
+      y: stall.y,
+      z: stall.z,
+      fx: 0,
+      fz: 1,
+      rx: -1,
+      rz: 0,
+      headingRad: stall.headingRad,
+      overtakeState: 'none',
+      overtakeTargetId: -1,
+      overtakeTargetIsPlayer: false,
+      overtakeTimer: 0,
+      overtakeCooldown: 4,
+      overtakePhase: 0,
+      overtakeLatStart: 0,
+      overtakeLatTarget: 0,
+      latVelSmoothed: 0,
+      hornPitch: randRange(rng, 0.92, 1.12),
+      hornCooldown: 3,
+      highBeamFlashTimer: 0,
+      playerBlockTimer: 0,
+      stopHoldTimer: 0,
+      stopClearedEdgeId: '',
+      yieldWaitTimer: 0,
+      parkState: 'parked',
+      parkStallIdx: stallIdx,
+      parkTimer: randRange(rng, 10, 26),
+      parkProgress: 0,
+      trailerX: 0,
+      trailerY: 0,
+      trailerZ: 0,
+      trailerHeadingRad: 0,
+    };
+    stallReservedBy[stallIdx] = v.id;
+    applyFlatPose(v, stall.x, stall.y, stall.z, stall.headingRad);
+    v.model.lights.hlPool.visible = false;
+    group.add(model.group);
+    vehicles.push(v);
   }
+
+  // --- 3. Distribute Varied NPC Cars across Highway, City Grid, Roundabout & East Village ---
+  const highwaySpawnEdges = network.edgeList
+    .filter((e) => e.kind === 'highway' && e.length > 80)
+    .map((e) => e.id);
+
+  // Place 18 cars across the long coastal highway stretches (both directions)
+  for (let i = 0; i < 18; i++) {
+    const eid = highwaySpawnEdges[i % highwaySpawnEdges.length];
+    spawnOnEdge(eid, randRange(rng, 0.12, 0.85));
+  }
+
+  // Place 12 cars inside the city grid (near signalized intersections & roundabout!)
+  const citySpawnEdges = network.edgeList
+    .filter((e) => e.kind === 'city' && e.length > 26)
+    .map((e) => e.id);
+  for (let i = 0; i < 12; i++) {
+    const eid = citySpawnEdges[Math.floor((i / 12) * citySpawnEdges.length) % citySpawnEdges.length];
+    spawnOnEdge(eid, randRange(rng, 0.15, 0.72));
+  }
+
+  // Place 2 cars circling the central roundabout
+  spawnOnEdge('rb_ring_s_e', 0.4);
+  spawnOnEdge('rb_ring_n_w', 0.4);
+
+  // Place 3 cars in the East Coastal Village heading toward Lighthouse Street & parking lot!
+  spawnOnEdge('vl_v_712_146__v_712_0', 0.35);
+  spawnOnEdge('vl_v_712_-152__v_712_0', 0.55);
+  spawnOnEdge('lh_v_712_0__lh_lot', 0.3);
+
+  // Helper: find a free parking stall (checks both NPC reservations AND player's car!)
+  const findFreeStall = (playerX: number, playerZ: number): number => {
+    const free: number[] = [];
+    for (const stall of network.parkingStalls) {
+      if (stallReservedBy[stall.index] !== -1) continue;
+      // Don't park on top of the player!
+      if (Math.hypot(playerX - stall.x, playerZ - stall.z) < 3.6) continue;
+      free.push(stall.index);
+    }
+    if (free.length === 0) return -1;
+    return free[Math.floor(rng() * free.length)];
+  };
+
+  const advanceToNextEdge = (v: TrafficVehicle, leftover: number) => {
+    const prevEdge = v.edge;
+    let chosen = v.plannedOut;
+    if (!chosen) {
+      chosen = chooseNextOut(prevEdge, rng, v.kind === 'tractor', network);
+    }
+    if (!chosen) {
+      v.s = 0;
+      v.plannedOut = chooseNextOut(prevEdge, rng, v.kind === 'tractor', network);
+      return;
+    }
+    const nextEdge = network.edges.get(chosen.edgeId);
+    if (!nextEdge) {
+      v.s = 0;
+      return;
+    }
+    v.edge = nextEdge;
+    v.s = Math.min(nextEdge.length - 0.1, Math.max(0, leftover));
+    v.plannedOut = chooseNextOut(nextEdge, rng, v.kind === 'tractor', network);
+
+    // If vehicle just transitioned onto a non-overtake edge, finish merging smoothly
+    const keepBypass =
+      v.overtakeTargetIsPlayer && nextEdge.kind !== 'turn' && nextEdge.kind !== 'roundabout';
+    if (!nextEdge.canOvertake && !keepBypass && v.overtakeState !== 'none' && v.overtakeState !== 'moving_in') {
+      v.overtakeState = 'moving_in';
+      v.overtakePhase = 0;
+      v.overtakeLatStart = v.lateralOffset;
+      v.overtakeLatTarget = 0;
+    }
+    if (nextEdge.id !== v.stopClearedEdgeId) {
+      v.stopHoldTimer = 0;
+      v.yieldWaitTimer = 0;
+    }
+  };
+
+  // Compute safe world-space gap to any vehicle, trailer, or player in front of `v`
+  const checkObstacleAhead = (
+    v: TrafficVehicle,
+    playerX: number,
+    playerY: number,
+    playerZ: number,
+    playerVx: number,
+    playerVz: number
+  ): {
+    gap: number;
+    obsSpeed: number;
+    obsId: number;
+    obsHalfLen: number;
+    obsIsStoppedAtSignal: boolean;
+    playerBlockingStop: boolean;
+  } => {
+    let bestGap = Infinity;
+    let bestSpeed = 999;
+    let bestId = -1;
+    let bestHalfLen = 2.0;
+    let bestStoppedSig = false;
+
+    const myLatLane = v.lateralOffset;
+
+    const testBox = (
+      ox: number,
+      oy: number,
+      oz: number,
+      ohLen: number,
+      ohWid: number,
+      ospeed: number,
+      ofx: number,
+      ofz: number,
+      id: number,
+      isSigStop: boolean
+    ) => {
+      if (Math.abs(v.y - oy) > 2.8) return;
+      const dx = ox - v.x;
+      const dz = oz - v.z;
+      const along = dx * v.fx + dz * v.fz;
+      if (along <= 0.2 || along > 48) return;
+      const latDiff = Math.abs(dx * v.rx + dz * v.rz);
+      const laneThresh = v.model.halfWidth + ohWid + 0.55;
+      if (latDiff > laneThresh) return;
+      // Ignore oncoming vehicles unless we are actively in the oncoming lane
+      const headingDot = v.fx * ofx + v.fz * ofz;
+      if (headingDot < -0.4 && Math.abs(myLatLane) < 2.2) return;
+
+      const gap = along - (v.model.halfLength + ohLen);
+      if (gap < bestGap) {
+        bestGap = gap;
+        bestSpeed = headingDot >= 0 ? ospeed : 0;
+        bestId = id;
+        bestHalfLen = ohLen;
+        bestStoppedSig = isSigStop;
+      }
+    };
+
+    // Other NPC vehicles (and tractor trailer!)
+    for (const o of vehicles) {
+      if (o.id === v.id) continue;
+      if (o.parkState === 'parked') continue;
+      const isSigStopped =
+        o.speed < 0.8 && o.edge.signalStop !== null && o.edge.signalStop.stopS - o.s < 26;
+      testBox(
+        o.x,
+        o.y,
+        o.z,
+        o.model.halfLength,
+        o.model.halfWidth,
+        o.speed,
+        o.fx,
+        o.fz,
+        o.id,
+        isSigStopped
+      );
+      if (o.kind === 'tractor' && o.model.lights.trailerGroup) {
+        testBox(
+          o.trailerX,
+          o.trailerY,
+          o.trailerZ,
+          2.2,
+          1.15,
+          o.speed,
+          -Math.sin(o.trailerHeadingRad),
+          -Math.cos(o.trailerHeadingRad),
+          o.id,
+          isSigStopped
+        );
+      }
+    }
+
+    // Compute player speed & direction for generous early awareness
+    const pSpeed = Math.hypot(playerVx, playerVz);
+    const pfx = pSpeed > 0.5 ? playerVx / pSpeed : v.fx;
+    const pfz = pSpeed > 0.5 ? playerVz / pSpeed : v.fz;
+
+    // Dedicated extra-polite player check (wider lateral margin, longer braking zone, zero shoving!)
+    // Skipped laterally ONLY when this NPC is actively steering around the stopped player with safe clearance.
+    let playerBlockingStop = false;
+    if (Math.abs(v.y - playerY) <= 3.0) {
+      const roadPt = sampleEdgeAt(v.edge, v.s);
+      const playerRoadLat = (playerX - roadPt.x) * roadPt.rx + (playerZ - roadPt.z) * roadPt.rz;
+      const bypassingWithClearance =
+        v.overtakeTargetIsPlayer &&
+        (v.overtakeState === 'moving_out' || v.overtakeState === 'passing' || v.overtakeState === 'moving_in') &&
+        Math.abs(v.lateralOffset - playerRoadLat) > v.model.halfWidth + 1.65;
+
+      if (!bypassingWithClearance) {
+        const pdx = playerX - v.x;
+        const pdz = playerZ - v.z;
+        const pAlong = pdx * v.fx + pdz * v.fz;
+        const pLat = Math.abs(pdx * v.rx + pdz * v.rz);
+        const headingDot = v.fx * pfx + v.fz * pfz;
+        const passingOncoming =
+          headingDot < -0.4 && pSpeed > 2.5 && Math.abs(myLatLane) < 1.5;
+        // Generous stop bubble when player is stopped/slow/crossing; tighter when passing cleanly in opposite lane
+        const stopBubbleLat = passingOncoming ? v.model.halfWidth + 1.45 : v.model.halfWidth + 2.35;
+        if (pAlong > 0.1 && pAlong < v.model.halfLength + 9.2 && pLat < stopBubbleLat) {
+          playerBlockingStop = true;
+        }
+        // Longer smooth anticipation zone so NPC brakes early and NEVER creeps into the player!
+        const followLat = passingOncoming ? v.model.halfWidth + 1.35 : v.model.halfWidth + 2.15;
+        if (pAlong > 0.1 && pAlong < 64 && pLat < followLat) {
+          const gap = pAlong - (v.model.halfLength + 2.5);
+          if (gap < bestGap) {
+            bestGap = gap;
+            bestSpeed = headingDot >= 0.2 ? pSpeed : 0;
+            bestId = -999;
+            bestHalfLen = 2.5;
+            bestStoppedSig = false;
+          }
+        }
+      }
+    }
+
+    return {
+      gap: bestGap,
+      obsSpeed: bestSpeed,
+      obsId: bestId,
+      obsHalfLen: bestHalfLen,
+      obsIsStoppedAtSignal: bestStoppedSig,
+      playerBlockingStop,
+    };
+  };
+
+  // Walk road curvature ahead along current + next highway edge to forbid blind-curve overtaking!
+  const isRoadStraightEnoughForOvertake = (v: TrafficVehicle, lookAheadDist = 115): boolean => {
+    const startPt = sampleEdgeAt(v.edge, v.s);
+    const baseTx = startPt.tx;
+    const baseTz = startPt.tz;
+    const step = 12;
+    let walked = 0;
+    let curEdge: RoadEdge | undefined = v.edge;
+    let curS = v.s + step;
+    while (curEdge && walked < lookAheadDist) {
+      if (curS <= curEdge.length) {
+        const p = sampleEdgeAt(curEdge, curS);
+        const dot = p.tx * baseTx + p.tz * baseTz;
+        // More than ~18 degrees curve ahead = blind curve -> NO overtaking!
+        if (dot < 0.945) return false;
+        curS += step;
+        walked += step;
+      } else {
+        const carry = curS - curEdge.length;
+        curEdge = curEdge.nextHighwayEdgeId
+          ? network.edges.get(curEdge.nextHighwayEdgeId)
+          : undefined;
+        curS = carry;
+      }
+    }
+    return true;
+  };
+
+  // Curved-spline + world-space oncoming lane safety check so cars NEVER drive through oncoming traffic on curves!
+  const isOvertakeLaneClear = (
+    v: TrafficVehicle,
+    leftLatOffset: number,
+    playerX: number,
+    playerY: number,
+    playerZ: number,
+    horizonDist = 160,
+    ignorePlayer = false
+  ): boolean => {
+    // 1. Check actual curved opposing lane along `oppositeEdgeId` + chained preceding highway edge!
+    // Note: an oncoming vehicle travelling toward us approaches along `oppEdge` toward `s = oppEdge.length`
+    // at our current position `(oppS ≈ edge.length - v.s)`.
+    const checkOppChain = (oppEdge: RoadEdge | undefined, myPosOnOpp: number) => {
+      if (!oppEdge) return true;
+      // Incoming traffic toward us sits at `s` SMALLER than `myPosOnOpp` (heading toward larger `s` = toward us!)
+      const minS = myPosOnOpp - horizonDist;
+      const maxS = myPosOnOpp + 22; // include cars that just passed or are beside us
+      for (const o of vehicles) {
+        if (o.id === v.id || o.id === v.overtakeTargetId || o.parkState === 'parked') continue;
+        if (o.edge.id === oppEdge.id) {
+          if (o.s >= minS && o.s <= maxS) return false;
+        } else if (o.edge.nextHighwayEdgeId === oppEdge.id) {
+          // Oncoming car on the previous opposing highway segment approaching oppEdge!
+          const distBeforeOpp = o.edge.length - o.s;
+          const totalDistAhead = myPosOnOpp + distBeforeOpp;
+          if (totalDistAhead >= -20 && totalDistAhead <= horizonDist) return false;
+        }
+      }
+      return true;
+    };
+
+    if (v.edge.oppositeEdgeId && leftLatOffset < -0.5) {
+      const opp = network.edges.get(v.edge.oppositeEdgeId);
+      if (opp) {
+        const myPosOnOpp = Math.max(0, Math.min(opp.length, opp.length - v.s));
+        if (!checkOppChain(opp, myPosOnOpp)) return false;
+      }
+    }
+
+    // Also check if another car on our SAME highway edge is already overtaking/bypassing in that lane!
+    for (const o of vehicles) {
+      if (o.id === v.id || o.id === v.overtakeTargetId || o.parkState === 'parked') continue;
+      if (o.edge.id === v.edge.id && Math.abs(o.lateralOffset - leftLatOffset) < 2.1) {
+        const ds = o.s - v.s;
+        if (ds > -18 && ds < 60 && Math.abs(o.lateralOffset) > 1.2) return false;
+      }
+    }
+
+    // 2. Also check world-space corridor (catches trailers, turning cars, AND the player car when not bypassing player!)
+    const checkWorldOther = (
+      ox: number,
+      oy: number,
+      oz: number,
+      oHalfLen: number,
+      oHalfW: number,
+      extraAhead: number
+    ) => {
+      if (Math.abs(v.y - oy) > 3.5) return true;
+      const dx = ox - v.x;
+      const dz = oz - v.z;
+      const along = dx * v.fx + dz * v.fz;
+      if (along < -14 - oHalfLen || along > extraAhead + oHalfLen) return true;
+      const lat = dx * v.rx + dz * v.rz;
+      if (Math.abs(lat - leftLatOffset) < v.model.halfWidth + oHalfW + 2.0) {
+        return false;
+      }
+      return true;
+    };
+
+    for (const o of vehicles) {
+      if (o.id === v.id || o.id === v.overtakeTargetId || o.parkState === 'parked') continue;
+      const ahead = o.fx * v.fx + o.fz * v.fz < -0.2 ? horizonDist : 60;
+      if (!checkWorldOther(o.x, o.y, o.z, o.model.halfLength, o.model.halfWidth, ahead)) return false;
+      if (o.kind === 'tractor' && o.model.lights.trailerGroup) {
+        if (!checkWorldOther(o.trailerX, o.trailerY, o.trailerZ, 2.5, 1.3, ahead)) return false;
+      }
+    }
+    // Never overtake into the player on the left/oncoming lane (unless specifically bypassing the stopped player!)
+    if (!ignorePlayer && !checkWorldOther(playerX, playerY, playerZ, 2.8, 1.6, 155)) return false;
+    return true;
+  };
+
+  const triggerHorn = (
+    v: TrafficVehicle,
+    style: TrafficHornStyle,
+    cooldown = 5.5
+  ) => {
+    if (v.hornCooldown > 0) return;
+    v.hornCooldown = cooldown;
+    v.highBeamFlashTimer = style === 'double' ? 0.48 : style === 'long' ? 0.56 : 0.32;
+    onHorn?.(v.x, v.y, v.z, style, v.hornPitch);
+  };
+
+  // Check if an intersection or turn ahead is genuinely clear of cross-traffic, oncoming cars & the player!
+  const isIntersectionTurnClear = (
+    v: TrafficVehicle,
+    turnSide: 'none' | 'left' | 'right',
+    isControlledStopOrYield: boolean,
+    playerX: number,
+    playerY: number,
+    playerZ: number,
+    playerVx: number,
+    playerVz: number
+  ): boolean => {
+    const endPt = v.edge.samples[v.edge.samples.length - 1];
+    // Approximate junction center slightly ahead of the stopped edge end
+    const jx = endPt.x + endPt.tx * 9.5;
+    const jz = endPt.z + endPt.tz * 9.5;
+    const needCrossCheck = isControlledStopOrYield || turnSide !== 'none';
+    if (!needCrossCheck) return true;
+
+    // 1. Always give the player absolute right-of-way inside or approaching the junction!
+    if (Math.abs(v.y - playerY) <= 3.2) {
+      const pdx = playerX - jx;
+      const pdz = playerZ - jz;
+      const pDist = Math.hypot(pdx, pdz);
+      if (pDist < 15.5) return false; // player is in or right next to junction!
+      if (pDist < 48) {
+        const pSpd = Math.hypot(playerVx, playerVz);
+        if (pSpd > 2.0) {
+          const toJx = -pdx / pDist;
+          const toJz = -pdz / pDist;
+          const closing = (playerVx * toJx + playerVz * toJz) / pSpd;
+          if (closing > 0.35) return false; // player is heading into the junction!
+        }
+      }
+    }
+
+    // 2. Check other NPC vehicles inside the junction conflict zone or approaching with priority!
+    const isMajorHighwayEntry =
+      v.edge.controlSign &&
+      (v.edge.toNode.endsWith('_162') ||
+        v.edge.toNode.endsWith('_-164') ||
+        v.edge.toNode === 'v_712_146' ||
+        v.edge.toNode === 'v_712_-152');
+    const crossLookDist = isMajorHighwayEntry ? 56 : 36;
+
+    for (const o of vehicles) {
+      if (o.id === v.id || o.parkState === 'parked') continue;
+      if (Math.abs(v.y - o.y) > 3.0) continue;
+
+      const checkPoint = (ox: number, oz: number, ofx: number, ofz: number, ospeed: number) => {
+        const dx = ox - jx;
+        const dz = oz - jz;
+        const dist = Math.hypot(dx, dz);
+        // Someone physically occupying the junction right now!
+        if (dist < 13.5) {
+          const dotMine = v.fx * ofx + v.fz * ofz;
+          // Ignore cars moving identically right ahead in our own lane (already handled by car-following)
+          if (dotMine > 0.7 && (ox - v.x) * v.fx + (oz - v.z) * v.fz > 0) return true;
+          return false;
+        }
+        // Someone fast approaching on a crossing or oncoming road
+        if (dist < crossLookDist && ospeed > 2.2) {
+          const toJx = -dx / dist;
+          const toJz = -dz / dist;
+          const closing = ofx * toJx + ofz * toJz;
+          if (closing > 0.52) {
+            const headingDot = v.fx * ofx + v.fz * ofz;
+            // Crossing traffic OR oncoming traffic when turning left!
+            if (Math.abs(headingDot) < 0.45 && (isControlledStopOrYield || turnSide !== 'right')) {
+              return false;
+            }
+            if (headingDot < -0.45 && turnSide === 'left' && dist < 38) {
+              return false;
+            }
+          }
+        }
+        return true;
+      };
+
+      if (!checkPoint(o.x, o.z, o.fx, o.fz, o.speed)) return false;
+      if (o.kind === 'tractor' && o.model.lights.trailerGroup) {
+        if (
+          !checkPoint(
+            o.trailerX,
+            o.trailerZ,
+            -Math.sin(o.trailerHeadingRad),
+            -Math.cos(o.trailerHeadingRad),
+            o.speed
+          )
+        ) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  };
+
+  // Soft roundabout yield check so cars entering the ring wait briefly for cars inside (and the player!)
+  const shouldYieldAtRoundabout = (
+    v: TrafficVehicle,
+    playerX: number,
+    playerY: number,
+    playerZ: number
+  ): boolean => {
+    if (!v.edge.outgoing.some((o) => o.edgeId.startsWith('rb_ent_'))) return false;
+    if (v.edge.length - v.s > 13.0) return false;
+    if (Math.abs(v.y - playerY) <= 3.0) {
+      const pd = Math.hypot(playerX - v.x, playerZ - v.z);
+      if (pd < 18.0) {
+        const along = (playerX - v.x) * v.fx + (playerZ - v.z) * v.fz;
+        if (along > -2 && along < 16) return true;
+      }
+    }
+    for (const o of vehicles) {
+      if (o.id === v.id || !o.edge.isRoundaboutRing) continue;
+      const dx = o.x - v.x;
+      const dz = o.z - v.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist < 18.5) {
+        const along = dx * v.fx + dz * v.fz;
+        if (along > -3 && along < 15) return true;
+      }
+    }
+    return false;
+  };
+
+  const updateLightVisuals = (v: TrafficVehicle, blinkOn: boolean) => {
+    const l = v.model.lights;
+    const isParked = v.parkState === 'parked';
+    const flashingHighBeam = !isParked && v.highBeamFlashTimer > 0;
+
+    l.hlMat.color.setHex(
+      flashingHighBeam
+        ? 0xffffff
+        : !isParked && headlightsGlobalOn
+          ? 0xfff3d1
+          : isParked
+            ? 0x525a66
+            : 0x8e96a3
+    );
+    l.hlPool.visible = flashingHighBeam || (!isParked && headlightsGlobalOn);
+
+    // Individual brake light brightness!
+    if (isParked) {
+      l.tlMat.color.setHex(0x4a1616);
+    } else if (v.braking) {
+      l.tlMat.color.setHex(0xff2929);
+    } else {
+      l.tlMat.color.setHex(headlightsGlobalOn ? 0xb52424 : 0x5e1818);
+    }
+
+    // Crisp amber left / right / hazard blinkers!
+    const leftActive = blinkOn && (v.blinker === 'left' || v.blinker === 'hazard');
+    const rightActive = blinkOn && (v.blinker === 'right' || v.blinker === 'hazard');
+    l.blinkerLeftMat.color.setHex(leftActive ? 0xffb300 : 0x3f2a08);
+    l.blinkerRightMat.color.setHex(rightActive ? 0xffb300 : 0x3f2a08);
+  };
+
+  const updateParkingLotBehavior = (
+    v: TrafficVehicle,
+    dt: number,
+    playerX: number,
+    playerZ: number
+  ) => {
+    const pkY = LIGHTHOUSE_Y + 0.055;
+    const lotEntryX = LIGHTHOUSE_PARKING.x - 16; // 808
+
+    if (v.parkState === 'entering_lot') {
+      const stall = network.parkingStalls[v.parkStallIdx];
+      if (!stall) {
+        v.parkState = 'lot_uturn';
+        v.parkProgress = 0;
+        return;
+      }
+      // Drive East along aisle (z = 1.4) until x = stall.aisleX - 2.6
+      const targetX = stall.aisleX - 2.4;
+      const dist = targetX - v.x;
+      v.braking = dist < 6.0;
+      v.blinker = dist < 11.5 ? 'right' : 'none';
+      const targetSpeed = Math.max(2.6, Math.min(6.2, dist * 0.9));
+      v.speed = THREE.MathUtils.damp(v.speed, targetSpeed, 4.5, dt);
+      const nextX = v.x + v.speed * dt;
+      const nextZ = THREE.MathUtils.damp(v.z, stall.aisleZ, 4.0, dt);
+      applyFlatPose(v, nextX, pkY, nextZ, -Math.PI / 2); // Heading East (+X)
+      v.wheelSpin -= (v.speed / v.model.wheelRadius) * dt;
+      for (const w of v.model.wheels) w.rotation.x = v.wheelSpin;
+      if (nextX >= targetX) {
+        v.parkState = 'parking_in';
+        v.parkProgress = 0;
+      }
+      return;
+    }
+
+    if (v.parkState === 'parking_in') {
+      const stall = network.parkingStalls[v.parkStallIdx];
+      v.parkProgress = Math.min(1, v.parkProgress + dt * 0.42);
+      const t = v.parkProgress;
+      const omt = 1 - t;
+      // Smooth quadratic curve into the parking stall nose-first facing South (+Z)
+      const p0x = stall.aisleX - 2.4;
+      const p0z = stall.aisleZ;
+      const cpx = stall.x;
+      const cpz = stall.aisleZ + 0.5;
+      const p1x = stall.x;
+      const p1z = stall.z;
+      const nx = omt * omt * p0x + 2 * omt * t * cpx + t * t * p1x;
+      const nz = omt * omt * p0z + 2 * omt * t * cpz + t * t * p1z;
+      const dx = 2 * omt * (cpx - p0x) + 2 * t * (p1x - cpx);
+      const dz = 2 * omt * (cpz - p0z) + 2 * t * (p1z - cpz);
+      const heading = Math.atan2(-dx, -dz);
+      v.blinker = 'right';
+      v.braking = t > 0.72;
+      v.speed = (1 - t * 0.65) * 3.5;
+      v.steerVisual = THREE.MathUtils.damp(v.steerVisual, -0.35 * (1 - t), 6, dt);
+      for (const p of v.model.frontSteerPivots) p.rotation.y = v.steerVisual;
+      applyFlatPose(v, nx, pkY, nz, heading);
+      v.wheelSpin -= (v.speed / v.model.wheelRadius) * dt;
+      for (const w of v.model.wheels) w.rotation.x = v.wheelSpin;
+      if (v.parkProgress >= 1) {
+        v.parkState = 'parked';
+        v.parkTimer = randRange(rng, 14, 28);
+        v.speed = 0;
+        v.braking = false;
+        v.blinker = 'none';
+        v.steerVisual = 0;
+        for (const p of v.model.frontSteerPivots) p.rotation.y = 0;
+      }
+      return;
+    }
+
+    if (v.parkState === 'parked') {
+      v.speed = 0;
+      v.braking = false;
+      v.blinker = 'none';
+      v.parkTimer -= dt;
+      if (v.parkTimer <= 0) {
+        // Wait if player is blocking right behind the parked car!
+        const blocked =
+          Math.hypot(playerX - v.x, playerZ - (v.z - 5.2)) < 4.5 ||
+          vehicles.some(
+            (o) =>
+              o.id !== v.id &&
+              o.parkState !== 'parked' &&
+              Math.hypot(o.x - v.x, o.z - (v.z - 4.2)) < 4.5
+          );
+        if (!blocked) {
+          v.parkState = 'backing_out';
+          v.parkProgress = 0;
+        } else {
+          v.parkTimer = 1.8;
+        }
+      }
+      return;
+    }
+
+    if (v.parkState === 'backing_out') {
+      const stall = network.parkingStalls[v.parkStallIdx];
+      v.parkProgress = Math.min(1, v.parkProgress + dt * 0.36);
+      const t = v.parkProgress;
+      const omt = 1 - t;
+      // Back north out of stall and swing rear toward east so nose ends up facing West (-X)
+      const p0x = stall.x;
+      const p0z = stall.z;
+      const cpx = stall.x + 1.0;
+      const cpz = -1.8;
+      const p1x = stall.x - 3.6;
+      const p1z = -2.45;
+      const nx = omt * omt * p0x + 2 * omt * t * cpx + t * t * p1x;
+      const nz = omt * omt * p0z + 2 * omt * t * cpz + t * t * p1z;
+      // Interpolate heading smoothly from South (PI) to West (+PI/2)
+      const heading = lerpAngle(Math.PI, Math.PI / 2, t * t * (3 - 2 * t));
+      v.blinker = 'hazard';
+      v.braking = t > 0.8;
+      v.speed = 2.6;
+      applyFlatPose(v, nx, pkY, nz, heading);
+      v.wheelSpin += (v.speed / v.model.wheelRadius) * dt;
+      for (const w of v.model.wheels) w.rotation.x = v.wheelSpin;
+      if (v.parkProgress >= 1) {
+        if (v.parkStallIdx >= 0 && stallReservedBy[v.parkStallIdx] === v.id) {
+          stallReservedBy[v.parkStallIdx] = -1;
+        }
+        v.parkStallIdx = -1;
+        v.parkState = 'exiting_lot';
+      }
+      return;
+    }
+
+    if (v.parkState === 'exiting_lot') {
+      v.blinker = 'none';
+      v.braking = false;
+      v.speed = THREE.MathUtils.damp(v.speed, 6.2, 4.0, dt);
+      const nextX = v.x - v.speed * dt;
+      const nextZ = THREE.MathUtils.damp(v.z, -2.45, 5.0, dt);
+      applyFlatPose(v, nextX, pkY, nextZ, Math.PI / 2); // Heading West (-X)
+      v.wheelSpin -= (v.speed / v.model.wheelRadius) * dt;
+      for (const w of v.model.wheels) w.rotation.x = v.wheelSpin;
+      if (nextX <= lotEntryX) {
+        const exitEdge = network.edges.get(network.lotExitEdgeId)!;
+        v.edge = exitEdge;
+        v.s = 0.2;
+        v.plannedOut = chooseNextOut(exitEdge, rng, false, network);
+        v.parkState = 'driving';
+      }
+      return;
+    }
+
+    if (v.parkState === 'lot_uturn') {
+      // Smooth wide U-turn inside open northern area of parking lot when all 5 stalls are full!
+      v.parkProgress = Math.min(1, v.parkProgress + dt * 0.26);
+      const t = v.parkProgress;
+      const cx = LIGHTHOUSE_PARKING.x - 1.5;
+      const cz = -2.2;
+      const rx = 14.0;
+      const rz = 4.6;
+      // Start at (808, +2.45) -> East -> curve North around (836, -2.2) -> West back to (808, -2.45)
+      let nx: number;
+      let nz: number;
+      let heading: number;
+      if (t < 0.35) {
+        const f = t / 0.35;
+        nx = lotEntryX + f * (cx - lotEntryX);
+        nz = 2.45;
+        heading = -Math.PI / 2;
+      } else if (t < 0.72) {
+        const f = (t - 0.35) / 0.37;
+        const a = Math.PI / 2 - f * Math.PI; // +PI/2 (south) -> 0 (east) -> -PI/2 (north)
+        nx = cx + Math.cos(a) * rx;
+        nz = cz + Math.sin(a) * rz;
+        const tx = Math.sin(a) * rx;
+        const tz = -Math.cos(a) * rz;
+        heading = Math.atan2(-tx, -tz);
+      } else {
+        const f = (t - 0.72) / 0.28;
+        nx = cx - f * (cx - lotEntryX);
+        nz = -2.45;
+        heading = Math.PI / 2;
+      }
+      v.blinker = t > 0.2 && t < 0.85 ? 'left' : 'none';
+      v.braking = false;
+      v.speed = 5.4;
+      applyFlatPose(v, nx, pkY, nz, heading);
+      v.wheelSpin -= (v.speed / v.model.wheelRadius) * dt;
+      for (const w of v.model.wheels) w.rotation.x = v.wheelSpin;
+      if (v.parkProgress >= 1) {
+        const exitEdge = network.edges.get(network.lotExitEdgeId)!;
+        v.edge = exitEdge;
+        v.s = 0.2;
+        v.plannedOut = chooseNextOut(exitEdge, rng, false, network);
+        v.parkState = 'driving';
+      }
+    }
+  };
 
   return {
     group,
-    update: (dt: number, playerX: number, playerZ: number) => {
+    update: (
+      dt: number,
+      elapsed: number,
+      playerX: number,
+      playerY: number,
+      playerZ: number,
+      playerVx = 0,
+      playerVz = 0
+    ) => {
+      const phases = getTrafficLightPhases(elapsed);
+      const blinkOn = Math.floor(elapsed * 2.8) % 2 === 0;
+
       for (const v of vehicles) {
-        // Gentle slow-down if player is directly in front
-        const dx = playerX - v.group.position.x;
-        const dz = playerZ - v.group.position.z;
-        const dist = Math.hypot(dx, dz);
-        const speedFactor = dist < 8.5 ? 0.25 : 1.0;
-
-        v.pos += v.lane.dir * v.speed * speedFactor * dt;
-        if (v.lane.dir === 1 && v.pos > v.lane.max) v.pos = v.lane.min;
-        if (v.lane.dir === -1 && v.pos < v.lane.min) v.pos = v.lane.max;
-
-        if (v.lane.axis === 'z') {
-          v.group.position.set(v.lane.coord, 0, v.pos);
-        } else {
-          v.group.position.set(v.pos, 0, v.lane.coord);
+        // Dedicated Lighthouse Village parking lot state machine
+        if (v.parkState !== 'driving') {
+          updateParkingLotBehavior(v, dt, playerX, playerZ);
+          updateLightVisuals(v, blinkOn);
+          continue;
         }
+
+        const isTractor = v.kind === 'tractor';
+        const remainingOnEdge = v.edge.length - v.s;
+        if (v.overtakeCooldown > 0) v.overtakeCooldown -= dt;
+        if (v.hornCooldown > 0) v.hornCooldown -= dt;
+        if (v.highBeamFlashTimer > 0) v.highBeamFlashTimer -= dt;
+
+        // 1. Desired cruise speed
+        let targetSpeed = isTractor
+          ? 7.6
+          : Math.min(31.5, v.edge.speedLimit * v.speedFactor);
+
+        // Slow gently ahead of turns
+        const nextTurnSide = computeTurnSide(v.edge, v.plannedOut, network);
+        if (nextTurnSide !== 'none' && remainingOnEdge < 22 && v.edge.kind !== 'turn') {
+          targetSpeed = Math.min(targetSpeed, 11.5);
+        }
+
+        // 2. Red / Yellow traffic light stop check (Ampeln!)
+        let mustStopAtSignal = false;
+        let mustStopAtSign = false;
+        if (v.edge.signalStop) {
+          const ph = phases[v.edge.signalStop.axis];
+          const distToStop = v.edge.signalStop.stopS - v.s - v.model.halfLength;
+          const stopNow =
+            ph === 'red' ||
+            ph === 'red_yellow' ||
+            (ph === 'yellow' && distToStop > Math.max(4.0, v.speed * 0.55));
+          if (stopNow && distToStop > -1.5) {
+            mustStopAtSignal = true;
+            if (distToStop <= 1.2) {
+              targetSpeed = 0;
+            } else {
+              const approachSpeed = Math.sqrt(Math.max(0, 2 * 5.8 * Math.max(0, distToStop - 0.6)));
+              targetSpeed = Math.min(targetSpeed, approachSpeed);
+            }
+          } else if (ph === 'green' && nextTurnSide === 'left' && distToStop >= -1.0 && distToStop < 9.5) {
+            // Left turn at green light: yield to oncoming traffic & player!
+            const clear = isIntersectionTurnClear(
+              v,
+              'left',
+              false,
+              playerX,
+              playerY,
+              playerZ,
+              playerVx,
+              playerVz
+            );
+            if (!clear) {
+              v.yieldWaitTimer += dt;
+              if (v.yieldWaitTimer < 7.5) {
+                mustStopAtSign = true;
+                targetSpeed = distToStop <= 2.2 ? 0 : Math.min(targetSpeed, Math.max(0, distToStop * 0.9));
+              }
+            } else {
+              v.yieldWaitTimer = 0;
+            }
+          }
+        }
+
+        // 2b. Real STOP sign (mandatory full stop + hold!) & YIELD sign (Vorfahrt gewähren!)
+        if (!mustStopAtSignal && v.edge.controlSign && v.stopClearedEdgeId !== v.edge.id) {
+          const sign = v.edge.controlSign;
+          const distToStop = sign.stopS - v.s - v.model.halfLength;
+          if (distToStop > -2.5 && distToStop < 38) {
+            const turnClear = isIntersectionTurnClear(
+              v,
+              nextTurnSide,
+              true,
+              playerX,
+              playerY,
+              playerZ,
+              playerVx,
+              playerVz
+            );
+
+            if (sign.kind === 'stop') {
+              if (distToStop <= 1.6) {
+                // Hold full stop at STOP line until ~1.3s elapsed AND junction is clear!
+                if (v.speed < 0.7) {
+                  v.stopHoldTimer += dt;
+                }
+                if (v.stopHoldTimer < 1.35 || !turnClear) {
+                  mustStopAtSign = true;
+                  targetSpeed = 0;
+                  if (!turnClear) v.yieldWaitTimer += dt;
+                  // Polite deadlock breaker for NPC-vs-NPC only (still checks player!)
+                  if (v.stopHoldTimer >= 1.35 && v.yieldWaitTimer > 7.5 && Math.hypot(playerX - v.x, playerZ - v.z) > 22) {
+                    v.stopClearedEdgeId = v.edge.id;
+                  }
+                } else {
+                  v.stopClearedEdgeId = v.edge.id;
+                  v.yieldWaitTimer = 0;
+                }
+              } else {
+                // Smooth deceleration toward mandatory STOP line
+                const prevTarget = targetSpeed;
+                const approachSpeed = Math.sqrt(Math.max(0, 2 * 5.2 * Math.max(0, distToStop - 0.5)));
+                targetSpeed = Math.min(targetSpeed, approachSpeed);
+                if (approachSpeed < prevTarget || distToStop < 16) {
+                  mustStopAtSign = true;
+                }
+              }
+            } else {
+              // YIELD sign: slow down on approach and stop if cross-traffic/player is coming!
+              if (distToStop <= 2.4 && !turnClear) {
+                mustStopAtSign = true;
+                v.yieldWaitTimer += dt;
+                targetSpeed = 0;
+                if (v.yieldWaitTimer > 7.5 && Math.hypot(playerX - v.x, playerZ - v.z) > 22) {
+                  v.stopClearedEdgeId = v.edge.id;
+                }
+              } else if (!turnClear && distToStop < 18) {
+                const approachSpeed = Math.sqrt(Math.max(0, 2 * 4.8 * Math.max(0, distToStop - 0.8)));
+                targetSpeed = Math.min(targetSpeed, approachSpeed);
+              } else if (distToStop < 12) {
+                targetSpeed = Math.min(targetSpeed, 7.5);
+                if (distToStop <= 1.5 && turnClear) {
+                  v.stopClearedEdgeId = v.edge.id;
+                  v.yieldWaitTimer = 0;
+                }
+              }
+            }
+          }
+        }
+
+        // 2c. Non-signalized city/village left turn clearance check
+        if (
+          !mustStopAtSignal &&
+          !mustStopAtSign &&
+          !v.edge.signalStop &&
+          !v.edge.controlSign &&
+          v.edge.kind !== 'turn' &&
+          v.edge.kind !== 'roundabout' &&
+          nextTurnSide === 'left' &&
+          remainingOnEdge < 16 &&
+          remainingOnEdge > 0.5
+        ) {
+          const turnClear = isIntersectionTurnClear(
+            v,
+            'left',
+            false,
+            playerX,
+            playerY,
+            playerZ,
+            playerVx,
+            playerVz
+          );
+          if (!turnClear) {
+            v.yieldWaitTimer += dt;
+            if (v.yieldWaitTimer < 6.5 || Math.hypot(playerX - v.x, playerZ - v.z) < 22) {
+              mustStopAtSign = true;
+              targetSpeed = remainingOnEdge < 4.5 ? 0 : Math.min(targetSpeed, remainingOnEdge * 0.9);
+            }
+          } else {
+            v.yieldWaitTimer = 0;
+          }
+        }
+
+        // 3. Roundabout yield check (also yields to player!)
+        if (shouldYieldAtRoundabout(v, playerX, playerY, playerZ)) {
+          targetSpeed = Math.min(targetSpeed, 0.8);
+          mustStopAtSign = true;
+        }
+
+        // 4. Obstacle / car-following check (tractor queues, red-light queues, EXTRA-polite player awareness!)
+        const obs = checkObstacleAhead(v, playerX, playerY, playerZ, playerVx, playerVz);
+        if (obs.playerBlockingStop) {
+          targetSpeed = 0;
+          mustStopAtSign = true;
+        }
+        const safeFollowGap =
+          obs.obsId === -999 ? 6.8 : v.overtakeState === 'none' ? 4.6 : 3.2;
+        const passingThisLead =
+          (v.overtakeState === 'moving_out' || v.overtakeState === 'passing') &&
+          obs.obsId === v.overtakeTargetId &&
+          Math.abs(v.lateralOffset) > 1.8;
+        if (!passingThisLead && obs.gap < (obs.obsId === -999 ? 54 : 38)) {
+          const excessGap = obs.gap - safeFollowGap;
+          if (excessGap <= 0) {
+            targetSpeed = Math.min(
+              targetSpeed,
+              obs.obsId === -999 ? 0 : Math.max(0, obs.obsSpeed * 0.35)
+            );
+          } else {
+            const matchSpeed = obs.obsSpeed + excessGap * (obs.obsId === -999 ? 0.58 : 0.72);
+            targetSpeed = Math.min(targetSpeed, Math.max(0, matchSpeed));
+          }
+        }
+
+        // 4b. Track if the player is parked/stopped right in the middle of our driving lane!
+        const pSpeedNow = Math.hypot(playerVx, playerVz);
+        const roadPtNow = sampleEdgeAt(v.edge, v.s);
+        const playerRoadLatNow =
+          (playerX - roadPtNow.x) * roadPtNow.rx + (playerZ - roadPtNow.z) * roadPtNow.rz;
+        const playerIsStoppedAheadInLane =
+          Math.abs(v.y - playerY) <= 3.0 &&
+          pSpeedNow < 2.2 &&
+          !mustStopAtSignal &&
+          !mustStopAtSign &&
+          obs.obsId === -999 &&
+          obs.gap < 19.5 &&
+          Math.abs(playerRoadLatNow) < v.model.halfWidth + 1.85;
+
+        if (playerIsStoppedAheadInLane && v.overtakeState === 'none') {
+          v.playerBlockTimer += dt;
+          // Politely honk + flash high beams if the player stays stopped in the middle of the lane!
+          if (v.playerBlockTimer > 1.35 && v.hornCooldown <= 0) {
+            triggerHorn(v, v.playerBlockTimer > 4.5 ? 'double' : 'short', randRange(rng, 5.2, 8.2));
+          }
+        } else {
+          v.playerBlockTimer = Math.max(0, v.playerBlockTimer - dt * 1.8);
+        }
+
+        // 5. Smart Arcing Overtaking & Bypassing-Around-Player state machine
+        const prevLat = v.lateralOffset;
+        const canRunOvertake =
+          (!isTractor && v.edge.canOvertake) ||
+          (v.overtakeTargetIsPlayer && v.edge.kind !== 'turn' && v.edge.kind !== 'roundabout') ||
+          (!isTractor &&
+            playerIsStoppedAheadInLane &&
+            v.playerBlockTimer > 1.75 &&
+            v.edge.kind !== 'turn' &&
+            v.edge.kind !== 'roundabout');
+
+        if (canRunOvertake) {
+          const leftTargetLat = -v.edge.laneOffset * 2.0; // exact center of oncoming lane
+          const bypassLatCandidate =
+            playerRoadLatNow < -1.1
+              ? Math.max(1.0, Math.min(v.edge.laneOffset * 0.45, playerRoadLatNow + v.model.halfWidth + 2.35))
+              : Math.max(
+                  leftTargetLat - 0.85,
+                  Math.min(leftTargetLat, playerRoadLatNow - (v.model.halfWidth + 2.35))
+                );
+
+          if (v.overtakeState === 'none') {
+            // Option A: Smoothly drive around a stopped player blocking the lane!
+            if (
+              playerIsStoppedAheadInLane &&
+              v.playerBlockTimer > 1.75 &&
+              !mustStopAtSignal &&
+              !mustStopAtSign &&
+              remainingOnEdge > 16 &&
+              v.overtakeCooldown <= 0 &&
+              isOvertakeLaneClear(
+                v,
+                bypassLatCandidate,
+                playerX,
+                playerY,
+                playerZ,
+                v.edge.canOvertake ? 135 : 85,
+                true
+              )
+            ) {
+              v.overtakeState = 'announcing';
+              v.overtakeTargetId = -999;
+              v.overtakeTargetIsPlayer = true;
+              v.overtakeLatTarget = bypassLatCandidate;
+              v.overtakeTimer = 0.4;
+            } else if (!isTractor && v.edge.canOvertake) {
+              // Option B: Normal highway overtaking of slow NPC vehicles / tractor
+              const lead =
+                obs.obsId > 0 ? vehicles.find((o) => o.id === obs.obsId) ?? null : null;
+              const leadIsSlowMover =
+                lead !== null &&
+                lead.parkState === 'driving' &&
+                lead.speed > 1.0 &&
+                !obs.obsIsStoppedAtSignal &&
+                v.edge.speedLimit * v.speedFactor > lead.speed + 3.8;
+              if (
+                leadIsSlowMover &&
+                !mustStopAtSignal &&
+                !mustStopAtSign &&
+                !obs.playerBlockingStop &&
+                obs.gap < 24 &&
+                remainingOnEdge > 82 &&
+                v.overtakeCooldown <= 0 &&
+                isRoadStraightEnoughForOvertake(v, 118) &&
+                isOvertakeLaneClear(v, leftTargetLat, playerX, playerY, playerZ, 165, false)
+              ) {
+                v.overtakeState = 'announcing';
+                v.overtakeTargetId = lead.id;
+                v.overtakeTargetIsPlayer = false;
+                v.overtakeLatTarget = leftTargetLat;
+                v.overtakeTimer = 0.55; // Clear blinker announcement before steering out!
+              }
+            }
+          } else if (v.overtakeState === 'announcing') {
+            v.overtakeTimer -= dt;
+            const targetLat = v.overtakeTargetIsPlayer ? v.overtakeLatTarget : leftTargetLat;
+            const abort = v.overtakeTargetIsPlayer
+              ? remainingOnEdge < 12 ||
+                mustStopAtSignal ||
+                mustStopAtSign ||
+                pSpeedNow > 5.5 ||
+                !isOvertakeLaneClear(
+                  v,
+                  targetLat,
+                  playerX,
+                  playerY,
+                  playerZ,
+                  v.edge.canOvertake ? 125 : 75,
+                  true
+                )
+              : remainingOnEdge < 62 ||
+                mustStopAtSignal ||
+                mustStopAtSign ||
+                !isRoadStraightEnoughForOvertake(v, 100) ||
+                !isOvertakeLaneClear(v, targetLat, playerX, playerY, playerZ, 160, false);
+
+            if (abort) {
+              v.overtakeState = 'none';
+              v.overtakeTargetId = -1;
+              v.overtakeTargetIsPlayer = false;
+              v.overtakeCooldown = 1.6;
+            } else if (v.overtakeTimer <= 0) {
+              v.overtakeState = 'moving_out';
+              v.overtakePhase = 0;
+              v.overtakeLatStart = v.lateralOffset;
+            }
+          } else if (v.overtakeState === 'moving_out') {
+            const targetLat = v.overtakeLatTarget;
+            // Abort early if oncoming traffic suddenly appears before committing!
+            if (
+              v.overtakePhase < 0.45 &&
+              !isOvertakeLaneClear(
+                v,
+                targetLat,
+                playerX,
+                playerY,
+                playerZ,
+                v.overtakeTargetIsPlayer && !v.edge.canOvertake ? 65 : 120,
+                v.overtakeTargetIsPlayer
+              )
+            ) {
+              v.overtakeState = 'moving_in';
+              v.overtakePhase = 0;
+              v.overtakeLatStart = v.lateralOffset;
+              v.overtakeLatTarget = 0;
+            } else {
+              // Smooth S-curve arc out into the bypass/left lane
+              const outDur = v.overtakeTargetIsPlayer ? 1.25 : 1.45;
+              v.overtakePhase = Math.min(1, v.overtakePhase + dt / outDur);
+              const u = v.overtakePhase;
+              const sCurve = u * u * (3 - 2 * u);
+              v.lateralOffset = v.overtakeLatStart + (targetLat - v.overtakeLatStart) * sCurve;
+
+              if (v.overtakeTargetIsPlayer) {
+                const basePass = v.edge.canOvertake ? 16.5 : 9.2;
+                const latClearFrac = Math.min(
+                  1,
+                  Math.abs(v.lateralOffset - playerRoadLatNow) / (v.model.halfWidth + 2.0)
+                );
+                // If parked very close behind the player, swing out smoothly before accelerating past
+                const safeBypassSpeed =
+                  obs.gap < 2.2 && latClearFrac < 0.72
+                    ? 0
+                    : obs.gap < 4.5 && latClearFrac < 0.72
+                      ? Math.min(basePass, 2.8)
+                      : basePass;
+                targetSpeed = safeBypassSpeed;
+              } else {
+                const targetObj = vehicles.find((o) => o.id === v.overtakeTargetId);
+                const minPass = targetObj ? targetObj.speed + 8.5 : 18;
+                if (passingThisLead || obs.gap > 16) {
+                  targetSpeed = Math.max(v.edge.speedLimit * v.speedFactor * 1.12, minPass);
+                }
+              }
+              if (v.overtakePhase >= 1) {
+                v.overtakeState = 'passing';
+              }
+            }
+          } else if (v.overtakeState === 'passing') {
+            const targetLat = v.overtakeLatTarget;
+            v.lateralOffset = THREE.MathUtils.damp(v.lateralOffset, targetLat, 4.5, dt);
+
+            let passed = false;
+            if (v.overtakeTargetIsPlayer) {
+              const passSpeed = v.edge.canOvertake ? 17.5 : 9.8;
+              targetSpeed = Math.max(targetSpeed, passSpeed);
+              targetSpeed = Math.min(targetSpeed, v.edge.canOvertake ? 19.5 : 11.0);
+              const alongToPlayer = (playerX - v.x) * v.fx + (playerZ - v.z) * v.fz;
+              if (alongToPlayer < -(v.model.halfLength + 4.8) || remainingOnEdge < 10) {
+                passed = true;
+              } else if (pSpeedNow > 7.5 && alongToPlayer > 3.5) {
+                passed = true; // player drove away, gently return to lane
+              }
+            } else {
+              const targetObj = vehicles.find((o) => o.id === v.overtakeTargetId);
+              const minPass = targetObj ? targetObj.speed + 9.2 : 19;
+              if (passingThisLead || obs.gap > 16) {
+                targetSpeed = Math.max(v.edge.speedLimit * v.speedFactor * 1.16, minPass);
+              }
+              passed = !targetObj || remainingOnEdge < 34;
+              if (targetObj) {
+                const alongToLead =
+                  (targetObj.x - v.x) * v.fx + (targetObj.z - v.z) * v.fz;
+                const clearRear =
+                  targetObj.kind === 'tractor'
+                    ? 13.0 // clear both tractor AND hay-bale trailer before merging back!
+                    : targetObj.model.halfLength + v.model.halfLength + 6.5;
+                if (alongToLead < -clearRear) passed = true;
+              }
+            }
+            if (passed) {
+              v.overtakeState = 'moving_in';
+              v.overtakePhase = 0;
+              v.overtakeLatStart = v.lateralOffset;
+              v.overtakeLatTarget = 0;
+            }
+          } else if (v.overtakeState === 'moving_in') {
+            // Smooth S-curve arc back into the right lane
+            const inDur = v.overtakeTargetIsPlayer ? 1.35 : 1.65;
+            v.overtakePhase = Math.min(1, v.overtakePhase + dt / inDur);
+            const u = v.overtakePhase;
+            const sCurve = u * u * (3 - 2 * u);
+            v.lateralOffset = v.overtakeLatStart + (v.overtakeLatTarget - v.overtakeLatStart) * sCurve;
+
+            if (v.overtakePhase >= 1) {
+              v.lateralOffset = 0;
+              v.overtakeState = 'none';
+              v.overtakeTargetId = -1;
+              v.overtakeTargetIsPlayer = false;
+              v.playerBlockTimer = 0;
+              v.overtakeCooldown = randRange(rng, 2.2, 4.8);
+            }
+          }
+        } else if (v.overtakeState !== 'none') {
+          // Return smoothly to own lane with S-curve arc
+          if (v.overtakeState !== 'moving_in') {
+            v.overtakeState = 'moving_in';
+            v.overtakePhase = 0;
+            v.overtakeLatStart = v.lateralOffset;
+            v.overtakeLatTarget = 0;
+          }
+          v.overtakePhase = Math.min(1, v.overtakePhase + dt / 1.2);
+          const u = v.overtakePhase;
+          const sCurve = u * u * (3 - 2 * u);
+          v.lateralOffset = v.overtakeLatStart * (1 - sCurve);
+          if (v.overtakePhase >= 1 || Math.abs(v.lateralOffset) < 0.08) {
+            v.lateralOffset = 0;
+            v.overtakeState = 'none';
+            v.overtakeTargetId = -1;
+            v.overtakeTargetIsPlayer = false;
+          }
+        }
+
+        // Smooth lateral velocity used to genuinely yaw/rotate the vehicle along its overtaking/bypass arc!
+        const rawLatVel = (v.lateralOffset - prevLat) / Math.max(0.001, dt);
+        v.latVelSmoothed = THREE.MathUtils.damp(v.latVelSmoothed, rawLatVel, 9.5, dt);
+
+        // 6. Determine authentic turn signal blinker state!
+        if (v.overtakeState === 'announcing' || v.overtakeState === 'moving_out') {
+          v.blinker = v.overtakeLatTarget > 0.2 ? 'right' : 'left';
+        } else if (v.overtakeState === 'moving_in') {
+          v.blinker = v.overtakeLatStart > 0.2 ? 'left' : 'right';
+        } else if (v.overtakeState === 'passing') {
+          v.blinker = 'none';
+        } else if (v.edge.kind === 'turn') {
+          v.blinker = v.blinker === 'left' || v.blinker === 'right' ? v.blinker : 'none';
+        } else if (remainingOnEdge < 30 && nextTurnSide !== 'none') {
+          v.blinker = nextTurnSide;
+        } else {
+          v.blinker = 'none';
+        }
+
+        // 7. Smooth acceleration / braking kinematics
+        const prevSpeed = v.speed;
+        if (targetSpeed < v.speed) {
+          const decel =
+            obs.playerBlockingStop || mustStopAtSignal || mustStopAtSign || obs.gap < 6.5
+              ? 13.5
+              : 6.4;
+          v.speed = Math.max(targetSpeed, v.speed - decel * dt);
+        } else {
+          const accel = isTractor ? 2.4 : v.archetype === 'coupe' ? 8.2 : 5.6;
+          v.speed = Math.min(targetSpeed, v.speed + accel * dt);
+        }
+        v.braking = targetSpeed < prevSpeed - 0.8 || v.speed < 0.6;
+
+        // 8. Advance arc length & transition smoothly to next edge (or parking lot!)
+        const nextS = v.s + v.speed * dt;
+        if (nextS >= v.edge.length) {
+          const leftover = nextS - v.edge.length;
+          if (v.edge.isLotEntry) {
+            const stallIdx = findFreeStall(playerX, playerZ);
+            if (stallIdx !== -1) {
+              stallReservedBy[stallIdx] = v.id;
+              v.parkStallIdx = stallIdx;
+              v.parkState = 'entering_lot';
+              v.parkProgress = 0;
+            } else {
+              v.parkState = 'lot_uturn';
+              v.parkProgress = 0;
+            }
+            updateLightVisuals(v, blinkOn);
+            continue;
+          }
+          advanceToNextEdge(v, leftover);
+        } else {
+          v.s = nextS;
+        }
+
+        // 9. Sample edge & rotate vehicle smoothly along its REAL travel vector (road + lateral arc!)
+        const pt = sampleEdgeAt(v.edge, v.s);
+        const px = pt.x + pt.rx * v.lateralOffset;
+        const pz = pt.z + pt.rz * v.lateralOffset;
+        const effFwdSpeed = Math.max(3.5, v.speed);
+        const dirX = pt.tx * effFwdSpeed + pt.rx * v.latVelSmoothed;
+        const dirZ = pt.tz * effFwdSpeed + pt.rz * v.latVelSmoothed;
+        const dirY = pt.ty * effFwdSpeed;
+        applyPoseToMesh(v, px, pt.y, pz, dirX, dirY, dirZ);
+
+        // Animate wheel rolling & genuine steering angle matching arc/yaw!
+        v.wheelSpin -= (v.speed / v.model.wheelRadius) * dt;
+        for (const w of v.model.wheels) w.rotation.x = v.wheelSpin;
+
+        const arcSteer = THREE.MathUtils.clamp(-v.latVelSmoothed * 0.085, -0.34, 0.34);
+        const targetSteer =
+          Math.abs(v.latVelSmoothed) > 0.25
+            ? arcSteer
+            : v.edge.kind === 'turn' && v.blinker === 'left'
+              ? 0.28
+              : v.edge.kind === 'turn' && v.blinker === 'right'
+                ? -0.28
+                : 0;
+        v.steerVisual = THREE.MathUtils.damp(v.steerVisual, targetSteer, 8, dt);
+        for (const p of v.model.frontSteerPivots) p.rotation.y = v.steerVisual;
+
+        // 10. Tractor Rundumleuchte (rotating amber beacon) + articulated hay-bale trailer!
+        if (isTractor) {
+          if (v.model.lights.beaconGlowMat) {
+            const flash = Math.sin(elapsed * 9.5) > 0;
+            v.model.lights.beaconGlowMat.color.setHex(flash ? 0xffbb11 : 0x804400);
+          }
+          if (v.model.lights.beaconGroup) {
+            v.model.lights.beaconGroup.rotation.y = elapsed * 8.0;
+          }
+          updateTrailerTransform(v, dt);
+        }
+
+        // 10b. Near-miss honking during overtaking & close passes!
+        if (
+          v.overtakeState === 'moving_out' ||
+          v.overtakeState === 'passing' ||
+          v.overtakeState === 'moving_in'
+        ) {
+          // Close pass with oncoming NPC or tight merge right in front of overtaken NPC
+          for (const o of vehicles) {
+            if (o.id === v.id || o.parkState === 'parked') continue;
+            if (Math.abs(v.y - o.y) > 2.8) continue;
+            const dx = o.x - v.x;
+            const dz = o.z - v.z;
+            const dist = Math.hypot(dx, dz);
+            if (dist > 17.5) continue;
+            const dot = v.fx * o.fx + v.fz * o.fz;
+            const latGap = Math.abs(dx * v.rx + dz * v.rz);
+            if (dot < -0.35 && dist < 16.5 && latGap < 4.2) {
+              // Oncoming car startled by close overtake!
+              if (o.hornCooldown <= 0) {
+                triggerHorn(o, 'long', 5.8);
+              } else {
+                triggerHorn(v, 'long', 5.8);
+              }
+            } else if (
+              v.overtakeState === 'moving_in' &&
+              o.id === v.overtakeTargetId &&
+              Math.abs(v.lateralOffset) < 2.2
+            ) {
+              const alongToTarget = dx * v.fx + dz * v.fz;
+              if (alongToTarget < -1.5 && alongToTarget > -12.5) {
+                triggerHorn(o, 'double', 6.5);
+              }
+            }
+          }
+          // Close pass with oncoming player!
+          if (Math.abs(v.y - playerY) <= 2.8 && pSpeedNow > 3.5) {
+            const pdx = playerX - v.x;
+            const pdz = playerZ - v.z;
+            const pDist = Math.hypot(pdx, pdz);
+            const pDot = (playerVx * v.fx + playerVz * v.fz) / pSpeedNow;
+            const pLat = Math.abs(pdx * v.rx + pdz * v.rz);
+            if (pDot < -0.35 && pDist < 16.5 && pLat < 4.2) {
+              triggerHorn(v, 'long', 5.5);
+            }
+          }
+        } else if (pSpeedNow > 9.5 && Math.abs(v.y - playerY) <= 2.8 && v.hornCooldown <= 0) {
+          // Player narrowly overtakes or cuts right past this NPC!
+          const pdx = playerX - v.x;
+          const pdz = playerZ - v.z;
+          const pDist = Math.hypot(pdx, pdz);
+          if (pDist < 7.8) {
+            const pAlong = pdx * v.fx + pdz * v.fz;
+            const pLat = Math.abs(pdx * v.rx + pdz * v.rz);
+            if (Math.abs(pAlong) < 6.2 && pLat < v.model.halfWidth + 2.45 && pLat > 0.6) {
+              triggerHorn(v, 'long', 6.5);
+            }
+          }
+        }
+
+        updateLightVisuals(v, blinkOn);
       }
     },
+
     setLightsIntensity: (on: boolean) => {
-      hlMat.color.setHex(on ? 0xfff3d1 : 0x8e96a3);
-      tlMat.color.setHex(on ? 0xff3b30 : 0x7a1c1c);
-      hlPoolMat.opacity = on ? 0.42 : 0;
+      headlightsGlobalOn = on;
+      shared.hlPoolMat.opacity = on ? 0.34 : 0;
     },
-    checkCollision: (carX: number, carZ: number, radius: number) => {
+
+    checkCollision: (carX: number, carY: number, carZ: number, radius: number) => {
       for (const v of vehicles) {
-        const dx = carX - v.group.position.x;
-        const dz = carZ - v.group.position.z;
-        const minDist = radius + 1.45;
-        const dist = Math.hypot(dx, dz);
-        if (dist > 0.001 && dist < minDist) {
-          const overlap = minDist - dist;
-          return {
-            hit: true,
-            pushX: (dx / dist) * overlap,
-            pushZ: (dz / dist) * overlap,
-          };
+        if (Math.abs(carY - v.y) <= 2.6) {
+          const dx = carX - v.x;
+          const dz = carZ - v.z;
+          const minDist = radius + Math.max(v.model.halfWidth + 0.12, 1.22);
+          const dist = Math.hypot(dx, dz);
+          if (dist > 0.001 && dist < minDist) {
+            // NPC yields & brakes immediately on contact instead of plowing into the player!
+            if (v.parkState !== 'parked') {
+              v.speed = Math.min(v.speed * 0.25, 0.8);
+              v.braking = true;
+            }
+            const overlap = minDist - dist;
+            return {
+              hit: true,
+              pushX: (dx / dist) * overlap,
+              pushZ: (dz / dist) * overlap,
+            };
+          }
+        }
+        // Also collide with the tractor's towed hay-bale trailer!
+        if (v.kind === 'tractor' && Math.abs(carY - v.trailerY) <= 2.6) {
+          const dx = carX - v.trailerX;
+          const dz = carZ - v.trailerZ;
+          const minDist = radius + 1.45;
+          const dist = Math.hypot(dx, dz);
+          if (dist > 0.001 && dist < minDist) {
+            v.speed = Math.min(v.speed * 0.25, 0.8);
+            v.braking = true;
+            const overlap = minDist - dist;
+            return {
+              hit: true,
+              pushX: (dx / dist) * overlap,
+              pushZ: (dz / dist) * overlap,
+            };
+          }
         }
       }
       return { hit: false, pushX: 0, pushZ: 0 };
     },
+
     dispose: () => {
+      shared.dispose();
       for (const d of disposables) d.dispose();
     },
   };

@@ -10,7 +10,6 @@ import {
   Lightbulb,
   LightbulbOff,
   RotateCcw,
-  Shuffle,
   SlidersHorizontal,
   Smartphone,
   Volume2,
@@ -18,7 +17,6 @@ import {
   Zap,
 } from 'lucide-react';
 import { CityDriveEngine, ControlState } from './city/engine';
-import { generateRandomSeed } from './city/random';
 import {
   CAR_COLORS,
   CameraMode,
@@ -118,7 +116,6 @@ export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<CityDriveEngine | null>(null);
 
-  const [seed, setSeed] = useState<number>(() => generateRandomSeed());
   const [moodId, setMoodId] = useState<LightingMoodId>('abendrot');
   const [cameraMode, setCameraMode] = useState<CameraMode>('chase');
   const [carColorId, setCarColorId] = useState<string>(CAR_COLORS[0].id);
@@ -135,18 +132,18 @@ export default function App() {
     speedKmh: 0,
     gear: 'N',
     headingRad: 0,
-    carX: 0,
-    carZ: 0,
+    carX: -20,
+    carZ: 128,
+    elevation: 4,
     boosting: false,
     drifting: false,
     headlightsOn: true,
   });
 
-  const initialSeedRef = useRef(seed);
   const initialMoodRef = useRef(moodId);
   const initialColorRef = useRef(CAR_COLORS[0].hex);
 
-  // Fallback: detect touch on first actual touch event (e.g., hybrid devices)
+  // Fallback: detect touch on first actual touch event (hybrid devices)
   useEffect(() => {
     if (showTouch) return;
     const onFirstTouch = () => {
@@ -162,14 +159,12 @@ export default function App() {
 
     const engine = new CityDriveEngine(
       container,
-      initialSeedRef.current,
       initialMoodRef.current,
       initialColorRef.current,
       {
         onHudUpdate: (snapshot) => setHud(snapshot),
-        onMiniMapReady: (data, activeSeed) => {
+        onMiniMapReady: (data) => {
           setMiniMapData(data);
-          setSeed(activeSeed);
         },
         onHeadlightsChange: (on) => setHeadlightsOn(on),
         onContextLost: () => setContextLost(true),
@@ -211,11 +206,6 @@ export default function App() {
     });
   }, []);
 
-  const handleRegenerateCity = useCallback(() => {
-    const nextSeed = generateRandomSeed();
-    engineRef.current?.regenerateCity(nextSeed);
-  }, []);
-
   const handleResetPosition = useCallback(() => {
     engineRef.current?.resetPosition();
   }, []);
@@ -224,7 +214,7 @@ export default function App() {
     engineRef.current?.setTouchControl(key, active);
   }, []);
 
-  // App-level convenience shortcuts (L, C, R, H, N)
+  // App-level convenience shortcuts (L, C, R, H)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -242,8 +232,6 @@ export default function App() {
         engineRef.current?.resetPosition();
       } else if (e.code === 'KeyH') {
         setHudHidden((prev) => !prev);
-      } else if (e.code === 'KeyN') {
-        engineRef.current?.regenerateCity(generateRandomSeed());
       }
     };
     window.addEventListener('keydown', onKey);
@@ -263,19 +251,19 @@ export default function App() {
         className="touch-control-btn absolute inset-0 h-full w-full"
       />
 
-      {/* Minimal top-left title & metadata */}
+      {/* Minimal top-left title & active lighting mood (zero seed clutter!) */}
       <header className="pointer-events-none fixed left-4 top-4 z-20 flex flex-col gap-0.5 sm:left-5 sm:top-5">
         <h1 className="font-display text-xl font-bold tracking-tight text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.65)] sm:text-2xl">
           Lichtstadt
         </h1>
         <p className="font-mono-tech text-[11px] text-slate-200/85 drop-shadow-[0_1px_6px_rgba(0,0,0,0.75)] sm:text-xs">
-          <span>Seed {seed}</span>
+          <span>Insel</span>
           <span className="mx-1.5 opacity-60" aria-hidden="true">·</span>
           <span>{activeMood.label}</span>
         </p>
       </header>
 
-      {/* Compact live speed & radar readout when dock is collapsed */}
+      {/* Compact live speed & minimap readout when dock is collapsed */}
       {hudHidden && (
         <div className="pointer-events-none fixed right-4 top-4 z-20 flex items-center gap-2.5 sm:right-5 sm:top-5">
           <div className="hud-surface-subtle flex items-center gap-2.5 rounded-xl px-3 py-1.5">
@@ -321,10 +309,9 @@ export default function App() {
         </div>
       )}
 
-      {/* Dedicated Multi-Touch Driving Controls (works on phones, tablets, landscape & toggleable!) */}
+      {/* Dedicated Multi-Touch Driving Controls */}
       {showTouch && (
         <>
-          {/* Left thumb zone: Steering */}
           <div
             className="fixed bottom-5 left-4 z-30 flex items-end gap-2.5 sm:bottom-6 sm:left-6 sm:gap-3"
             onContextMenu={(e) => e.preventDefault()}
@@ -347,7 +334,6 @@ export default function App() {
             </TouchButton>
           </div>
 
-          {/* Right thumb zone: Boost/Drift + Brake/Gas */}
           <div
             className="fixed bottom-5 right-4 z-30 flex flex-col items-end gap-2 sm:bottom-6 sm:right-6 sm:gap-2.5"
             onContextMenu={(e) => e.preventDefault()}
@@ -399,13 +385,12 @@ export default function App() {
         </>
       )}
 
-      {/* Unified Collapsible Control Dock (never overflows left/right on tablets or phones!) */}
+      {/* Unified Collapsible Control Dock */}
       <div
         className={`fixed left-1/2 z-40 flex w-[calc(100vw-24px)] max-w-[1000px] -translate-x-1/2 flex-col items-center transition-transform duration-250 ease-out ${
           showTouch && !hudHidden ? 'bottom-40 sm:bottom-44' : 'bottom-4 sm:bottom-5'
         }`}
       >
-        {/* Toggle button */}
         <button
           type="button"
           onClick={() => setHudHidden((prev) => !prev)}
@@ -428,11 +413,10 @@ export default function App() {
           )}
         </button>
 
-        {/* Main Dock Panel (collapses cleanly when hudHidden is true) */}
         {!hudHidden && (
           <div className="hud-surface flex max-h-[52vh] w-full flex-col gap-2.5 overflow-y-auto rounded-2xl px-3.5 py-3 sm:w-fit sm:max-w-full sm:px-4">
             <div className="flex flex-wrap items-center justify-center gap-x-3.5 gap-y-2.5">
-              {/* Radar Minimap + Speedometer */}
+              {/* Island Radar Minimap + Speedometer */}
               <div className="flex items-center gap-2.5 pr-1 lg:border-r lg:border-white/10 lg:pr-3.5">
                 <MiniMap
                   data={miniMapData}
@@ -606,21 +590,11 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleResetPosition}
-                  title="Auf Straße zurücksetzen (R)"
+                  title="Zurück zur Küstenstraße (R)"
                   aria-label="Position zurücksetzen"
                   className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
                 >
                   <RotateCcw className="h-4 w-4" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleRegenerateCity}
-                  title="Neue zufällige Stadt generieren (N)"
-                  className="flex h-9 items-center gap-1.5 rounded-lg bg-amber-500 px-3 text-xs font-semibold text-[#111318] whitespace-nowrap transition-colors hover:bg-amber-400 focus-visible:outline-2 focus-visible:outline-amber-300"
-                >
-                  <Shuffle className="h-3.5 w-3.5" />
-                  <span>Neue Stadt</span>
                 </button>
               </div>
             </div>

@@ -1,70 +1,280 @@
 import * as THREE from 'three';
-import { createSeededRandom, pick, randInt, randRange } from './random';
+import { buildIslandArchitecture } from './architectureBuilder';
+import {
+  CITY_Y,
+  createIslandModel,
+  getRoadSidePoint,
+  IslandModel,
+  JunctionSpec,
+  LIGHTHOUSE_POS,
+  MOUNTAIN_PEAK,
+  RoadDefinition,
+  RoadSample,
+  ROUNDABOUT_CENTER,
+  ROUNDABOUT_OUTER_R,
+  SUMMIT_TURNAROUND_R,
+} from './islandTerrain';
+import { buildIslandNature } from './natureBuilder';
+import {
+  buildRoadFurniture,
+  RoadSignSpec,
+  TrafficLightSpec,
+} from './roadFurniture';
 import { CityTextureAtlas } from './textures';
-import { createVolumetricConeMaterial } from './volumetricLight';
 import {
   CityCollider,
   LightingMood,
-  MiniMapBlock,
   MiniMapData,
-  MiniMapRoad,
   TrafficLane,
 } from './types';
+import { createVolumetricConeMaterial } from './volumetricLight';
 
-export interface GeneratedCity {
+export interface GeneratedWorld {
   group: THREE.Group;
-  seed: number;
-  boundHalf: number;
+  island: IslandModel;
   colliders: CityCollider[];
   miniMap: MiniMapData;
   trafficLanes: TrafficLane[];
-  spawnPoint: { x: number; z: number; heading: number };
+  spawnPoint: { x: number; y: number; z: number; heading: number };
   updateLighting: (mood: LightingMood) => void;
   updateAnimation: (elapsed: number) => void;
   dispose: () => void;
 }
 
-/**
- * Scales UVs of a BoxGeometry so facade windows keep uniform real-world aspect ratio
- * while allowing all buildings to share just 5 PBR facade materials (few draw calls).
- */
-function scaleBoxUVs(
-  geo: THREE.BoxGeometry,
-  width: number,
-  height: number,
-  depth: number,
-  tileMeters = 18
-) {
-  const uv = geo.attributes.uv as THREE.BufferAttribute;
-  // BoxGeometry face order: +x, -x, +y, -y, +z, -z (4 verts each)
-  const scales: [number, number][] = [
-    [Math.max(1, depth / tileMeters), Math.max(1, height / tileMeters)], // +x
-    [Math.max(1, depth / tileMeters), Math.max(1, height / tileMeters)], // -x
-    [Math.max(1, width / tileMeters), Math.max(1, depth / tileMeters)], // +y
-    [Math.max(1, width / tileMeters), Math.max(1, depth / tileMeters)], // -y
-    [Math.max(1, width / tileMeters), Math.max(1, height / tileMeters)], // +z
-    [Math.max(1, width / tileMeters), Math.max(1, height / tileMeters)], // -z
-  ];
-  for (let face = 0; face < 6; face++) {
-    const [sx, sy] = scales[face];
-    const rx = Math.max(1, Math.round(sx));
-    const ry = Math.max(1, Math.round(sy));
-    for (let v = 0; v < 4; v++) {
-      const idx = face * 4 + v;
-      uv.setXY(idx, uv.getX(idx) * rx, uv.getY(idx) * ry);
+/** Smoothly builds an indexed 3D road ribbon along sampled spline points with arc-length UVs */
+function createRoadRibbonGeo(
+  road: RoadDefinition,
+  halfWidth: number,
+  yOffset = 0,
+  slabDepth = 0
+): THREE.BufferGeometry {
+  const samples = road.samples;
+  const n = samples.length;
+  const closed = road.closed;
+  const count = closed ? n + 1 : n;
+
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const s = samples[i % n];
+    const distS = i === n ? road.totalLength : s.s;
+    const vCoord = distS / 14;
+    const lx = s.x - s.rx * halfWidth;
+    const lz = s.z - s.rz * halfWidth;
+    const rx = s.x + s.rx * halfWidth;
+    const rz = s.z + s.rz * halfWidth;
+    const y = s.y + yOffset;
+
+    positions.push(lx, y, lz);
+    positions.push(rx, y, rz);
+    uvs.push(0, vCoord);
+    uvs.push(1, vCoord);
+  }
+
+  for (let i = 0; i < count - 1; i++) {
+    const a = i * 2;
+    const b = a + 1;
+    const c = a + 2;
+    const d = a + 3;
+    indices.push(a, b, c, b, d, c);
+  }
+
+  if (slabDepth > 0) {
+    const baseOffset = positions.length / 3;
+    for (let i = 0; i < count; i++) {
+      const s = samples[i % n];
+      const lx = s.x - s.rx * halfWidth;
+      const lz = s.z - s.rz * halfWidth;
+      const rx = s.x + s.rx * halfWidth;
+      const rz = s.z + s.rz * halfWidth;
+      const yTop = s.y + yOffset;
+      const yBot = yTop - slabDepth;
+      positions.push(lx, yTop, lz, lx, yBot, lz, rx, yTop, rz, rx, yBot, rz);
+      uvs.push(0, i * 0.2, 0, i * 0.2, 1, i * 0.2, 1, i * 0.2);
+    }
+    for (let i = 0; i < count - 1; i++) {
+      const o0 = baseOffset + i * 4;
+      const o1 = baseOffset + (i + 1) * 4;
+      indices.push(o0, o1, o0 + 1, o0 + 1, o1, o1 + 1);
+      indices.push(o0 + 2, o0 + 3, o1 + 2, o0 + 3, o1 + 3, o1 + 2);
     }
   }
-  uv.needsUpdate = true;
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
 }
 
-export function generateCity(
-  seed: number,
+/** Builds a thin raised guardrail or bridge parapet ribbon along one side of a sample subset */
+function createEdgeBarrierGeo(
+  samples: RoadSample[],
+  side: -1 | 1,
+  halfRoadW: number,
+  height: number,
+  bottomOffset: number,
+  thickness: number
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const indices: number[] = [];
+
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const rInner = halfRoadW;
+    const rOuter = halfRoadW + thickness;
+    const ix = s.x + s.rx * side * rInner;
+    const iz = s.z + s.rz * side * rInner;
+    const ox = s.x + s.rx * side * rOuter;
+    const oz = s.z + s.rz * side * rOuter;
+    const y0 = s.y + bottomOffset;
+    const y1 = s.y + height;
+    positions.push(ix, y0, iz, ix, y1, iz, ox, y1, oz, ox, y0, oz);
+  }
+
+  for (let i = 0; i < samples.length - 1; i++) {
+    const a = i * 4;
+    const b = (i + 1) * 4;
+    if (side === 1) {
+      indices.push(a, a + 1, b, a + 1, b + 1, b);
+      indices.push(a + 1, a + 2, b + 1, a + 2, b + 2, b + 1);
+      indices.push(a + 2, a + 3, b + 2, a + 3, b + 3, b + 2);
+    } else {
+      indices.push(a, b, a + 1, a + 1, b, b + 1);
+      indices.push(a + 1, b + 1, a + 2, a + 2, b + 1, b + 2);
+      indices.push(a + 2, b + 2, a + 3, a + 3, b + 2, b + 3);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Builds a REAL flared asphalt intersection polygon (T-junction or X-junction)
+ * with straight outer edges and smooth concave corner fillets — NO bulging circles!
+ */
+function createFlaredJunctionGeo(j: JunctionSpec, yOffset: number): THREE.BufferGeometry {
+  const mLen = Math.hypot(j.mainTx, j.mainTz) || 1;
+  const mx = j.mainTx / mLen;
+  const mz = j.mainTz / mLen;
+  let px = -mz;
+  let pz = mx;
+  if (j.sideTx * px + j.sideTz * pz < 0) {
+    px = -px;
+    pz = -pz;
+  }
+
+  const mhw = j.mainWidth * 0.5;
+  const shw = j.sideWidth * 0.5;
+  const fl = j.flare;
+
+  const toShape = (u: number, v: number) =>
+    new THREE.Vector2(j.x + mx * u + px * v, -(j.z + mz * u + pz * v));
+
+  const addQuadCurve = (
+    pts: THREE.Vector2[],
+    p0: THREE.Vector2,
+    pc: THREE.Vector2,
+    p1: THREE.Vector2,
+    segs = 8
+  ) => {
+    for (let i = 1; i <= segs; i++) {
+      const t = i / segs;
+      const omt = 1 - t;
+      pts.push(
+        new THREE.Vector2(
+          omt * omt * p0.x + 2 * omt * t * pc.x + t * t * p1.x,
+          omt * omt * p0.y + 2 * omt * t * pc.y + t * t * p1.y
+        )
+      );
+    }
+  };
+
+  let outline: THREE.Vector2[] = [];
+  if (j.kind === 'tee') {
+    const pBL = toShape(-(shw + fl), -mhw);
+    const pBR = toShape(shw + fl, -mhw);
+    const pTR = toShape(shw + fl, mhw);
+    const pRC = toShape(shw, mhw);
+    const pRT = toShape(shw, mhw + fl);
+    const pLT = toShape(-shw, mhw + fl);
+    const pLC = toShape(-shw, mhw);
+    const pTL = toShape(-(shw + fl), mhw);
+    outline.push(pBL, pBR, pTR);
+    addQuadCurve(outline, pTR, pRC, pRT);
+    outline.push(pLT);
+    addQuadCurve(outline, pLT, pLC, pTL);
+  } else {
+    const pN1 = toShape(-shw, -(mhw + fl));
+    const pN2 = toShape(shw, -(mhw + fl));
+    const pE1 = toShape(shw + fl, -mhw);
+    const pE2 = toShape(shw + fl, mhw);
+    const pS1 = toShape(shw, mhw + fl);
+    const pS2 = toShape(-shw, mhw + fl);
+    const pW1 = toShape(-(shw + fl), mhw);
+    const pW2 = toShape(-(shw + fl), -mhw);
+    outline.push(pN1, pN2);
+    addQuadCurve(outline, pN2, toShape(shw, -mhw), pE1);
+    outline.push(pE2);
+    addQuadCurve(outline, pE2, toShape(shw, mhw), pS1);
+    outline.push(pS2);
+    addQuadCurve(outline, pS2, toShape(-shw, mhw), pW1);
+    outline.push(pW2);
+    addQuadCurve(outline, pW2, toShape(-shw, -mhw), pN1);
+  }
+
+  if (THREE.ShapeUtils.isClockWise(outline)) {
+    outline = outline.reverse();
+  }
+
+  const shape = new THREE.Shape(outline);
+  const geo = new THREE.ShapeGeometry(shape, 1);
+  geo.rotateX(-Math.PI / 2);
+
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const uv = geo.attributes.uv as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    uv.setXY(i, pos.getX(i) / 14, pos.getZ(i) / 14);
+  }
+  uv.needsUpdate = true;
+  geo.translate(0, j.y + yOffset, 0);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function addCableStrut(
+  parent: THREE.Group,
+  a: THREE.Vector3,
+  b: THREE.Vector3,
+  radius: number,
+  mat: THREE.Material,
+  trackGeo: <T extends THREE.BufferGeometry>(g: T) => T
+) {
+  const dir = new THREE.Vector3().subVectors(b, a);
+  const len = dir.length();
+  if (len < 0.1) return;
+  const geo = trackGeo(new THREE.CylinderGeometry(radius, radius, len, 6));
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.copy(a).add(b).multiplyScalar(0.5);
+  mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+  parent.add(mesh);
+}
+
+export function generateIslandWorld(
   atlas: CityTextureAtlas,
   initialMood: LightingMood
-): GeneratedCity {
-  const rng = createSeededRandom(seed);
+): GeneratedWorld {
+  const island = createIslandModel();
   const group = new THREE.Group();
   const disposables: Array<{ dispose: () => void }> = [];
+  const colliders: CityCollider[] = [];
   const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
     disposables.push(g);
     return g;
@@ -74,120 +284,83 @@ export function generateCity(
     return m;
   };
 
-  // Layout dimensions: 7x7 blocks separated by wide avenues and side streets
-  const gridN = 7;
-  const blockSize = 36 + Math.floor(rng() * 5) * 2; // 36..44m
-  const mainRoadW = 16;
-  const sideRoadW = 12;
+  // --- 1. Sculpted Enlarged Island Terrain Mesh ---
+  const terrainW = 2440;
+  const terrainD = 1220;
+  const segX = 244;
+  const segZ = 136;
+  const tGeo = trackGeo(new THREE.PlaneGeometry(terrainW, terrainD, segX, segZ));
+  tGeo.rotateX(-Math.PI / 2);
 
-  const blockStarts: number[] = [];
-  const blockCenters: number[] = [];
-  const roadCenters: number[] = [];
-  const roadWidths: number[] = [];
-
-  // Build axis coordinates centered at 0
-  let cursor = 0;
-  for (let i = 0; i < gridN; i++) {
-    const rw = i === 0 || i === gridN || i === Math.floor(gridN / 2) || i === Math.floor(gridN / 2) + 1
-      ? mainRoadW
-      : sideRoadW;
-    roadWidths.push(rw);
-    roadCenters.push(cursor + rw * 0.5);
-    cursor += rw;
-    blockStarts.push(cursor);
-    blockCenters.push(cursor + blockSize * 0.5);
-    cursor += blockSize;
+  const posAttr = tGeo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < posAttr.count; i++) {
+    const x = posAttr.getX(i);
+    const z = posAttr.getZ(i);
+    posAttr.setY(i, island.terrainHeightAt(x, z));
   }
-  roadWidths.push(mainRoadW);
-  roadCenters.push(cursor + mainRoadW * 0.5);
-  cursor += mainRoadW;
+  tGeo.computeVertexNormals();
 
-  const totalSize = cursor;
-  const halfTotal = totalSize * 0.5;
-  const offset = -halfTotal;
+  const normAttr = tGeo.attributes.normal as THREE.BufferAttribute;
+  const colors = new Float32Array(posAttr.count * 3);
+  const cSeabed = new THREE.Color(0x162b33);
+  const cShallow = new THREE.Color(0x4b6e66);
+  const cSand = new THREE.Color(0x9a8969);
+  const cMeadow = new THREE.Color(0x3a5435);
+  const cHillGrass = new THREE.Color(0x2f482f);
+  const cCliff = new THREE.Color(0x52514d);
+  const cPeak = new THREE.Color(0x63605b);
+  const cTemp = new THREE.Color();
 
-  // Shift coords so city is centered on (0,0)
-  for (let i = 0; i < blockStarts.length; i++) {
-    blockStarts[i] += offset;
-    blockCenters[i] += offset;
+  for (let i = 0; i < posAttr.count; i++) {
+    const x = posAttr.getX(i);
+    const y = posAttr.getY(i);
+    const z = posAttr.getZ(i);
+    const ny = normAttr.getY(i);
+    const micro = Math.sin(x * 0.045) * Math.cos(z * 0.052) * 0.06;
+
+    if (y < -2.4) {
+      cTemp.copy(cSeabed);
+    } else if (y < 0.25) {
+      cTemp.copy(cSeabed).lerp(cShallow, (y + 2.4) / 2.65);
+    } else if (y < 2.2) {
+      cTemp.copy(cSand).lerp(cMeadow, Math.pow((y - 0.25) / 1.95, 1.8));
+    } else if (y < 16) {
+      cTemp.copy(cMeadow).lerp(cHillGrass, (y - 2.2) / 13.8);
+    } else {
+      cTemp.copy(cHillGrass).lerp(cPeak, Math.min(1, (y - 16) / 24) * 0.52);
+    }
+
+    if (y > 1.2 && ny < 0.89) {
+      cTemp.lerp(cCliff, Math.min(1, (0.89 - ny) / 0.22));
+    }
+
+    cTemp.offsetHSL(0, 0, micro);
+    colors[i * 3] = cTemp.r;
+    colors[i * 3 + 1] = cTemp.g;
+    colors[i * 3 + 2] = cTemp.b;
   }
-  for (let i = 0; i < roadCenters.length; i++) {
-    roadCenters[i] += offset;
-  }
+  tGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
 
-  // Pick central avenue index so spawn is always right on a dramatic wide road
-  const midRoadIdx = Math.floor(gridN / 2);
-  const spawnX = roadCenters[midRoadIdx];
-  const spawnZ = roadCenters[midRoadIdx + 2] ?? 48;
-
-  const colliders: CityCollider[] = [];
-  const miniMapBlocks: MiniMapBlock[] = [];
-  const miniMapRoads: MiniMapRoad[] = [];
-  const trafficLanes: TrafficLane[] = [];
-
-  // Build traffic lanes along major and secondary roads
-  for (let r = 1; r < roadCenters.length - 1; r++) {
-    const rw = roadWidths[r];
-    const laneOffset = rw * 0.24;
-    const minCoord = -halfTotal + 10;
-    const maxCoord = halfTotal - 10;
-    // Along Z (north/south)
-    trafficLanes.push({
-      axis: 'z',
-      coord: roadCenters[r] + laneOffset,
-      dir: -1,
-      min: minCoord,
-      max: maxCoord,
-    });
-    trafficLanes.push({
-      axis: 'z',
-      coord: roadCenters[r] - laneOffset,
-      dir: 1,
-      min: minCoord,
-      max: maxCoord,
-    });
-    // Along X (east/west)
-    trafficLanes.push({
-      axis: 'x',
-      coord: roadCenters[r] - laneOffset,
-      dir: -1,
-      min: minCoord,
-      max: maxCoord,
-    });
-    trafficLanes.push({
-      axis: 'x',
-      coord: roadCenters[r] + laneOffset,
-      dir: 1,
-      min: minCoord,
-      max: maxCoord,
-    });
-  }
-
-  // Shared materials
-  const groundMat = trackMat(
+  const terrainMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x151920,
-      roughness: 0.96,
+      vertexColors: true,
+      map: atlas.terrainDetailMap,
+      roughness: 0.94,
       metalness: 0.02,
     })
   );
+  const terrainMesh = new THREE.Mesh(tGeo, terrainMat);
+  terrainMesh.receiveShadow = true;
+  group.add(terrainMesh);
 
-  // Outer world ground plane extending seamlessly to horizon fog
-  const horizonGroundGeo = trackGeo(new THREE.PlaneGeometry(2400, 2400));
-  const horizonGround = new THREE.Mesh(horizonGroundGeo, groundMat);
-  horizonGround.rotation.x = -Math.PI / 2;
-  horizonGround.position.y = -0.14;
-  horizonGround.receiveShadow = true;
-  group.add(horizonGround);
-
-  // Road base asphalt material (roughness dynamically tuned by lighting mood for wet rain night!)
+  // --- 2. Roads, Solid Edge Lines, Flared Intersections, Zebra Crosswalks & Right-Lane Stop Lines ---
   const roadAsphaltTex = atlas.asphaltMap.clone();
-  roadAsphaltTex.repeat.set(Math.round(totalSize / 16), Math.round(totalSize / 16));
+  roadAsphaltTex.repeat.set(1, 1);
   roadAsphaltTex.needsUpdate = true;
   disposables.push(roadAsphaltTex);
 
   const roadRoughTex = atlas.asphaltRoughness.clone();
-  roadRoughTex.repeat.set(Math.round(totalSize / 16), Math.round(totalSize / 16));
+  roadRoughTex.repeat.set(1, 1);
   roadRoughTex.needsUpdate = true;
   disposables.push(roadRoughTex);
 
@@ -198,728 +371,575 @@ export function generateCity(
       roughness: initialMood.roadRoughness,
       metalness: 0.04,
       color: 0x626a78,
-    })
-  );
-
-  const roadBaseGeo = trackGeo(new THREE.PlaneGeometry(totalSize + 18, totalSize + 18));
-  const roadBase = new THREE.Mesh(roadBaseGeo, roadMat);
-  roadBase.rotation.x = -Math.PI / 2;
-  roadBase.position.y = 0;
-  roadBase.receiveShadow = true;
-  group.add(roadBase);
-
-  // Seamless approach roads extending outward from the grid into horizon fog
-  const extRoadLen = 280;
-  const extRoadMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x1d222b,
-      roughness: Math.min(1, initialMood.roadRoughness + 0.14),
-      metalness: 0.03,
-    })
-  );
-  for (let i = 0; i < roadCenters.length; i++) {
-    const rc = roadCenters[i];
-    const rw = roadWidths[i];
-    const nsGeo = trackGeo(new THREE.PlaneGeometry(rw, extRoadLen));
-    const nRoad = new THREE.Mesh(nsGeo, extRoadMat);
-    nRoad.rotation.x = -Math.PI / 2;
-    nRoad.position.set(rc, -0.02, -halfTotal - extRoadLen * 0.5 + 1);
-    group.add(nRoad);
-    const sRoad = new THREE.Mesh(nsGeo, extRoadMat);
-    sRoad.rotation.x = -Math.PI / 2;
-    sRoad.position.set(rc, -0.02, halfTotal + extRoadLen * 0.5 - 1);
-    group.add(sRoad);
-
-    const ewGeo = trackGeo(new THREE.PlaneGeometry(extRoadLen, rw));
-    const wRoad = new THREE.Mesh(ewGeo, extRoadMat);
-    wRoad.rotation.x = -Math.PI / 2;
-    wRoad.position.set(-halfTotal - extRoadLen * 0.5 + 1, -0.02, rc);
-    group.add(wRoad);
-    const eRoad = new THREE.Mesh(ewGeo, extRoadMat);
-    eRoad.rotation.x = -Math.PI / 2;
-    eRoad.position.set(halfTotal + extRoadLen * 0.5 - 1, -0.02, rc);
-    group.add(eRoad);
-  }
-
-  // Shared sidewalk, curb, roof, trim, and emissive materials
-  const sidewalkMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      map: atlas.sidewalkMap,
-      roughnessMap: atlas.sidewalkRoughness,
-      roughness: 0.92,
-      metalness: 0.02,
-      color: 0x7b828e,
-    })
-  );
-  const curbMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x4f5662,
-      roughness: 0.92,
-      metalness: 0.03,
-    })
-  );
-  const roofMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x1e222a,
-      roughness: 0.94,
-      metalness: 0.06,
-    })
-  );
-  const metalTrimMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x282d38,
-      roughness: 0.56,
-      metalness: 0.45,
-    })
-  );
-  const grassMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      map: atlas.grassMap,
-      roughness: 0.98,
-      metalness: 0.0,
-      color: 0x708274,
-    })
-  );
-  const storefrontMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x1b1e26,
-      emissive: 0xc28140,
-      emissiveMap: atlas.facades[1].emissiveMap,
-      emissiveIntensity: initialMood.windowGlow * 0.45,
-      roughness: 0.55,
-      metalness: 0.18,
-    })
-  );
-  const crownGlowMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      color: 0xffd2a0,
-      transparent: true,
-      opacity: Math.min(0.65, 0.14 + initialMood.windowGlow * 0.38),
-    })
-  );
-  const beaconMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      color: 0xff3b30,
-    })
-  );
-
-  // Shared 5 facade materials
-  const facadeMaterials = atlas.facades.map((f) =>
-    trackMat(
-      new THREE.MeshStandardMaterial({
-        map: f.map,
-        emissive: new THREE.Color(f.emissiveColor),
-        emissiveMap: f.emissiveMap,
-        emissiveIntensity: initialMood.windowGlow,
-        roughnessMap: f.roughnessMap,
-        roughness: f.baseRoughness,
-        metalness: f.metalness,
-      })
-    )
-  );
-
-  const billboardMats = atlas.billboardMaps.map((tex) =>
-    trackMat(
-      new THREE.MeshStandardMaterial({
-        map: tex,
-        emissiveMap: tex,
-        emissive: 0xffffff,
-        emissiveIntensity: 0.35 + initialMood.windowGlow * 0.45,
-        roughness: 0.28,
-        metalness: 0.15,
-      })
-    )
-  );
-
-  // Record road rects for minimap
-  for (let i = 0; i < roadCenters.length; i++) {
-    miniMapRoads.push({
-      x: roadCenters[i],
-      z: 0,
-      w: roadWidths[i],
-      d: totalSize,
-    });
-    miniMapRoads.push({
-      x: 0,
-      z: roadCenters[i],
-      w: totalSize,
-      d: roadWidths[i],
-    });
-  }
-
-  // Lane markings and crosswalks via InstancedMesh / merged groups
-  const laneMarkMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      color: 0xd8dce4,
-      transparent: true,
-      opacity: 0.72,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
     })
   );
-  const crosswalkMat = trackMat(
+
+  const concreteMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x5c6470, roughness: 0.88, metalness: 0.06 })
+  );
+  const bridgeSteelMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x3b4452, roughness: 0.45, metalness: 0.65 })
+  );
+  const cableMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0xb5bec9, roughness: 0.32, metalness: 0.82 })
+  );
+  const railMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x7b8594, roughness: 0.42, metalness: 0.72 })
+  );
+
+  const laneDashMat = trackMat(
     new THREE.MeshBasicMaterial({
-      map: atlas.crosswalkMap,
+      color: 0xe2e6ee,
       transparent: true,
       opacity: 0.82,
-      depthWrite: false,
       polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
     })
   );
 
-  const dashMatrices: THREE.Matrix4[] = [];
-  const cwMatrices: THREE.Matrix4[] = [];
-  const _mat = new THREE.Matrix4();
-  const _quat = new THREE.Quaternion();
-  const _pos = new THREE.Vector3();
-  const _scale = new THREE.Vector3();
-  const _euler = new THREE.Euler();
-
-  // Dashes along segments between intersections
-  for (let r = 0; r < roadCenters.length; r++) {
-    const rc = roadCenters[r];
-    for (let b = 0; b < gridN; b++) {
-      const segStart = blockStarts[b] + 2.5;
-      const segEnd = blockStarts[b] + blockSize - 2.5;
-      for (let t = segStart; t < segEnd; t += 6.5) {
-        // Vertical road dash (along Z)
-        _euler.set(-Math.PI / 2, 0, 0);
-        _quat.setFromEuler(_euler);
-        _pos.set(rc, 0.02, t);
-        _scale.set(0.28, 3.0, 1);
-        _mat.compose(_pos, _quat, _scale);
-        dashMatrices.push(_mat.clone());
-
-        // Horizontal road dash (along X)
-        _euler.set(-Math.PI / 2, 0, Math.PI / 2);
-        _quat.setFromEuler(_euler);
-        _pos.set(t, 0.02, rc);
-        _scale.set(0.28, 3.0, 1);
-        _mat.compose(_pos, _quat, _scale);
-        dashMatrices.push(_mat.clone());
-      }
-    }
-  }
-
-  // Dashes continuing gracefully along the extended approach roads
-  for (let r = 0; r < roadCenters.length; r++) {
-    const rc = roadCenters[r];
-    for (let t = 8; t < 115; t += 7.5) {
-      _euler.set(-Math.PI / 2, 0, 0);
-      _quat.setFromEuler(_euler);
-      _scale.set(0.26, 2.8, 1);
-      _pos.set(rc, 0.0, -halfTotal - t);
-      _mat.compose(_pos, _quat, _scale);
-      dashMatrices.push(_mat.clone());
-      _pos.set(rc, 0.0, halfTotal + t);
-      _mat.compose(_pos, _quat, _scale);
-      dashMatrices.push(_mat.clone());
-
-      _euler.set(-Math.PI / 2, 0, Math.PI / 2);
-      _quat.setFromEuler(_euler);
-      _pos.set(-halfTotal - t, 0.0, rc);
-      _mat.compose(_pos, _quat, _scale);
-      dashMatrices.push(_mat.clone());
-      _pos.set(halfTotal + t, 0.0, rc);
-      _mat.compose(_pos, _quat, _scale);
-      dashMatrices.push(_mat.clone());
-    }
-  }
-
-  // Crosswalks strictly on inner intersection approaches (never dangling off outer perimeter)
-  for (let rx = 0; rx < roadCenters.length; rx++) {
-    for (let rz = 0; rz < roadCenters.length; rz++) {
-      const x = roadCenters[rx];
-      const z = roadCenters[rz];
-      const rwx = roadWidths[rx];
-      const rwz = roadWidths[rz];
-      if (rz > 0 && rz < roadCenters.length - 1) {
-        _euler.set(-Math.PI / 2, 0, 0);
-        _quat.setFromEuler(_euler);
-        _pos.set(x, 0.025, z - rwz * 0.5 - 2.0);
-        _scale.set(rwx - 2.0, 3.2, 1);
-        _mat.compose(_pos, _quat, _scale);
-        cwMatrices.push(_mat.clone());
-
-        _pos.set(x, 0.025, z + rwz * 0.5 + 2.0);
-        _mat.compose(_pos, _quat, _scale);
-        cwMatrices.push(_mat.clone());
-      }
-      if (rx > 0 && rx < roadCenters.length - 1) {
-        _euler.set(-Math.PI / 2, 0, Math.PI / 2);
-        _quat.setFromEuler(_euler);
-        _pos.set(x - rwx * 0.5 - 2.0, 0.025, z);
-        _scale.set(rwz - 2.0, 3.2, 1);
-        _mat.compose(_pos, _quat, _scale);
-        cwMatrices.push(_mat.clone());
-
-        _pos.set(x + rwx * 0.5 + 2.0, 0.025, z);
-        _mat.compose(_pos, _quat, _scale);
-        cwMatrices.push(_mat.clone());
-      }
-    }
-  }
-
-  const unitPlaneGeo = trackGeo(new THREE.PlaneGeometry(1, 1));
-  if (dashMatrices.length > 0) {
-    const dashes = new THREE.InstancedMesh(unitPlaneGeo, laneMarkMat, dashMatrices.length);
-    for (let i = 0; i < dashMatrices.length; i++) dashes.setMatrixAt(i, dashMatrices[i]);
-    dashes.instanceMatrix.needsUpdate = true;
-    dashes.computeBoundingSphere();
-    group.add(dashes);
-  }
-  if (cwMatrices.length > 0) {
-    const cws = new THREE.InstancedMesh(unitPlaneGeo, crosswalkMat, cwMatrices.length);
-    for (let i = 0; i < cwMatrices.length; i++) cws.setMatrixAt(i, cwMatrices[i]);
-    cws.instanceMatrix.needsUpdate = true;
-    cws.computeBoundingSphere();
-    group.add(cws);
-  }
-
-  // Collect instanced items
-  const treeTrunks: THREE.Matrix4[] = [];
-  const treeCrownsA: THREE.Matrix4[] = [];
-  const treeCrownsB: THREE.Matrix4[] = [];
-  const treeColors: THREE.Color[] = [];
-  const lampTransforms: THREE.Matrix4[] = [];
-  const lampBulbPos: THREE.Vector3[] = [];
-  const lampPoolPos: THREE.Vector3[] = [];
-  const beaconMeshes: THREE.Mesh[] = [];
-  const fountainWaterRings: THREE.Mesh[] = [];
-  const trafficLightGroups: Array<{
-    red: THREE.MeshBasicMaterial;
-    yellow: THREE.MeshBasicMaterial;
-    green: THREE.MeshBasicMaterial;
-    phase: number;
-  }> = [];
-
-  // Shared sidewalk slab geometry
-  const sidewalkGeo = trackGeo(new THREE.BoxGeometry(blockSize, 0.24, blockSize));
-  const beaconGeo = trackGeo(new THREE.SphereGeometry(0.45, 8, 8));
-  const antennaGeo = trackGeo(new THREE.CylinderGeometry(0.12, 0.22, 10, 6));
-  const benchGeo = trackGeo(new THREE.BoxGeometry(2.4, 0.55, 0.7));
-  const benchMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x5c4033, roughness: 0.85, metalness: 0.1 })
+  const crosswalkMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xf2f5fa,
+      transparent: true,
+      opacity: 0.94,
+      polygonOffset: true,
+      polygonOffsetFactor: -5,
+      polygonOffsetUnits: -5,
+    })
   );
 
-  // Pick 2 park blocks near center-ish offsets so driving encounters greenery & fountains
-  const parkIndices = new Set<string>();
-  parkIndices.add(`${2},${2}`);
-  const altParkCol = rng() < 0.5 ? 4 : 1;
-  const altParkRow = rng() < 0.5 ? 4 : 3;
-  parkIndices.add(`${altParkCol},${altParkRow}`);
+  const isInsideAnyJunction = (x: number, z: number, extraPad = 0.0): boolean => {
+    for (let i = 0; i < island.junctions.length; i++) {
+      const jp = island.junctions[i];
+      const r = Math.max(jp.mainWidth, jp.sideWidth) * 0.5 + jp.flare * 0.58 + extraPad;
+      if (Math.hypot(x - jp.x, z - jp.z) < r) return true;
+    }
+    return false;
+  };
 
-  const centerIdx = (gridN - 1) / 2;
-
-  for (let gx = 0; gx < gridN; gx++) {
-    for (let gz = 0; gz < gridN; gz++) {
-      const cx = blockCenters[gx];
-      const cz = blockCenters[gz];
-      const distFromCenter = Math.hypot(gx - centerIdx, gz - centerIdx);
-
-      // Raised sidewalk base
-      const sw = new THREE.Mesh(sidewalkGeo, sidewalkMat);
-      sw.position.set(cx, 0.12, cz);
-      sw.receiveShadow = true;
-      group.add(sw);
-
-      // Streetlights around every block perimeter
-      const lpInset = blockSize * 0.5 - 1.1;
-      const sideCount = 2;
-      for (let k = 0; k < sideCount; k++) {
-        const offsetAlong = -blockSize * 0.28 + k * blockSize * 0.56;
-        const edges: Array<[number, number, number]> = [
-          [cx + offsetAlong, cz - lpInset, Math.PI], // faces -z
-          [cx + offsetAlong, cz + lpInset, 0], // faces +z
-          [cx - lpInset, cz + offsetAlong, -Math.PI / 2], // faces -x (over street)
-          [cx + lpInset, cz + offsetAlong, Math.PI / 2], // faces +x (over street)
-        ];
-        for (const [lx, lz, rotY] of edges) {
-          if (rng() > 0.72) continue;
-          _euler.set(0, rotY, 0);
-          _quat.setFromEuler(_euler);
-          _pos.set(lx, 0.24, lz);
-          _scale.set(1, 1, 1);
-          _mat.compose(_pos, _quat, _scale);
-          lampTransforms.push(_mat.clone());
-
-          // Luminaire bulb offset inward toward the street (2.0m arm along local -Z rotated by rotY)
-          const bx = lx + Math.sin(rotY) * 2.0;
-          const bz = lz + Math.cos(rotY) * 2.0;
-          lampBulbPos.push(new THREE.Vector3(bx, 6.95, bz));
-          lampPoolPos.push(new THREE.Vector3(bx, 0.04, bz));
-        }
+  const isInsideTeeOpening = (x: number, z: number, roadId: string): boolean => {
+    for (const jp of island.junctions) {
+      if (jp.kind !== 'tee') continue;
+      const dx = x - jp.x;
+      const dz = z - jp.z;
+      const dotSide = dx * jp.sideTx + dz * jp.sideTz;
+      if (dotSide < -1.0) continue; // opposite straight outer edge stays SOLID!
+      const along = Math.abs(dx * jp.mainTx + dz * jp.mainTz);
+      if (along < jp.sideWidth * 0.5 + jp.flare * 0.78 && Math.hypot(dx, dz) < jp.mainWidth + jp.flare + 6) {
+        if (roadId === 'coastal_highway' || jp.id === 'ev_lighthouse_tee') return true;
       }
+    }
+    return false;
+  };
 
-      // Park Block
-      if (parkIndices.has(`${gx},${gz}`)) {
-        miniMapBlocks.push({ x: cx, z: cz, w: blockSize, d: blockSize, kind: 'park' });
+  const isNearRoundabout = (x: number, z: number, extraPad = 1.5): boolean =>
+    Math.hypot(x - ROUNDABOUT_CENTER.x, z - ROUNDABOUT_CENTER.z) <
+    ROUNDABOUT_OUTER_R + extraPad;
 
-        const lawnGeo = trackGeo(new THREE.PlaneGeometry(blockSize - 5, blockSize - 5));
-        const lawn = new THREE.Mesh(lawnGeo, grassMat);
-        lawn.rotation.x = -Math.PI / 2;
-        lawn.position.set(cx, 0.255, cz);
-        lawn.receiveShadow = true;
-        group.add(lawn);
+  const isNearSummit = (x: number, z: number, extraPad = 0.0): boolean =>
+    Math.hypot(x - MOUNTAIN_PEAK.x, z - MOUNTAIN_PEAK.z) <
+    SUMMIT_TURNAROUND_R + extraPad;
 
-        // Cross walkways
-        const pathGeo = trackGeo(new THREE.PlaneGeometry(blockSize - 5, 4.2));
-        const p1 = new THREE.Mesh(pathGeo, sidewalkMat);
-        p1.rotation.x = -Math.PI / 2;
-        p1.position.set(cx, 0.265, cz);
-        group.add(p1);
-        const p2 = new THREE.Mesh(pathGeo, sidewalkMat);
-        p2.rotation.x = -Math.PI / 2;
-        p2.rotation.z = Math.PI / 2;
-        p2.position.set(cx, 0.265, cz);
-        group.add(p2);
+  const dashMatrices: THREE.Matrix4[] = [];
+  const edgeMatrices: THREE.Matrix4[] = [];
+  const zebraMatrices: THREE.Matrix4[] = [];
+  const lampBasePositions: Array<{ x: number; y: number; z: number; yaw: number }> = [];
+  const lampBulbPositions: THREE.Vector3[] = [];
+  const lampPoolPositions: THREE.Vector3[] = [];
 
-        // Central illuminated fountain
-        const basinOuterGeo = trackGeo(new THREE.CylinderGeometry(5.2, 5.6, 0.85, 24));
-        const basin = new THREE.Mesh(basinOuterGeo, curbMat);
-        basin.position.set(cx, 0.68, cz);
-        basin.castShadow = true;
-        basin.receiveShadow = true;
-        group.add(basin);
+  const _m = new THREE.Matrix4();
+  const _q = new THREE.Quaternion();
+  const _p = new THREE.Vector3();
+  const _s = new THREE.Vector3();
+  const _fwd = new THREE.Vector3();
+  const _up = new THREE.Vector3(0, 1, 0);
+  const _right = new THREE.Vector3();
+  const _rotMat = new THREE.Matrix4();
 
-        const waterMat = trackMat(
-          new THREE.MeshPhysicalMaterial({
-            color: 0x2b7a9e,
-            emissive: 0x165370,
-            emissiveIntensity: 0.4 + initialMood.windowGlow * 0.45,
-            roughness: 0.08,
-            metalness: 0.1,
-            clearcoat: 1.0,
-          })
-        );
-        const waterGeo = trackGeo(new THREE.CylinderGeometry(4.65, 4.65, 0.15, 24));
-        const water = new THREE.Mesh(waterGeo, waterMat);
-        water.position.set(cx, 1.06, cz);
-        group.add(water);
+  for (const road of island.roads) {
+    const isRoundabout = road.id === 'central_roundabout';
+    const isMainHw = road.id === 'coastal_highway';
+    const isMountain = road.id === 'mountain_pass';
 
-        const spoutGeo = trackGeo(new THREE.CylinderGeometry(0.45, 0.85, 2.2, 16));
-        const spout = new THREE.Mesh(spoutGeo, curbMat);
-        spout.position.set(cx, 1.9, cz);
-        group.add(spout);
+    // Crisp layer hierarchy avoids Z-fighting between intersecting road ribbons!
+    const topYOffset = isRoundabout ? 0.074 : isMainHw ? 0.068 : isMountain ? 0.056 : 0.062;
 
-        const ringGeo = trackGeo(new THREE.TorusGeometry(2.1, 0.09, 8, 24));
-        const ringMat = trackMat(
-          new THREE.MeshBasicMaterial({
-            color: 0x8be2ff,
-            transparent: true,
-            opacity: 0.55,
-          })
-        );
-        const ring = new THREE.Mesh(ringGeo, ringMat);
-        ring.rotation.x = Math.PI / 2;
-        ring.position.set(cx, 1.15, cz);
-        group.add(ring);
-        fountainWaterRings.push(ring);
+    const ribbonGeo = trackGeo(createRoadRibbonGeo(road, road.width * 0.5, topYOffset, 0));
+    const ribbon = new THREE.Mesh(ribbonGeo, roadMat);
+    ribbon.receiveShadow = true;
+    group.add(ribbon);
 
-        colliders.push({
-          minX: cx - 5.6,
-          maxX: cx + 5.6,
-          minZ: cz - 5.6,
-          maxZ: cz + 5.6,
-          kind: 'fountain',
-        });
+    if (road.kind !== 'city' || road.id === 'harbor_pier') {
+      const shoulderGeo = trackGeo(
+        createRoadRibbonGeo(road, road.width * 0.5 + 0.85, -0.14, 1.4)
+      );
+      const shoulder = new THREE.Mesh(shoulderGeo, concreteMat);
+      shoulder.receiveShadow = true;
+      group.add(shoulder);
+    }
 
-        // Benches around plaza
-        for (const [bx, bz, rot] of [
-          [cx + 7.5, cz + 3.2, 0],
-          [cx - 7.5, cz - 3.2, 0],
-          [cx + 3.2, cz - 7.5, Math.PI / 2],
-          [cx - 3.2, cz + 7.5, Math.PI / 2],
-        ]) {
-          const bench = new THREE.Mesh(benchGeo, benchMat);
-          bench.position.set(bx, 0.52, bz);
-          bench.rotation.y = rot;
-          bench.castShadow = true;
-          group.add(bench);
-        }
+    const samples = road.samples;
+    const n = samples.length;
 
-        // Lush park trees
-        for (let t = 0; t < 14; t++) {
-          const angle = (t / 14) * Math.PI * 2 + rng() * 0.35;
-          const radius = randRange(rng, 8.5, blockSize * 0.41);
-          const tx = cx + Math.cos(angle) * radius;
-          const tz = cz + Math.sin(angle) * radius;
-          if (Math.abs(tx - cx) < 2.6 || Math.abs(tz - cz) < 2.6) continue;
-          const s = randRange(rng, 0.85, 1.45);
-          _euler.set(0, rng() * Math.PI * 2, 0);
-          _quat.setFromEuler(_euler);
-          _pos.set(tx, 0.25, tz);
-          _scale.set(s, s * randRange(rng, 0.9, 1.2), s);
-          _mat.compose(_pos, _quat, _scale);
-          treeTrunks.push(_mat.clone());
-
-          _pos.set(tx, 0.25 + 3.1 * s, tz);
-          _scale.set(s, s * randRange(rng, 0.9, 1.15), s);
-          _mat.compose(_pos, _quat, _scale);
-          treeCrownsA.push(_mat.clone());
-
-          _pos.set(tx + randRange(rng, -0.4, 0.4), 0.25 + 4.4 * s, tz + randRange(rng, -0.4, 0.4));
-          _scale.set(s * 0.72, s * 0.72, s * 0.72);
-          _mat.compose(_pos, _quat, _scale);
-          treeCrownsB.push(_mat.clone());
-
-          const tint = new THREE.Color().setHSL(
-            randRange(rng, 0.26, 0.38),
-            randRange(rng, 0.34, 0.52),
-            randRange(rng, 0.24, 0.36)
-          );
-          treeColors.push(tint);
-        }
-
+    // 1. Dashed Center Markings (every 2nd sample, skipped cleanly inside intersections!)
+    for (let i = 0; i < n; i += 2) {
+      const sp = samples[i];
+      if (
+        !isRoundabout &&
+        (isInsideAnyJunction(sp.x, sp.z, 2.2) ||
+          isNearRoundabout(sp.x, sp.z, 5.2) ||
+          (isMountain && isNearSummit(sp.x, sp.z, 1.4)))
+      ) {
         continue;
       }
 
-      // Downtown Skyscraper Block vs Mid-rise Block
-      const isDowntown = distFromCenter < 2.05;
-      miniMapBlocks.push({
-        x: cx,
-        z: cz,
-        w: blockSize,
-        d: blockSize,
-        kind: isDowntown ? 'downtown' : 'midrise',
+      _fwd.set(sp.tx, sp.ty, sp.tz).normalize();
+      _right.set(sp.rx, 0, sp.rz).normalize();
+      _up.crossVectors(_right, _fwd).normalize();
+      _rotMat.makeBasis(_right, _up, _fwd.clone().negate());
+      _q.setFromRotationMatrix(_rotMat);
+
+      _p.set(sp.x, sp.y + topYOffset + 0.04, sp.z);
+      _s.set(0.26, 0.04, isRoundabout ? 2.5 : 3.2);
+      _m.compose(_p, _q, _s);
+      dashMatrices.push(_m.clone());
+    }
+
+    // 2. SOLID Continuous White Outer Edge Lines on Highway, Bridges & Mountain Road!
+    if (road.kind === 'highway' || road.kind === 'mountain') {
+      const edgeOff = road.width * 0.5 - 0.52;
+      const segCount = road.closed ? n : n - 1;
+      for (let i = 0; i < segCount; i++) {
+        const a = samples[i];
+        const b = samples[(i + 1) % n];
+        const segLen = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+        if (segLen < 0.2) continue;
+
+        for (const side of [-1, 1]) {
+          const ax = a.x + a.rx * side * edgeOff;
+          const az = a.z + a.rz * side * edgeOff;
+          const bx = b.x + b.rx * side * edgeOff;
+          const bz = b.z + b.rz * side * edgeOff;
+          const mx = (ax + bx) * 0.5;
+          const my = (a.y + b.y) * 0.5 + topYOffset + 0.036;
+          const mz = (az + bz) * 0.5;
+
+          if (isInsideTeeOpening(mx, mz, road.id)) continue;
+          if (isMountain && (isInsideAnyJunction(mx, mz, 1.8) || isNearSummit(mx, mz, 0.8))) continue;
+
+          _fwd.set(bx - ax, b.y - a.y, bz - az).normalize();
+          _right.crossVectors(_fwd, _up.set(0, 1, 0)).normalize();
+          const lineUp = new THREE.Vector3().crossVectors(_right, _fwd).normalize();
+          _rotMat.makeBasis(_right, lineUp, _fwd.clone().negate());
+          _q.setFromRotationMatrix(_rotMat);
+
+          _p.set(mx, my, mz);
+          _s.set(0.22, 0.038, segLen + 0.16);
+          _m.compose(_p, _q, _s);
+          edgeMatrices.push(_m.clone());
+        }
+      }
+    }
+
+    // 3. Streetlamps
+    if (isRoundabout) continue;
+    const isEastVillage =
+      road.id === 'east_village_ns' || road.id === 'east_lighthouse_road';
+    const lampEvery = road.kind === 'city' ? (isEastVillage ? 5 : 6) : road.kind === 'highway' ? 9 : 11;
+    for (let i = 2; i < n - 1; i += lampEvery) {
+      const sp = samples[i];
+      if (sp.isBridge) continue;
+      if (
+        isInsideAnyJunction(sp.x, sp.z, 3.0) ||
+        isNearRoundabout(sp.x, sp.z, 4.0) ||
+        (isMountain && isNearSummit(sp.x, sp.z, 3.5))
+      ) continue;
+
+      const side = (Math.floor(i / lampEvery) % 2 === 0 ? 1 : -1) as 1 | -1;
+      const offset = road.width * 0.5 + (road.kind === 'city' ? 1.25 : 1.45);
+      const lx = sp.x + sp.rx * side * offset;
+      const lz = sp.z + sp.rz * side * offset;
+      if (
+        isInsideAnyJunction(lx, lz, 2.2) ||
+        isNearRoundabout(lx, lz, 2.5) ||
+        (isMountain && isNearSummit(lx, lz, 3.0))
+      ) continue;
+
+      const ly = road.kind === 'city' && road.id !== 'harbor_pier' ? sp.y + 0.14 : sp.y - 0.05;
+      const yaw = Math.atan2(-sp.rx * side, -sp.rz * side);
+      lampBasePositions.push({ x: lx, y: ly, z: lz, yaw });
+
+      const bx = lx - sp.rx * side * 2.0;
+      const bz = lz - sp.rz * side * 2.0;
+      lampBulbPositions.push(new THREE.Vector3(bx, ly + 6.9, bz));
+      lampPoolPositions.push(new THREE.Vector3(bx, sp.y + 0.09, bz));
+    }
+  }
+
+  // Real Flared Asphalt Intersection Aprons
+  for (const jp of island.junctions) {
+    const jGeo = trackGeo(createFlaredJunctionGeo(jp, 0.06));
+    const jMesh = new THREE.Mesh(jGeo, roadMat);
+    jMesh.receiveShadow = true;
+    group.add(jMesh);
+  }
+
+  // Crisp RIGHT-LANE ONLY German Stop Lines (Haltelinien) — derived strictly from approach vector!
+  for (const sl of island.stopLines) {
+    const inX = -sl.outX;
+    const inZ = -sl.outZ;
+    const rightPt = getRoadSidePoint(sl.x, sl.z, inX, inZ, 1, sl.roadWidth * 0.25, 0);
+    const rightX = -inZ;
+    const rightZ = inX;
+    const lineWidth = sl.roadWidth * 0.40;
+
+    _fwd.set(inX, 0, inZ).normalize();
+    _right.set(rightX, 0, rightZ).normalize();
+    _up.set(0, 1, 0);
+    _rotMat.makeBasis(_right, _up, _fwd.clone().negate());
+    _q.setFromRotationMatrix(_rotMat);
+
+    _p.set(rightPt.x, sl.y + 0.135, rightPt.z);
+    _s.set(lineWidth, 0.045, 0.62);
+    _m.compose(_p, _q, _s);
+    zebraMatrices.push(_m.clone());
+  }
+
+  // Crisp White Zebra Crosswalks (ONLY between real raised sidewalks!)
+  for (const cw of island.crosswalks) {
+    const len = Math.hypot(cw.dx, cw.dz) || 1;
+    const fx = cw.dx / len;
+    const fz = cw.dz / len;
+    const rx = -fz;
+    const rz = fx;
+    _fwd.set(fx, 0, fz);
+    _right.set(rx, 0, rz);
+    _up.set(0, 1, 0);
+    _rotMat.makeBasis(_right, _up, _fwd.clone().negate());
+    _q.setFromRotationMatrix(_rotMat);
+
+    const usableW = cw.roadWidth - 1.2;
+    const stripeCount = Math.max(4, Math.floor(usableW / 1.45));
+    for (let i = 0; i < stripeCount; i++) {
+      const t = stripeCount === 1 ? 0 : i / (stripeCount - 1) - 0.5;
+      const off = t * usableW;
+      _p.set(cw.x + rx * off, cw.y + 0.125, cw.z + rz * off);
+      _s.set(0.62, 0.04, 2.7);
+      _m.compose(_p, _q, _s);
+      zebraMatrices.push(_m.clone());
+    }
+  }
+
+  // Solid grounded summit turnaround plaza (deep masonry retaining base + flush asphalt top — zero floating edge!)
+  {
+    const baseGeo = trackGeo(
+      new THREE.CylinderGeometry(SUMMIT_TURNAROUND_R + 0.65, SUMMIT_TURNAROUND_R + 5.2, 12.0, 40)
+    );
+    const baseMesh = new THREE.Mesh(baseGeo, concreteMat);
+    baseMesh.position.set(MOUNTAIN_PEAK.x, MOUNTAIN_PEAK.y - 5.99, MOUNTAIN_PEAK.z);
+    baseMesh.receiveShadow = true;
+    baseMesh.castShadow = true;
+    group.add(baseMesh);
+
+    const apronGeo = trackGeo(
+      new THREE.CylinderGeometry(SUMMIT_TURNAROUND_R - 0.1, SUMMIT_TURNAROUND_R - 0.1, 0.14, 40)
+    );
+    const apron = new THREE.Mesh(apronGeo, roadMat);
+    apron.position.set(MOUNTAIN_PEAK.x, MOUNTAIN_PEAK.y - 0.01, MOUNTAIN_PEAK.z);
+    apron.receiveShadow = true;
+    group.add(apron);
+  }
+
+  // Mountain road guardrails (stop cleanly outside the summit turnaround plaza!)
+  const mtnRoad = island.roads.find((r) => r.id === 'mountain_pass');
+  if (mtnRoad) {
+    const railSamples = mtnRoad.samples.filter(
+      (s) => s.y > 15.0 && !isNearSummit(s.x, s.z, 1.8)
+    );
+    if (railSamples.length > 2) {
+      const rL = trackGeo(createEdgeBarrierGeo(railSamples, -1, mtnRoad.width * 0.5 + 0.15, 0.95, 0.28, 0.3));
+      const rR = trackGeo(createEdgeBarrierGeo(railSamples, 1, mtnRoad.width * 0.5 + 0.15, 0.95, 0.28, 0.3));
+      group.add(new THREE.Mesh(rL, railMat), new THREE.Mesh(rR, railMat));
+    }
+  }
+
+  // --- 3. German StVO Traffic Signs (mathematically guaranteed RIGHT side!) & Clean Major-Intersection Traffic Lights ---
+  const roadSigns: RoadSignSpec[] = [];
+  const trafficLights: TrafficLightSpec[] = [];
+
+  // A. STOP / Vorfahrt gewähren signs automatically placed beside every stop line on the driver's RIGHT side!
+  for (const sl of island.stopLines) {
+    const inX = -sl.outX;
+    const inZ = -sl.outZ;
+    const sideOff = sl.signSideOffset ?? sl.roadWidth * 0.5 + 1.35;
+    const sp = getRoadSidePoint(sl.x, sl.z, inX, inZ, 1, sideOff, -0.75);
+    const groundY = island.terrainHeightAt(sp.x, sp.z);
+    const signY = groundY < sl.y - 0.05 ? Math.max(sl.y - 0.45, groundY - 0.05) : sl.y;
+    roadSigns.push({
+      kind: sl.signKind ?? 'stop',
+      x: sp.x,
+      y: signY,
+      z: sp.z,
+      faceX: sp.faceX,
+      faceZ: sp.faceZ,
+    });
+  }
+
+  // B. Kreisverkehr + Vorfahrt gewähren sign combo on the exact RIGHT side of all 4 roundabout approaches!
+  const rcX = ROUNDABOUT_CENTER.x;
+  const rcZ = ROUNDABOUT_CENTER.z;
+  const rbSignD = ROUNDABOUT_OUTER_R + 7.2;
+  const rbApproaches: Array<[number, number, number, number, number]> = [
+    [rcX, rcZ + rbSignD, 0, -1, 12.5], // South approach heading North (-Z)
+    [rcX, rcZ - rbSignD, 0, 1, 12.5],  // North approach heading South (+Z)
+    [rcX - rbSignD, rcZ, 1, 0, 11.5],  // West approach heading East (+X)
+    [rcX + rbSignD, rcZ, -1, 0, 11.5], // East approach heading West (-X)
+  ];
+  for (const [ax, az, fx, fz, rw] of rbApproaches) {
+    const sp = getRoadSidePoint(ax, az, fx, fz, 1, rw * 0.5 + 1.25, 0);
+    roadSigns.push({
+      kind: 'roundabout',
+      x: sp.x,
+      y: CITY_Y + 0.14,
+      z: sp.z,
+      faceX: sp.faceX,
+      faceZ: sp.faceZ,
+      withYieldBelow: true,
+    });
+  }
+
+  // C. Vorfahrtstraße (yellow diamond) on the exact RIGHT side of the South & North Boulevards
+  for (const [ax, az, fx, fz] of [
+    [-128, 162, 1, 0],  // South Blvd heading East
+    [-55, 162, 1, 0],   // South Blvd heading East
+    [104, 162, 1, 0],   // South Blvd heading East
+    [104, -164, -1, 0], // North Blvd heading West
+    [-55, -164, -1, 0], // North Blvd heading West
+    [-242, 162, 1, 0],  // Approaching mountain pass T-junction eastbound
+  ]) {
+    const sp = getRoadSidePoint(ax, az, fx, fz, 1, 15.5 * 0.5 + 1.35, 0);
+    roadSigns.push({
+      kind: 'priority',
+      x: sp.x,
+      y: CITY_Y + 0.14,
+      z: sp.z,
+      faceX: sp.faceX,
+      faceZ: sp.faceZ,
+    });
+  }
+
+  // D. Clean German StVO Near-Side Traffic Lights (Ampeln) ONLY on the 4 major central intersections!
+  // Cantilever arm hangs cleanly sideways over the driver's right lane from the NEAR-RIGHT corner.
+  const signalizedIds = new Set([
+    'city_x_-92_18',
+    'city_x_64_18',
+    'city_x_-20_92',
+    'city_x_-20_-84',
+  ]);
+  for (const jp of island.junctions) {
+    if (jp.kind !== 'cross' || !signalizedIds.has(jp.id)) continue;
+    const hwX = jp.sideWidth * 0.5 + 1.15;
+    const hwZ = jp.mainWidth * 0.5 + 1.15;
+    const approaches: Array<[number, number, 'ns' | 'ew']> = [
+      [0, -1, 'ns'], // Northbound (from +Z) -> near-right SE corner
+      [0, 1, 'ns'],  // Southbound (from -Z) -> near-right NW corner
+      [1, 0, 'ew'],  // Eastbound (from -X)  -> near-right SW corner
+      [-1, 0, 'ew'], // Westbound (from +X)  -> near-right NE corner
+    ];
+    for (const [fx, fz, axis] of approaches) {
+      // Near-side edge center is -fwd * dist; right curb is +right * sideDist
+      const startDist = axis === 'ns' ? hwZ + 2.2 : hwX + 2.2;
+      const sideDist = axis === 'ns' ? hwX : hwZ;
+      const base = getRoadSidePoint(jp.x, jp.z, fx, fz, 1, sideDist, -startDist);
+      trafficLights.push({
+        x: base.x,
+        y: jp.y + 0.14,
+        z: base.z,
+        axis,
+        faceX: base.faceX,
+        faceZ: base.faceZ,
       });
-
-      const pad = 4.2;
-      const inner = blockSize - pad * 2;
-      const subdivide = isDowntown ? (rng() < 0.42 ? 1 : 2) : rng() < 0.3 ? 2 : 4;
-
-      const slots: Array<{ x: number; z: number; w: number; d: number }> = [];
-      if (subdivide === 1) {
-        slots.push({ x: cx, z: cz, w: inner - 2, d: inner - 2 });
-      } else if (subdivide === 2) {
-        const splitX = rng() < 0.5;
-        const gap = 3.2;
-        if (splitX) {
-          const w1 = (inner - gap) * randRange(rng, 0.42, 0.58);
-          const w2 = inner - gap - w1;
-          slots.push({ x: cx - inner * 0.5 + w1 * 0.5, z: cz, w: w1, d: inner - 1 });
-          slots.push({ x: cx + inner * 0.5 - w2 * 0.5, z: cz, w: w2, d: inner - 1 });
-        } else {
-          const d1 = (inner - gap) * randRange(rng, 0.42, 0.58);
-          const d2 = inner - gap - d1;
-          slots.push({ x: cx, z: cz - inner * 0.5 + d1 * 0.5, w: inner - 1, d: d1 });
-          slots.push({ x: cx, z: cz + inner * 0.5 - d2 * 0.5, w: inner - 1, d: d2 });
-        }
-      } else {
-        const gap = 2.8;
-        const cellW = (inner - gap) * 0.5;
-        for (const sx of [-1, 1]) {
-          for (const sz of [-1, 1]) {
-            slots.push({
-              x: cx + sx * (cellW * 0.5 + gap * 0.5),
-              z: cz + sz * (cellW * 0.5 + gap * 0.5),
-              w: cellW,
-              d: cellW,
-            });
-          }
-        }
-      }
-
-      for (const slot of slots) {
-        const facadeIdx = isDowntown
-          ? pick(rng, [0, 2, 4])
-          : pick(rng, [1, 3, 4, 2]);
-        const facadeMat = facadeMaterials[facadeIdx];
-
-        const baseH = isDowntown
-          ? randRange(rng, 42, 108) - distFromCenter * 10
-          : randRange(rng, 14, 34);
-        const bw = slot.w * randRange(rng, 0.86, 0.98);
-        const bd = slot.d * randRange(rng, 0.86, 0.98);
-        const h = Math.max(12, baseH);
-
-        // Ground-floor podium / storefront glow band
-        const podiumH = isDowntown ? randRange(rng, 5.5, 9) : 4.2;
-        const podiumGeo = trackGeo(new THREE.BoxGeometry(bw + 0.6, podiumH, bd + 0.6));
-        const podium = new THREE.Mesh(podiumGeo, metalTrimMat);
-        podium.position.set(slot.x, 0.24 + podiumH * 0.5, slot.z);
-        podium.castShadow = true;
-        podium.receiveShadow = true;
-        group.add(podium);
-
-        // Warm lit storefront band on ground level
-        if (rng() < 0.72) {
-          const sfGeo = trackGeo(new THREE.BoxGeometry(bw + 0.75, 1.9, bd + 0.75));
-          const sf = new THREE.Mesh(sfGeo, storefrontMat);
-          sf.position.set(slot.x, 1.65, slot.z);
-          group.add(sf);
-        }
-
-        // Main tower shaft
-        const shaftH = h - podiumH;
-        const shaftGeo = trackGeo(new THREE.BoxGeometry(bw, shaftH, bd));
-        scaleBoxUVs(shaftGeo, bw, shaftH, bd, isDowntown ? 18 : 14);
-        const shaft = new THREE.Mesh(shaftGeo, facadeMat);
-        shaft.position.set(slot.x, 0.24 + podiumH + shaftH * 0.5, slot.z);
-        shaft.castShadow = true;
-        shaft.receiveShadow = true;
-        group.add(shaft);
-
-        // Cornice roof lip
-        const roofGeo = trackGeo(new THREE.BoxGeometry(bw + 0.7, 0.9, bd + 0.7));
-        const roof = new THREE.Mesh(roofGeo, roofMat);
-        roof.position.set(slot.x, 0.24 + h + 0.45, slot.z);
-        group.add(roof);
-
-        let topY = 0.24 + h + 0.9;
-
-        // Stepped upper crown for taller skyscrapers
-        if (isDowntown && h > 48) {
-          const tierW = bw * randRange(rng, 0.62, 0.78);
-          const tierD = bd * randRange(rng, 0.62, 0.78);
-          const tierH = randRange(rng, 9, 20);
-          const tierGeo = trackGeo(new THREE.BoxGeometry(tierW, tierH, tierD));
-          scaleBoxUVs(tierGeo, tierW, tierH, tierD, 16);
-          const tier = new THREE.Mesh(tierGeo, facadeMat);
-          tier.position.set(slot.x, topY + tierH * 0.5, slot.z);
-          tier.castShadow = true;
-          group.add(tier);
-
-          // Glowing crown accent band
-          const bandGeo = trackGeo(new THREE.BoxGeometry(tierW + 0.5, 0.65, tierD + 0.5));
-          const band = new THREE.Mesh(bandGeo, crownGlowMat);
-          band.position.set(slot.x, topY + tierH - 0.5, slot.z);
-          group.add(band);
-
-          topY += tierH;
-
-          // Spire & blinking aviation beacon on flagship towers
-          if (h > 64 || rng() < 0.45) {
-            const antenna = new THREE.Mesh(antennaGeo, metalTrimMat);
-            antenna.position.set(slot.x, topY + 5, slot.z);
-            group.add(antenna);
-
-            const beacon = new THREE.Mesh(beaconGeo, beaconMat);
-            beacon.position.set(slot.x, topY + 10.2, slot.z);
-            group.add(beacon);
-            beaconMeshes.push(beacon);
-          }
-        } else if (rng() < 0.65) {
-          // Rooftop mechanical penthouse / skylight box
-          const mhW = bw * randRange(rng, 0.26, 0.44);
-          const mhD = bd * randRange(rng, 0.26, 0.44);
-          const mhH = randRange(rng, 1.8, 3.4);
-          const mhGeo = trackGeo(new THREE.BoxGeometry(mhW, mhH, mhD));
-          const mh = new THREE.Mesh(mhGeo, metalTrimMat);
-          mh.position.set(
-            slot.x + randRange(rng, -bw * 0.14, bw * 0.14),
-            topY + mhH * 0.5,
-            slot.z + randRange(rng, -bd * 0.14, bd * 0.14)
-          );
-          group.add(mh);
-        }
-
-        // Occasional sleek architectural billboard facing main street
-        if (rng() < 0.28 && bw > 10) {
-          const bMat = pick(rng, billboardMats);
-          const bGeo = trackGeo(new THREE.BoxGeometry(Math.min(bw * 0.72, 11), 4.6, 0.35));
-          const bb = new THREE.Mesh(bGeo, bMat);
-          const side = randInt(rng, 0, 3);
-          const bY = Math.min(11, podiumH + 4.8);
-          if (side === 0) {
-            bb.position.set(slot.x, bY, slot.z + bd * 0.5 + 0.35);
-          } else if (side === 1) {
-            bb.position.set(slot.x, bY, slot.z - bd * 0.5 - 0.35);
-            bb.rotation.y = Math.PI;
-          } else if (side === 2) {
-            bb.position.set(slot.x + bw * 0.5 + 0.35, bY, slot.z);
-            bb.rotation.y = Math.PI / 2;
-          } else {
-            bb.position.set(slot.x - bw * 0.5 - 0.35, bY, slot.z);
-            bb.rotation.y = -Math.PI / 2;
-          }
-          group.add(bb);
-        }
-
-        // Register building collider (expanded slightly for car clearance)
-        colliders.push({
-          minX: slot.x - bw * 0.5 - 0.4,
-          maxX: slot.x + bw * 0.5 + 0.4,
-          minZ: slot.z - bd * 0.5 - 0.4,
-          maxZ: slot.z + bd * 0.5 + 0.4,
-          kind: 'building',
-        });
-      }
-
-      // Add a couple of subtle street trees on sidewalk corners
-      for (const sx of [-1, 1]) {
-        for (const sz of [-1, 1]) {
-          if (rng() > 0.45) continue;
-          const tx = cx + sx * (blockSize * 0.5 - 2.3);
-          const tz = cz + sz * (blockSize * 0.5 - 2.3);
-          const s = randRange(rng, 0.65, 0.92);
-          _euler.set(0, rng() * Math.PI * 2, 0);
-          _quat.setFromEuler(_euler);
-          _pos.set(tx, 0.24, tz);
-          _scale.set(s, s, s);
-          _mat.compose(_pos, _quat, _scale);
-          treeTrunks.push(_mat.clone());
-
-          _pos.set(tx, 0.24 + 3.0 * s, tz);
-          _mat.compose(_pos, _quat, _scale);
-          treeCrownsA.push(_mat.clone());
-
-          _pos.set(tx, 0.24 + 4.1 * s, tz);
-          _scale.set(s * 0.68, s * 0.68, s * 0.68);
-          _mat.compose(_pos, _quat, _scale);
-          treeCrownsB.push(_mat.clone());
-
-          treeColors.push(
-            new THREE.Color().setHSL(randRange(rng, 0.25, 0.36), 0.38, randRange(rng, 0.24, 0.34))
-          );
-        }
-      }
     }
   }
 
-  // Composite instanced trees (trunk + 2 layered canopy tiers)
-  if (treeTrunks.length > 0) {
-    const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.3, 3.2, 7));
-    trunkGeo.translate(0, 1.6, 0);
-    const trunkMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0x4b382c, roughness: 0.95, metalness: 0.0 })
-    );
-    const crownAGeo = trackGeo(new THREE.DodecahedronGeometry(2.05, 1));
-    const crownBGeo = trackGeo(new THREE.DodecahedronGeometry(1.55, 1));
-    const crownMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88, metalness: 0.0 })
-    );
+  const furniture = buildRoadFurniture(roadSigns, trafficLights);
+  group.add(furniture.group);
 
-    const instTrunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeTrunks.length);
-    const instA = new THREE.InstancedMesh(crownAGeo, crownMat, treeCrownsA.length);
-    const instB = new THREE.InstancedMesh(crownBGeo, crownMat, treeCrownsB.length);
-    instTrunks.castShadow = true;
-    instA.castShadow = true;
-    instB.castShadow = true;
-    instA.receiveShadow = true;
+  // --- 4. HERO SOUTH CABLE-STAYED BAY BRIDGE ---
+  const bridgeGroup = new THREE.Group();
+  const sBridge = island.southBridgeSamples;
+  const beaconMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xff3b30 }));
 
-    for (let i = 0; i < treeTrunks.length; i++) {
-      instTrunks.setMatrixAt(i, treeTrunks[i]);
-      instA.setMatrixAt(i, treeCrownsA[i]);
-      instB.setMatrixAt(i, treeCrownsB[i]);
-      instA.setColorAt(i, treeColors[i]);
-      instB.setColorAt(i, treeColors[i].clone().offsetHSL(0, 0, 0.05));
+  if (sBridge.length > 4) {
+    const bw = sBridge[0].width;
+    const deckRoad: RoadDefinition = {
+      id: 'sb_deck',
+      kind: 'bridge',
+      width: bw + 2.4,
+      closed: false,
+      samples: sBridge.map((sp) => ({ ...sp })),
+      totalLength: 280,
+    };
+    const girderGeo = trackGeo(createRoadRibbonGeo(deckRoad, bw * 0.5 + 1.2, -0.35, 2.2));
+    bridgeGroup.add(new THREE.Mesh(girderGeo, bridgeSteelMat));
+
+    const pL = trackGeo(createEdgeBarrierGeo(sBridge, -1, bw * 0.5 + 0.2, 1.25, -0.1, 0.55));
+    const pR = trackGeo(createEdgeBarrierGeo(sBridge, 1, bw * 0.5 + 0.2, 1.25, -0.1, 0.55));
+    bridgeGroup.add(new THREE.Mesh(pL, concreteMat), new THREE.Mesh(pR, concreteMat));
+
+    const pylonIndices = [
+      Math.floor(sBridge.length * 0.27),
+      Math.floor(sBridge.length * 0.73),
+    ];
+    for (const pIdx of pylonIndices) {
+      const sp = sBridge[pIdx];
+      const halfSpan = bw * 0.5 + 1.35;
+      const pylonTopY = sp.y + 44;
+      const pylonBotY = -12;
+      const pylonH = pylonTopY - pylonBotY;
+
+      const legGeo = trackGeo(new THREE.BoxGeometry(2.3, pylonH, 2.6));
+      const legL = new THREE.Mesh(legGeo, concreteMat);
+      legL.position.set(sp.x - sp.rx * halfSpan, pylonBotY + pylonH * 0.5, sp.z - sp.rz * halfSpan);
+      legL.castShadow = true;
+      const legR = new THREE.Mesh(legGeo, concreteMat);
+      legR.position.set(sp.x + sp.rx * halfSpan, pylonBotY + pylonH * 0.5, sp.z + sp.rz * halfSpan);
+      legR.castShadow = true;
+      bridgeGroup.add(legL, legR);
+
+      const pierGeo = trackGeo(new THREE.BoxGeometry(7.2, 15, halfSpan * 2 + 5.2));
+      const pier = new THREE.Mesh(pierGeo, concreteMat);
+      pier.position.set(sp.x, -4.5, sp.z);
+      bridgeGroup.add(pier);
+
+      const beamGeo = trackGeo(new THREE.BoxGeometry(2.0, 2.2, halfSpan * 2 + 1.0));
+      const beamLow = new THREE.Mesh(beamGeo, bridgeSteelMat);
+      beamLow.position.set(sp.x, sp.y - 1.8, sp.z);
+      const beamMid = new THREE.Mesh(beamGeo, bridgeSteelMat);
+      beamMid.position.set(sp.x, sp.y + 19.5, sp.z);
+      const beamTop = new THREE.Mesh(beamGeo, bridgeSteelMat);
+      beamTop.position.set(sp.x, pylonTopY - 2.2, sp.z);
+      bridgeGroup.add(beamLow, beamMid, beamTop);
+
+      const bGeo = trackGeo(new THREE.SphereGeometry(0.55, 8, 8));
+      for (const side of [-1, 1]) {
+        const bx = sp.x + sp.rx * side * halfSpan;
+        const bz = sp.z + sp.rz * side * halfSpan;
+        const beacon = new THREE.Mesh(bGeo, beaconMat);
+        beacon.position.set(bx, pylonTopY + 0.6, bz);
+        bridgeGroup.add(beacon);
+      }
+
+      for (let k = 1; k <= 5; k++) {
+        const anchorOffset = k * 3;
+        for (const dirSign of [-1, 1]) {
+          const targetIdx = pIdx + dirSign * anchorOffset;
+          if (targetIdx < 1 || targetIdx >= sBridge.length - 1) continue;
+          const tsp = sBridge[targetIdx];
+          for (const side of [-1, 1]) {
+            const topAnchor = new THREE.Vector3(
+              sp.x + sp.rx * side * halfSpan,
+              sp.y + 24 + k * 3.4,
+              sp.z + sp.rz * side * halfSpan
+            );
+            const deckAnchor = new THREE.Vector3(
+              tsp.x + tsp.rx * side * (bw * 0.5 + 0.6),
+              tsp.y + 1.0,
+              tsp.z + tsp.rz * side * (bw * 0.5 + 0.6)
+            );
+            addCableStrut(bridgeGroup, topAnchor, deckAnchor, 0.14, cableMat, trackGeo);
+          }
+        }
+      }
     }
-    instTrunks.instanceMatrix.needsUpdate = true;
-    instA.instanceMatrix.needsUpdate = true;
-    instB.instanceMatrix.needsUpdate = true;
-    if (instA.instanceColor) instA.instanceColor.needsUpdate = true;
-    if (instB.instanceColor) instB.instanceColor.needsUpdate = true;
-    instTrunks.computeBoundingSphere();
-    instA.computeBoundingSphere();
-    instB.computeBoundingSphere();
-    group.add(instTrunks, instA, instB);
+
+    for (let i = 2; i < sBridge.length - 1; i += 6) {
+      const sp = sBridge[i];
+      for (const side of [-1, 1]) {
+        const off = bw * 0.5 + 0.9;
+        const lx = sp.x + sp.rx * side * off;
+        const lz = sp.z + sp.rz * side * off;
+        const yaw = Math.atan2(-sp.rx * side, -sp.rz * side);
+        lampBasePositions.push({ x: lx, y: sp.y + 0.1, z: lz, yaw });
+        lampBulbPositions.push(new THREE.Vector3(lx - sp.rx * side * 2.0, sp.y + 7.0, lz - sp.rz * side * 2.0));
+        lampPoolPositions.push(new THREE.Vector3(lx - sp.rx * side * 2.0, sp.y + 0.08, lz - sp.rz * side * 2.0));
+      }
+    }
+  }
+  group.add(bridgeGroup);
+
+  // --- 5. NORTH MULTI-ARCH COASTAL VIADUCT ---
+  const viaductGroup = new THREE.Group();
+  const nViaduct = island.northViaductSamples;
+  if (nViaduct.length > 4) {
+    const vw = nViaduct[0].width;
+    const vDeckRoad: RoadDefinition = {
+      id: 'nv_deck',
+      kind: 'viaduct',
+      width: vw + 1.8,
+      closed: false,
+      samples: nViaduct.map((sp) => ({ ...sp })),
+      totalLength: 280,
+    };
+    const vGirderGeo = trackGeo(createRoadRibbonGeo(vDeckRoad, vw * 0.5 + 0.9, -0.35, 1.8));
+    viaductGroup.add(new THREE.Mesh(vGirderGeo, concreteMat));
+
+    const pL = trackGeo(createEdgeBarrierGeo(nViaduct, -1, vw * 0.5 + 0.2, 1.15, -0.1, 0.5));
+    const pR = trackGeo(createEdgeBarrierGeo(nViaduct, 1, vw * 0.5 + 0.2, 1.15, -0.1, 0.5));
+    viaductGroup.add(new THREE.Mesh(pL, concreteMat), new THREE.Mesh(pR, concreteMat));
+
+    for (let i = 4; i < nViaduct.length - 4; i += 7) {
+      const sp = nViaduct[i];
+      const h = sp.y + 11.5;
+      const pGeo = trackGeo(new THREE.BoxGeometry(3.2, h, vw + 1.8));
+      const pier = new THREE.Mesh(pGeo, concreteMat);
+      pier.position.set(sp.x, sp.y - 0.8 - h * 0.5, sp.z);
+      viaductGroup.add(pier);
+    }
+
+    for (let i = 3; i < nViaduct.length - 2; i += 7) {
+      const sp = nViaduct[i];
+      const side = (i % 2 === 0 ? 1 : -1) as 1 | -1;
+      const off = vw * 0.5 + 0.9;
+      const lx = sp.x + sp.rx * side * off;
+      const lz = sp.z + sp.rz * side * off;
+      const yaw = Math.atan2(-sp.rx * side, -sp.rz * side);
+      lampBasePositions.push({ x: lx, y: sp.y + 0.1, z: lz, yaw });
+      lampBulbPositions.push(new THREE.Vector3(lx - sp.rx * side * 2.0, sp.y + 7.0, lz - sp.rz * side * 2.0));
+      lampPoolPositions.push(new THREE.Vector3(lx - sp.rx * side * 2.0, sp.y + 0.08, lz - sp.rz * side * 2.0));
+    }
+  }
+  group.add(viaductGroup);
+
+  // --- 6. Instanced Markings ---
+  const unitBoxGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
+  if (dashMatrices.length > 0) {
+    const instD = new THREE.InstancedMesh(unitBoxGeo, laneDashMat, dashMatrices.length);
+    for (let i = 0; i < dashMatrices.length; i++) instD.setMatrixAt(i, dashMatrices[i]);
+    instD.instanceMatrix.needsUpdate = true;
+    instD.computeBoundingSphere();
+    group.add(instD);
+  }
+  if (edgeMatrices.length > 0) {
+    const instE = new THREE.InstancedMesh(unitBoxGeo, laneDashMat, edgeMatrices.length);
+    for (let i = 0; i < edgeMatrices.length; i++) instE.setMatrixAt(i, edgeMatrices[i]);
+    instE.instanceMatrix.needsUpdate = true;
+    instE.computeBoundingSphere();
+    group.add(instE);
+  }
+  if (zebraMatrices.length > 0) {
+    const instZ = new THREE.InstancedMesh(unitBoxGeo, crosswalkMat, zebraMatrices.length);
+    for (let i = 0; i < zebraMatrices.length; i++) instZ.setMatrixAt(i, zebraMatrices[i]);
+    instZ.instanceMatrix.needsUpdate = true;
+    instZ.computeBoundingSphere();
+    group.add(instZ);
   }
 
-  // Streetlamp poles (composite vertical pole + curved arm) via InstancedMesh
+  // --- 7. Warm Volumetric Streetlamps (UNCHANGED lighting aesthetic!) ---
   const poleGeo = trackGeo(new THREE.CylinderGeometry(0.09, 0.14, 6.8, 7));
   poleGeo.translate(0, 3.4, 0);
   const armGeo = trackGeo(new THREE.BoxGeometry(0.14, 0.14, 2.15));
@@ -927,15 +947,10 @@ export function generateCity(
   const poleMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0x20242c, roughness: 0.42, metalness: 0.85 })
   );
-
   const bulbGeo = trackGeo(new THREE.BoxGeometry(0.62, 0.18, 0.34));
-  const bulbMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      color: 0xffd599,
-    })
-  );
+  const bulbMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xffd599 }));
 
-  const lampConeGeo = trackGeo(new THREE.ConeGeometry(3.15, 6.82, 24, 1, true));
+  const lampConeGeo = trackGeo(new THREE.ConeGeometry(3.15, 6.82, 20, 1, true));
   lampConeGeo.translate(0, -3.41, 0);
   const lampConeMat = trackMat(
     createVolumetricConeMaterial({
@@ -961,34 +976,38 @@ export function generateCity(
     })
   );
 
-  if (lampTransforms.length > 0) {
-    const instPoles = new THREE.InstancedMesh(poleGeo, poleMat, lampTransforms.length);
-    const instArms = new THREE.InstancedMesh(armGeo, poleMat, lampTransforms.length);
-    const instBulbs = new THREE.InstancedMesh(bulbGeo, bulbMat, lampBulbPos.length);
-    const instCones = new THREE.InstancedMesh(lampConeGeo, lampConeMat, lampBulbPos.length);
-    const instPools = new THREE.InstancedMesh(lampPoolGeo, lampPoolMat, lampPoolPos.length);
+  if (lampBasePositions.length > 0) {
+    const instPoles = new THREE.InstancedMesh(poleGeo, poleMat, lampBasePositions.length);
+    const instArms = new THREE.InstancedMesh(armGeo, poleMat, lampBasePositions.length);
+    const instBulbs = new THREE.InstancedMesh(bulbGeo, bulbMat, lampBulbPositions.length);
+    const instCones = new THREE.InstancedMesh(lampConeGeo, lampConeMat, lampBulbPositions.length);
+    const instPools = new THREE.InstancedMesh(lampPoolGeo, lampPoolMat, lampPoolPositions.length);
 
-    for (let i = 0; i < lampTransforms.length; i++) {
-      instPoles.setMatrixAt(i, lampTransforms[i]);
-      instArms.setMatrixAt(i, lampTransforms[i]);
+    const _e = new THREE.Euler();
+    for (let i = 0; i < lampBasePositions.length; i++) {
+      const lb = lampBasePositions[i];
+      _e.set(0, lb.yaw, 0);
+      _q.setFromEuler(_e);
+      _p.set(lb.x, lb.y, lb.z);
+      _s.set(1, 1, 1);
+      _m.compose(_p, _q, _s);
+      instPoles.setMatrixAt(i, _m);
+      instArms.setMatrixAt(i, _m);
 
-      _euler.set(0, 0, 0);
-      _quat.setFromEuler(_euler);
-      _scale.set(1, 1, 1);
-      _mat.compose(lampBulbPos[i], _quat, _scale);
-      instBulbs.setMatrixAt(i, _mat);
+      _e.set(0, 0, 0);
+      _q.setFromEuler(_e);
+      _m.compose(lampBulbPositions[i], _q, _s);
+      instBulbs.setMatrixAt(i, _m);
 
-      // Anchor cone apex directly at underside of luminaire bulb (y = 6.86) so nothing floats
-      _pos.set(lampBulbPos[i].x, lampBulbPos[i].y - 0.09, lampBulbPos[i].z);
-      _mat.compose(_pos, _quat, _scale);
-      instCones.setMatrixAt(i, _mat);
+      _p.set(lampBulbPositions[i].x, lampBulbPositions[i].y - 0.09, lampBulbPositions[i].z);
+      _m.compose(_p, _q, _s);
+      instCones.setMatrixAt(i, _m);
 
-      _euler.set(-Math.PI / 2, 0, 0);
-      _quat.setFromEuler(_euler);
-      _mat.compose(lampPoolPos[i], _quat, _scale);
-      instPools.setMatrixAt(i, _mat);
+      _e.set(-Math.PI / 2, 0, 0);
+      _q.setFromEuler(_e);
+      _m.compose(lampPoolPositions[i], _q, _s);
+      instPools.setMatrixAt(i, _m);
     }
-
     instPoles.instanceMatrix.needsUpdate = true;
     instArms.instanceMatrix.needsUpdate = true;
     instBulbs.instanceMatrix.needsUpdate = true;
@@ -999,249 +1018,132 @@ export function generateCity(
     instBulbs.computeBoundingSphere();
     instCones.computeBoundingSphere();
     instPools.computeBoundingSphere();
-
     group.add(instPoles, instArms, instBulbs, instCones, instPools);
   }
 
-  // Traffic lights at inner intersections
-  const tlPoleGeo = trackGeo(new THREE.CylinderGeometry(0.11, 0.14, 5.6, 8));
-  tlPoleGeo.translate(0, 2.8, 0);
-  const tlBoxGeo = trackGeo(new THREE.BoxGeometry(0.55, 1.5, 0.42));
-  const tlDotGeo = trackGeo(new THREE.CircleGeometry(0.16, 10));
+  // --- 8. Nature & Expanded Architecture ---
+  const nature = buildIslandNature(island, atlas, initialMood);
+  group.add(nature.group);
+  colliders.push(...nature.colliders);
 
-  for (let rx = 2; rx <= roadCenters.length - 3; rx += 2) {
-    for (let rz = 2; rz <= roadCenters.length - 3; rz += 2) {
-      const ix = roadCenters[rx];
-      const iz = roadCenters[rz];
-      const rwx = roadWidths[rx] * 0.5 + 1.0;
-      const rwz = roadWidths[rz] * 0.5 + 1.0;
+  const arch = buildIslandArchitecture(island, atlas, initialMood);
+  group.add(arch.group);
+  colliders.push(...arch.colliders);
 
-      const redMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xff3b30 }));
-      const yelMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x3a2c10 }));
-      const grnMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x103a24 }));
+  // --- 9. Curved 3D Spline Traffic Lanes ---
+  const trafficLanes: TrafficLane[] = [];
+  const hw = island.mainHighway;
+  trafficLanes.push({
+    samples: hw.samples.map((sp) => ({ x: sp.x, y: sp.y, z: sp.z, tx: sp.tx, ty: sp.ty, tz: sp.tz })),
+    closed: true,
+    laneOffset: 3.8,
+    dir: 1,
+    speedRange: [19, 29],
+    vehicleCount: 15,
+  });
+  trafficLanes.push({
+    samples: hw.samples.map((sp) => ({ x: sp.x, y: sp.y, z: sp.z, tx: sp.tx, ty: sp.ty, tz: sp.tz })),
+    closed: true,
+    laneOffset: 3.8,
+    dir: -1,
+    speedRange: [18, 28],
+    vehicleCount: 15,
+  });
 
-      const tlGroup = new THREE.Group();
-      tlGroup.position.set(ix + rwx, 0.24, iz + rwz);
+  const rb = island.roundaboutRoad;
+  trafficLanes.push({
+    samples: rb.samples.map((sp) => ({ x: sp.x, y: sp.y, z: sp.z, tx: sp.tx, ty: sp.ty, tz: sp.tz })),
+    closed: true,
+    laneOffset: 0,
+    dir: -1,
+    speedRange: [9, 13],
+    vehicleCount: 2,
+  });
 
-      const pole = new THREE.Mesh(tlPoleGeo, poleMat);
-      const housing = new THREE.Mesh(tlBoxGeo, poleMat);
-      housing.position.set(0, 5.4, 0);
-
-      const rDot = new THREE.Mesh(tlDotGeo, redMat);
-      rDot.position.set(0, 5.82, 0.22);
-      const yDot = new THREE.Mesh(tlDotGeo, yelMat);
-      yDot.position.set(0, 5.4, 0.22);
-      const gDot = new THREE.Mesh(tlDotGeo, grnMat);
-      gDot.position.set(0, 4.98, 0.22);
-
-      // Also show on back side for drivers coming opposite direction
-      const rDotB = rDot.clone();
-      rDotB.position.z = -0.22;
-      rDotB.rotation.y = Math.PI;
-      const yDotB = yDot.clone();
-      yDotB.position.z = -0.22;
-      yDotB.rotation.y = Math.PI;
-      const gDotB = gDot.clone();
-      gDotB.position.z = -0.22;
-      gDotB.rotation.y = Math.PI;
-
-      tlGroup.add(pole, housing, rDot, yDot, gDot, rDotB, yDotB, gDotB);
-      group.add(tlGroup);
-
-      trafficLightGroups.push({
-        red: redMat,
-        yellow: yelMat,
-        green: grnMat,
-        phase: ((rx + rz) * 2.7) % 10,
-      });
-    }
+  const southXSt = island.roads.find((r) => r.id === 'south_cross_st');
+  if (southXSt) {
+    trafficLanes.push({
+      samples: southXSt.samples.map((sp) => ({ x: sp.x, y: sp.y, z: sp.z, tx: sp.tx, ty: sp.ty, tz: sp.tz })),
+      closed: false,
+      laneOffset: 2.7,
+      dir: 1,
+      speedRange: [10, 14],
+      vehicleCount: 2,
+    });
+  }
+  const northXSt = island.roads.find((r) => r.id === 'north_cross_st');
+  if (northXSt) {
+    trafficLanes.push({
+      samples: northXSt.samples.map((sp) => ({ x: sp.x, y: sp.y, z: sp.z, tx: sp.tx, ty: sp.ty, tz: sp.tz })),
+      closed: false,
+      laneOffset: 2.7,
+      dir: -1,
+      speedRange: [10, 14],
+      vehicleCount: 2,
+    });
   }
 
-  // Seamless Tier 1 Outer Transition Belt: real textured mid-rise blocks & sidewalks right outside the edge street
-  const outerBlockDepth = 42;
-  const buildOuterBlock = (cx: number, cz: number, bw: number, bd: number) => {
-    const swGeo = trackGeo(new THREE.BoxGeometry(bw, 0.22, bd));
-    const swMesh = new THREE.Mesh(swGeo, sidewalkMat);
-    swMesh.position.set(cx, 0.1, cz);
-    group.add(swMesh);
-
-    const sub = rng() < 0.45 ? 1 : 2;
-    for (let s = 0; s < sub; s++) {
-      const fMat = pick(rng, facadeMaterials);
-      const sx = sub === 1 ? cx : cx + (s === 0 ? -bw * 0.22 : bw * 0.22);
-      const swW = sub === 1 ? bw * randRange(rng, 0.68, 0.84) : bw * randRange(rng, 0.34, 0.42);
-      const swD = bd * randRange(rng, 0.62, 0.82);
-      const h = randRange(rng, 14, 48);
-      const bGeo = trackGeo(new THREE.BoxGeometry(swW, h, swD));
-      scaleBoxUVs(bGeo, swW, h, swD, 16);
-      const bMesh = new THREE.Mesh(bGeo, fMat);
-      bMesh.position.set(sx, 0.22 + h * 0.5, cz);
-      group.add(bMesh);
-
-      const capGeo = trackGeo(new THREE.BoxGeometry(swW + 0.5, 0.7, swD + 0.5));
-      const cap = new THREE.Mesh(capGeo, roofMat);
-      cap.position.set(sx, 0.22 + h + 0.35, cz);
-      group.add(cap);
-    }
+  // --- 10. MiniMap Data ---
+  const miniMap: MiniMapData = {
+    halfX: 1080,
+    halfZ: 480,
+    islands: island.coastlines,
+    cityZones: island.cityZones,
+    mountainPeak: { x: MOUNTAIN_PEAK.x, z: MOUNTAIN_PEAK.z, label: MOUNTAIN_PEAK.label },
+    lighthouse: { x: LIGHTHOUSE_POS.x, z: LIGHTHOUSE_POS.z },
+    roads: island.roads.map((r) => ({
+      points: r.samples
+        .filter((_, idx) => idx % 2 === 0 || idx === r.samples.length - 1)
+        .map((sp) => ({ x: sp.x, z: sp.z })),
+      width: r.width,
+      kind: r.kind,
+      closed: r.closed,
+    })),
   };
 
-  const outerRingOffset = halfTotal + outerBlockDepth * 0.5 + 1.5;
-  for (let i = 0; i < gridN; i++) {
-    const bc = blockCenters[i];
-    buildOuterBlock(bc, -outerRingOffset, blockSize, outerBlockDepth);
-    buildOuterBlock(bc, outerRingOffset, blockSize, outerBlockDepth);
-    buildOuterBlock(-outerRingOffset, bc, outerBlockDepth, blockSize);
-    buildOuterBlock(outerRingOffset, bc, outerBlockDepth, blockSize);
-  }
-  // Fill the 4 outer corners with landscaped park groves + corner towers
-  for (const sx of [-1, 1]) {
-    for (const sz of [-1, 1]) {
-      buildOuterBlock(
-        sx * outerRingOffset,
-        sz * outerRingOffset,
-        outerBlockDepth,
-        outerBlockDepth
-      );
-    }
-  }
-
-  // Tier 2 Distant lit skyline ring fading gradually into horizon fog
-  const outerGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
-  const outerMat = trackMat(facadeMaterials[0].clone());
-  const outerCount = 110;
-  const outerInst = new THREE.InstancedMesh(outerGeo, outerMat, outerCount);
-  const outerColor = new THREE.Color();
-  for (let i = 0; i < outerCount; i++) {
-    const angle = (i / outerCount) * Math.PI * 2 + randRange(rng, -0.025, 0.025);
-    const radius = halfTotal + randRange(rng, 76, 260);
-    const w = randRange(rng, 22, 48);
-    const d = randRange(rng, 22, 48);
-    const h = randRange(rng, 22, 108);
-    _euler.set(0, randRange(rng, -0.35, 0.35), 0);
-    _quat.setFromEuler(_euler);
-    _pos.set(Math.cos(angle) * radius, h * 0.5 - 0.5, Math.sin(angle) * radius);
-    _scale.set(w, h, d);
-    _mat.compose(_pos, _quat, _scale);
-    outerInst.setMatrixAt(i, _mat);
-    outerColor.setHSL(0.6, 0.14, randRange(rng, 0.55, 0.92));
-    outerInst.setColorAt(i, outerColor);
-  }
-  outerInst.instanceMatrix.needsUpdate = true;
-  if (outerInst.instanceColor) outerInst.instanceColor.needsUpdate = true;
-  outerInst.computeBoundingSphere();
-  group.add(outerInst);
-
-  // Subtle perimeter barrier bollards visually marking the drivable boundary
-  const boundHalf = halfTotal - 2;
-  const bollardGeo = trackGeo(new THREE.CylinderGeometry(0.14, 0.17, 1.05, 8));
-  bollardGeo.translate(0, 0.525, 0);
-  const bollardCapGeo = trackGeo(new THREE.CylinderGeometry(0.145, 0.145, 0.16, 8));
-  bollardCapGeo.translate(0, 0.94, 0);
-  const bollardMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x262c36, roughness: 0.5, metalness: 0.7 })
-  );
-  const bollardCapMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xf59e0b }));
-  const bMatrices: THREE.Matrix4[] = [];
-  for (let i = 0; i < roadCenters.length; i++) {
-    const rc = roadCenters[i];
-    const rw = roadWidths[i];
-    for (let k = -rw * 0.42; k <= rw * 0.42; k += 2.6) {
-      for (const s of [-1, 1]) {
-        _euler.set(0, 0, 0);
-        _quat.setFromEuler(_euler);
-        _scale.set(1, 1, 1);
-        _pos.set(rc + k, 0, s * (halfTotal + 0.5));
-        _mat.compose(_pos, _quat, _scale);
-        bMatrices.push(_mat.clone());
-
-        _pos.set(s * (halfTotal + 0.5), 0, rc + k);
-        _mat.compose(_pos, _quat, _scale);
-        bMatrices.push(_mat.clone());
-      }
-    }
-  }
-  if (bMatrices.length > 0) {
-    const instBol = new THREE.InstancedMesh(bollardGeo, bollardMat, bMatrices.length);
-    const instCap = new THREE.InstancedMesh(bollardCapGeo, bollardCapMat, bMatrices.length);
-    for (let i = 0; i < bMatrices.length; i++) {
-      instBol.setMatrixAt(i, bMatrices[i]);
-      instCap.setMatrixAt(i, bMatrices[i]);
-    }
-    instBol.instanceMatrix.needsUpdate = true;
-    instCap.instanceMatrix.needsUpdate = true;
-    instBol.computeBoundingSphere();
-    instCap.computeBoundingSphere();
-    group.add(instBol, instCap);
-  }
+  miniMap.roads.push({
+    points: sBridge.map((sp) => ({ x: sp.x, z: sp.z })),
+    width: sBridge[0]?.width ?? 15,
+    kind: 'bridge',
+  });
+  miniMap.roads.push({
+    points: nViaduct.map((sp) => ({ x: sp.x, z: sp.z })),
+    width: nViaduct[0]?.width ?? 15,
+    kind: 'viaduct',
+  });
 
   const updateLighting = (mood: LightingMood) => {
     roadMat.roughness = mood.roadRoughness;
-    extRoadMat.roughness = mood.roadRoughness + 0.12;
-    for (const fm of facadeMaterials) {
-      fm.emissiveIntensity = mood.windowGlow;
-    }
-    outerMat.emissiveIntensity = mood.windowGlow * 0.65;
-    storefrontMat.emissiveIntensity = mood.windowGlow * 0.45;
-    crownGlowMat.opacity = Math.min(0.65, 0.1 + mood.windowGlow * 0.36);
-    for (const bm of billboardMats) {
-      bm.emissiveIntensity = 0.24 + mood.windowGlow * 0.32;
-    }
     lampConeMat.uniforms.uOpacity.value = mood.lampConeOpacity * 2.2;
     lampConeMat.visible = mood.lampConeOpacity > 0.01;
     lampPoolMat.opacity = Math.min(0.28, mood.streetLampIntensity * 0.24);
     lampPoolMat.visible = mood.streetLampIntensity > 0.05;
     bulbMat.color.setHex(mood.streetLampIntensity > 0.35 ? 0xf5c98a : 0x9aa4b2);
+    nature.updateLighting(mood);
+    arch.updateLighting(mood);
   };
 
   const updateAnimation = (elapsed: number) => {
-    // Aviation beacons slow blink
-    const beaconOn = Math.sin(elapsed * 3.1) > 0.2;
-    beaconMat.color.setHex(beaconOn ? 0xff3b30 : 0x451212);
-
-    // Fountain pulsing water rings
-    for (let i = 0; i < fountainWaterRings.length; i++) {
-      const r = fountainWaterRings[i];
-      const p = (elapsed * 0.65 + i * 0.5) % 1;
-      const sc = 0.4 + p * 1.45;
-      r.scale.set(sc, sc, 1);
-      const mat = r.material as THREE.MeshBasicMaterial;
-      mat.opacity = (1 - p) * 0.55;
-    }
-
-    // Traffic light cycle
-    for (const tl of trafficLightGroups) {
-      const t = (elapsed + tl.phase) % 10;
-      if (t < 4.5) {
-        tl.green.color.setHex(0x34d399);
-        tl.yellow.color.setHex(0x2a2210);
-        tl.red.color.setHex(0x2d1414);
-      } else if (t < 5.5) {
-        tl.green.color.setHex(0x123022);
-        tl.yellow.color.setHex(0xfbbf24);
-        tl.red.color.setHex(0x2d1414);
-      } else {
-        tl.green.color.setHex(0x123022);
-        tl.yellow.color.setHex(0x2a2210);
-        tl.red.color.setHex(0xff3b30);
-      }
-    }
+    const on = Math.sin(elapsed * 3.1) > 0.2;
+    beaconMat.color.setHex(on ? 0xff3b30 : 0x451212);
+    furniture.updateAnimation(elapsed);
+    nature.updateAnimation(elapsed);
+    arch.updateAnimation(elapsed);
   };
 
   return {
     group,
-    seed,
-    boundHalf,
+    island,
     colliders,
-    miniMap: {
-      halfSize: halfTotal,
-      blocks: miniMapBlocks,
-      roads: miniMapRoads,
-    },
+    miniMap,
     trafficLanes,
-    spawnPoint: { x: spawnX, z: spawnZ, heading: 0 },
+    spawnPoint: island.spawnPoint,
     updateLighting,
     updateAnimation,
     dispose: () => {
+      furniture.dispose();
+      nature.dispose();
+      arch.dispose();
       for (const d of disposables) d.dispose();
     },
   };

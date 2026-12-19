@@ -77,7 +77,7 @@ export const LIGHTING_MOODS: LightingMood[] = [
     rimColor: 0xd9885c,
     rimIntensity: 0.26,
     fogColor: 0x6b4145,
-    fogDensity: 0.0031,
+    fogDensity: 0.0019,
     envIntensity: 0.3,
     exposure: 0.92,
     windowGlow: 0.85,
@@ -113,7 +113,7 @@ export const LIGHTING_MOODS: LightingMood[] = [
     rimColor: 0xebc694,
     rimIntensity: 0.24,
     fogColor: 0xb09e88,
-    fogDensity: 0.0023,
+    fogDensity: 0.0016,
     envIntensity: 0.42,
     exposure: 0.92,
     windowGlow: 0.08,
@@ -149,7 +149,7 @@ export const LIGHTING_MOODS: LightingMood[] = [
     rimColor: 0x2c4a70,
     rimIntensity: 0.12,
     fogColor: 0x080f1d,
-    fogDensity: 0.0042,
+    fogDensity: 0.0022,
     envIntensity: 0.14,
     exposure: 0.92,
     windowGlow: 1.12,
@@ -185,7 +185,7 @@ export const LIGHTING_MOODS: LightingMood[] = [
     rimColor: 0xd9bda8,
     rimIntensity: 0.2,
     fogColor: 0x9ea8b2,
-    fogDensity: 0.0045,
+    fogDensity: 0.0030,
     envIntensity: 0.36,
     exposure: 0.9,
     windowGlow: 0.3,
@@ -201,41 +201,64 @@ export const LIGHTING_MOODS: LightingMood[] = [
   },
 ];
 
+export type RoadKind = 'highway' | 'city' | 'mountain' | 'bridge' | 'viaduct';
+
 export interface CityCollider {
   minX: number;
   maxX: number;
   minZ: number;
   maxZ: number;
-  kind: 'building' | 'fountain' | 'kiosk';
+  kind: 'building' | 'fountain' | 'kiosk' | 'rock' | 'pylon' | 'container';
+  /** Optional oriented box center & rotation (radians around Y) */
+  cx?: number;
+  cz?: number;
+  halfW?: number;
+  halfD?: number;
+  rotY?: number;
+  /** Optional circular collision radius (rocks, fountain, pylons) */
+  radius?: number;
+  /** Optional max height of collider so player can't clip inside */
+  baseY?: number;
 }
 
-export interface MiniMapBlock {
+export interface Point2D {
   x: number;
   z: number;
-  w: number;
-  d: number;
-  kind: 'downtown' | 'midrise' | 'park' | 'plaza';
 }
 
-export interface MiniMapRoad {
-  x: number;
-  z: number;
-  w: number;
-  d: number;
+export interface MiniMapRoadPath {
+  points: Point2D[];
+  width: number;
+  kind: RoadKind;
+  closed?: boolean;
 }
 
 export interface MiniMapData {
-  halfSize: number;
-  blocks: MiniMapBlock[];
-  roads: MiniMapRoad[];
+  halfX: number;
+  halfZ: number;
+  islands: Point2D[][];
+  cityZones: Point2D[][];
+  mountainPeak: { x: number; z: number; label: string };
+  lighthouse: { x: number; z: number };
+  roads: MiniMapRoadPath[];
+}
+
+export interface TrafficRouteSample {
+  x: number;
+  y: number;
+  z: number;
+  tx: number;
+  ty: number;
+  tz: number;
 }
 
 export interface TrafficLane {
-  axis: 'x' | 'z';
-  coord: number; // fixed z for axis='x', fixed x for axis='z'
+  samples: TrafficRouteSample[];
+  closed: boolean;
+  speedRange: [number, number];
+  laneOffset: number;
   dir: 1 | -1;
-  min: number;
-  max: number;
+  vehicleCount?: number;
 }
 
 export interface HudSnapshot {
@@ -244,6 +267,7 @@ export interface HudSnapshot {
   headingRad: number;
   carX: number;
   carZ: number;
+  elevation: number;
   boosting: boolean;
   drifting: boolean;
   headlightsOn: boolean;

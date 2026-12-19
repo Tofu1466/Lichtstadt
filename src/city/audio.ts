@@ -8,6 +8,7 @@ export class EngineAudio {
   private tireGain: GainNode | null = null;
   private muted = true;
   private initialized = false;
+  private lastHornTime = 0;
 
   public unlock() {
     if (this.initialized) {
@@ -97,6 +98,80 @@ export class EngineAudio {
 
   public isMuted(): boolean {
     return this.muted;
+  }
+
+  /**
+   * Play a synthesized dual-tone European car horn with distance attenuation.
+   */
+  public playHorn(
+    style: 'short' | 'double' | 'long' = 'short',
+    volume = 0.8,
+    pitchScale = 1.0
+  ) {
+    if (this.muted || !this.initialized || !this.ctx || !this.masterGain) return;
+    if (this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    // Prevent overlapping horn chaos
+    if (now - this.lastHornTime < 0.55) return;
+    this.lastHornTime = now;
+
+    const clampedVol = Math.max(0.05, Math.min(1, volume)) * 0.52;
+    const f1 = 410 * pitchScale;
+    const f2 = 514 * pitchScale;
+
+    const pulses: Array<[number, number]> =
+      style === 'long'
+        ? [[0, 0.58]]
+        : style === 'double'
+          ? [
+              [0, 0.14],
+              [0.21, 0.24],
+            ]
+          : [[0, 0.3]];
+
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 1150 * pitchScale;
+    bp.Q.value = 0.85;
+    bp.connect(this.masterGain);
+
+    for (const [offset, dur] of pulses) {
+      const t0 = now + offset;
+      const tEnd = t0 + dur;
+
+      const env = this.ctx.createGain();
+      env.gain.setValueAtTime(0.0001, t0);
+      env.gain.linearRampToValueAtTime(clampedVol, t0 + 0.02);
+      env.gain.setValueAtTime(clampedVol, Math.max(t0 + 0.03, tEnd - 0.04));
+      env.gain.exponentialRampToValueAtTime(0.0001, tEnd);
+      env.connect(bp);
+
+      const osc1 = this.ctx.createOscillator();
+      osc1.type = 'sawtooth';
+      osc1.frequency.setValueAtTime(f1, t0);
+      osc1.connect(env);
+
+      const osc2 = this.ctx.createOscillator();
+      osc2.type = 'sawtooth';
+      osc2.frequency.setValueAtTime(f2, t0);
+      osc2.connect(env);
+
+      osc1.start(t0);
+      osc2.start(t0);
+      osc1.stop(tEnd + 0.02);
+      osc2.stop(tEnd + 0.02);
+    }
+
+    // Cleanup filter node after last pulse finishes
+    const lastPulse = pulses[pulses.length - 1];
+    const totalMs = Math.ceil((lastPulse[0] + lastPulse[1] + 0.12) * 1000);
+    window.setTimeout(() => {
+      try {
+        bp.disconnect();
+      } catch {
+        // ignore if context already closed
+      }
+    }, totalMs);
   }
 
   public update(speedAbs: number, drifting: boolean, boosting: boolean) {

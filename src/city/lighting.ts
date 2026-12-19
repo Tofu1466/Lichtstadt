@@ -141,7 +141,7 @@ export function createSkySystem(initialMood: LightingMood): SkySystem {
     uTime: { value: 0 },
   };
 
-  const geo = new THREE.SphereGeometry(920, 40, 24);
+  const geo = new THREE.SphereGeometry(2600, 40, 24);
   const mat = new THREE.ShaderMaterial({
     uniforms,
     vertexShader: SKY_VERTEX_SHADER,
