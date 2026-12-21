@@ -12,6 +12,14 @@ export const WATER_LEVEL = 0;
 export const MOUNTAIN_PEAK = { x: -515, z: -58, y: 44.0, label: 'Gipfel' };
 export const SUMMIT_TURNAROUND_R = 19.2;
 
+/** Single source of truth for where mountain pass guardrails exist (both visual mesh & collision). */
+export function hasMountainGuardrail(x: number, y: number, z: number): boolean {
+  return (
+    y > 15.0 &&
+    Math.hypot(x - MOUNTAIN_PEAK.x, z - MOUNTAIN_PEAK.z) >= SUMMIT_TURNAROUND_R + 1.8
+  );
+}
+
 // New West-Southwest Quarry Massif (Steinbruch) with terraced walls & flat pit floor
 export const QUARRY_CENTER = { x: -1460, z: 140, pitY: 7.5, rimY: 46.0, radius: 165, label: 'Steinbruch' };
 export const FOREST_CLEARING = { x: -140, z: -780, label: 'Nordwald' };
@@ -1231,8 +1239,8 @@ export function createIslandModel(): IslandModel {
       { x: 144, z: -171.7, y: CITY_Y },
       { x: 144, z: -210, y: CITY_Y + 0.1 },
       { x: 178, z: -325, y: 5.8 },
-      { x: 222, z: -465, y: 7.0 },
-      { x: 256, z: -600, y: 7.6 },
+      { x: 222, z: -465, y: 7.25 },
+      { x: 256, z: -600, y: 8.0 },
       { x: 268, z: -700, y: AIRPORT_CENTER.y },
       { x: 274, z: -745, y: AIRPORT_CENTER.y },
       { x: 282, z: -745, y: AIRPORT_CENTER.y },
@@ -1549,26 +1557,31 @@ export function createIslandModel(): IslandModel {
         if (
           (s.kind === 'gravel' || s.kind === 'forest') &&
           Math.abs(z - NORTH_TUNNEL.z) < 52 &&
-          x > NORTH_TUNNEL.minX - 2 &&
-          x < NORTH_TUNNEL.maxX + 2
+          x > NORTH_TUNNEL.minX + 0.5 &&
+          x < NORTH_TUNNEL.maxX - 0.5
         ) {
-          const edgeDist = Math.min(x - (NORTH_TUNNEL.minX - 2), NORTH_TUNNEL.maxX + 2 - x);
+          const edgeDist = Math.min(x - (NORTH_TUNNEL.minX + 0.5), NORTH_TUNNEL.maxX - 0.5 - x);
           tunnelApproachFade = 1 - smoothstep(0, 6, edgeDist);
           if (tunnelApproachFade <= 0.001) continue;
         }
         const dist = Math.hypot(x - s.x, z - s.z);
+        // Keep >= 1 full 10m terrain grid cell cleared outside road edges on hilly roads so slope triangles never poke onto asphalt
         const innerR =
           s.kind === 'gravel'
-            ? s.width * 0.5 + 8.5
+            ? s.width * 0.5 + 13.5
             : s.kind === 'forest'
-              ? s.width * 0.5 + 2.6
-              : s.width * 0.5 + 3.8;
+              ? s.width * 0.5 + 12.5
+              : s.kind === 'mountain' || s.kind === 'highway'
+                ? s.width * 0.5 + 14.5
+                : s.width * 0.5 + 3.8;
         const outerR =
           s.kind === 'mountain' || s.kind === 'gravel'
-            ? s.width * 0.5 + 42.0
-            : s.kind === 'forest'
-              ? s.width * 0.5 + 16.0
-              : s.width * 0.5 + 20.0;
+            ? s.width * 0.5 + 50.0
+            : s.kind === 'highway'
+              ? s.width * 0.5 + 40.0
+              : s.kind === 'forest'
+                ? s.width * 0.5 + 30.0
+                : s.width * 0.5 + 20.0;
         if (dist < outerR) {
           const w = (1 - smoothstep(innerR, outerR, dist)) * tunnelApproachFade;
           const effectiveW = s.kind === 'mountain' || s.kind === 'gravel' || s.kind === 'forest' ? w : Math.max(w, plateauW);
@@ -1894,9 +1907,11 @@ export function createIslandModel(): IslandModel {
     ],
   ];
 
-  const spawnX = -20;
-  const spawnZ = 128;
-  const spawnSurface = getDriveSurface(spawnX, spawnZ, CITY_Y);
+  // Spawn backed into Stall 4 (east-most free stall, clear of the keeper's cottage) of the Lighthouse parking lot
+  const spawnX = LIGHTHOUSE_PARKING.x - 11.5 + 2.3 + 4 * 4.6;
+  const spawnZ = 8.6;
+  const spawnHeading = 0;
+  const spawnSurface = getDriveSurface(spawnX, spawnZ, LIGHTHOUSE_Y);
 
   const findNearestRoadPoint = (x: number, z: number) => {
     let bestDistSq = Infinity;
@@ -1921,7 +1936,7 @@ export function createIslandModel(): IslandModel {
         x: spawnX,
         y: spawnSurface.y,
         z: spawnZ,
-        heading: 0,
+        heading: spawnHeading,
       };
     }
     return {
@@ -1949,7 +1964,7 @@ export function createIslandModel(): IslandModel {
       x: spawnX,
       y: spawnSurface.y,
       z: spawnZ,
-      heading: 0,
+      heading: spawnHeading,
     },
     terrainHeightAt,
     rawLandHeightAt: computeRawLandHeight,

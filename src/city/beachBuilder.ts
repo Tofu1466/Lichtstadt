@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { batchStaticMeshes } from './meshBatcher';
 import {
   CITY_Y,
   IslandModel,
@@ -6,9 +7,30 @@ import {
   LIGHTHOUSE_Y,
   ROUNDABOUT_CENTER,
   ROUNDABOUT_OUTER_R,
+  VILLAGE_CENTER_X,
+  VILLAGE_Y,
   WATER_LEVEL,
 } from './islandTerrain';
 import { CityCollider, LightingMood, Point2D } from './types';
+
+export type BenchCameraShot =
+  | {
+      kind: 'dolly';
+      duration: number;
+      from: { x: number; y: number; z: number };
+      to: { x: number; y: number; z: number };
+      lookFrom: { x: number; y: number; z: number };
+      lookTo: { x: number; y: number; z: number };
+    }
+  | {
+      kind: 'orbit';
+      duration: number;
+      center: { x: number; y: number; z: number };
+      radius: number;
+      height: number;
+      startAngle: number;
+      angularSpeed: number;
+    };
 
 export interface BenchSpot {
   id: string;
@@ -25,6 +47,14 @@ export interface BenchSpot {
   headingRad: number;
   /** Optional scenic camera distance when sitting */
   camDist?: number;
+  /** Optional: orbit slightly behind the bench looking outward instead of in front looking back */
+  camOrbitFromBack?: boolean;
+  /** Optional: custom camera elevation offset above bench groundY */
+  camHeightOffset?: number;
+  /** Optional: explicit world-space scenic look target (e.g. Downtown City from Mountain Summit) */
+  camLookTarget?: { x: number; y: number; z: number };
+  /** Optional: multi-shot cinematic reel with clean hard cuts between straight glides & orbits */
+  camShots?: BenchCameraShot[];
   /** If true, an ambient NPC may sit here (we always leave plenty free for the player!) */
   allowNpc?: boolean;
 }
@@ -1082,7 +1112,129 @@ export function buildBeachArea(
   group.add(yacht2);
   animatedBoats.push({ group: yacht2, baseY: WATER_LEVEL + 0.02, phase: 2.1 });
 
-  // --- 9. Scenic Benches (Bänke) for Sitting + Cinematic Camera Orbit! ---
+  // --- 9. Scenic Benches (Bänke) with Cinematic Multi-Shot Camera Reels (clean cuts!) ---
+  // Use outer sand distOut + tighter arc so the straight dolly chord stays over the sandy beach
+  // instead of cutting inward over the coastal boardwalk.
+  const bStart = sampleBeachWorld(nLen * 0.22, 54);
+  const bEnd = sampleBeachWorld(nLen * 0.78, 54);
+  const bLookStart = sampleBeachWorld(nLen * 0.36, 54);
+  const bLookEnd = sampleBeachWorld(nLen * 0.90, 54);
+
+  const beachDollyShot: BenchCameraShot = {
+    kind: 'dolly',
+    duration: 7.0,
+    from: { x: bStart.x, y: bStart.roadY + 10.5, z: bStart.z },
+    to: { x: bEnd.x, y: bEnd.roadY + 10.5, z: bEnd.z },
+    lookFrom: { x: bLookStart.x, y: WATER_LEVEL + 1.0, z: bLookStart.z },
+    lookTo: { x: bLookEnd.x, y: WATER_LEVEL + 1.0, z: bLookEnd.z },
+  };
+
+  const pierDollyShot: BenchCameraShot = {
+    kind: 'dolly',
+    duration: 6.0,
+    from: {
+      x: pierAnchor.x + pierDirX * 6,
+      y: pierY + 6.5,
+      z: pierAnchor.z + pierDirZ * 6,
+    },
+    to: {
+      x: pierAnchor.x + pierDirX * (pierLen - 6),
+      y: pierY + 4.8,
+      z: pierAnchor.z + pierDirZ * (pierLen - 6),
+    },
+    lookFrom: {
+      x: pierAnchor.x + pierDirX * (pierLen + 14),
+      y: WATER_LEVEL + 1.4,
+      z: pierAnchor.z + pierDirZ * (pierLen + 14),
+    },
+    lookTo: {
+      x: pierAnchor.x + pierDirX * (pierLen + 48),
+      y: WATER_LEVEL + 0.8,
+      z: pierAnchor.z + pierDirZ * (pierLen + 48),
+    },
+  };
+
+  const pierOrbitShot: BenchCameraShot = {
+    kind: 'orbit',
+    duration: 6.5,
+    center: {
+      x: pierAnchor.x + pierDirX * (pierLen + 6),
+      y: WATER_LEVEL + 2.0,
+      z: pierAnchor.z + pierDirZ * (pierLen + 6),
+    },
+    radius: 38,
+    height: 14.0,
+    startAngle: Math.atan2(-pierDirX, -pierDirZ) + 0.45,
+    angularSpeed: 0.24,
+  };
+
+  const beachReel: BenchCameraShot[] = [beachDollyShot, pierDollyShot, pierOrbitShot];
+  const pierReel: BenchCameraShot[] = [pierDollyShot, pierOrbitShot, beachDollyShot];
+
+  const cityReel: BenchCameraShot[] = [
+    {
+      kind: 'orbit',
+      duration: 7.0,
+      center: { x: ROUNDABOUT_CENTER.x, y: CITY_Y + 3.0, z: ROUNDABOUT_CENTER.z },
+      radius: 23.5, // directly above the circular roundabout ring road (zero building clipping!)
+      height: CITY_Y + 14.5,
+      startAngle: 0.4,
+      angularSpeed: 0.34,
+    },
+    {
+      kind: 'dolly',
+      duration: 6.5,
+      from: { x: -145, y: CITY_Y + 7.5, z: 18 },
+      to: { x: 125, y: CITY_Y + 7.5, z: 18 },
+      lookFrom: { x: -95, y: CITY_Y + 2.6, z: 18 },
+      lookTo: { x: 165, y: CITY_Y + 2.4, z: 18 },
+    },
+    {
+      kind: 'dolly',
+      duration: 6.5,
+      from: { x: -20, y: CITY_Y + 8.0, z: 145 },
+      to: { x: -20, y: CITY_Y + 8.0, z: -145 },
+      lookFrom: { x: -20, y: CITY_Y + 2.8, z: 95 },
+      lookTo: { x: -20, y: CITY_Y + 2.4, z: -185 },
+    },
+  ];
+
+  const lighthouseReel: BenchCameraShot[] = [
+    {
+      kind: 'orbit',
+      duration: 7.5,
+      center: { x: LIGHTHOUSE_POS.x - 18, y: LIGHTHOUSE_Y + 8.0, z: LIGHTHOUSE_POS.z },
+      radius: 92,
+      height: LIGHTHOUSE_Y + 30.0,
+      startAngle: -0.9,
+      angularSpeed: 0.22,
+    },
+    {
+      kind: 'dolly',
+      duration: 6.0,
+      from: { x: 722, y: LIGHTHOUSE_Y + 8.5, z: 0 },
+      to: { x: 814, y: LIGHTHOUSE_Y + 10.0, z: 0 },
+      lookFrom: { x: 810, y: LIGHTHOUSE_Y + 6.5, z: 0 },
+      lookTo: { x: LIGHTHOUSE_POS.x, y: LIGHTHOUSE_Y + 11.0, z: 0 },
+    },
+    {
+      kind: 'dolly',
+      duration: 7.0,
+      from: { x: VILLAGE_CENTER_X, y: VILLAGE_Y + 9.0, z: 128 },
+      to: { x: VILLAGE_CENTER_X, y: VILLAGE_Y + 9.0, z: -132 },
+      lookFrom: { x: VILLAGE_CENTER_X, y: VILLAGE_Y + 2.8, z: 80 },
+      lookTo: { x: VILLAGE_CENTER_X, y: VILLAGE_Y + 2.8, z: -175 },
+    },
+    {
+      kind: 'dolly',
+      duration: 6.0,
+      from: { x: 904, y: LIGHTHOUSE_Y + 17.5, z: -24 },
+      to: { x: 904, y: LIGHTHOUSE_Y + 15.5, z: 24 },
+      lookFrom: { x: 812, y: LIGHTHOUSE_Y + 7.5, z: 0 },
+      lookTo: { x: 740, y: LIGHTHOUSE_Y + 6.5, z: 0 },
+    },
+  ];
+
   const addBench = (
     id: string,
     label: string,
@@ -1091,7 +1243,8 @@ export function buildBeachArea(
     z: number,
     headingRad: number,
     camDist = 9.5,
-    allowNpc = false
+    allowNpc = false,
+    camShots?: BenchCameraShot[]
   ) => {
     const bench = buildBenchMesh(trackGeo, woodBenchMat, darkMetalMat);
     bench.position.set(x, groundY, z);
@@ -1106,6 +1259,7 @@ export function buildBeachArea(
       z,
       headingRad,
       camDist,
+      camShots,
       allowNpc,
     });
   };
@@ -1120,7 +1274,7 @@ export function buildBeachArea(
   for (const b of bwBenchSpecs) {
     const pt = sampleBeachWorld(b.i, 15.2);
     const faceHeading = Math.atan2(-pt.ox, -pt.oz); // face outward toward ocean
-    addBench(b.id, b.label, pt.x, pt.roadY + 0.05, pt.z, faceHeading, 10.5, b.allowNpc);
+    addBench(b.id, b.label, pt.x, pt.roadY + 0.05, pt.z, faceHeading, 10.5, b.allowNpc, beachReel);
   }
 
   // Two scenic benches at the tip of the wooden pier (overlooking open water & yacht!)
@@ -1136,7 +1290,8 @@ export function buildBeachArea(
       worldZ,
       faceHeading,
       11.5,
-      false
+      false,
+      pierReel
     );
   }
 
@@ -1155,7 +1310,8 @@ export function buildBeachArea(
       bz,
       Math.atan2(-fx, -fz),
       10.0,
-      ang > Math.PI
+      ang > Math.PI,
+      cityReel
     );
   }
 
@@ -1168,7 +1324,8 @@ export function buildBeachArea(
     LIGHTHOUSE_POS.z + 10.5,
     Math.atan2(-1, 0),
     11.0,
-    false
+    false,
+    lighthouseReel
   );
   addBench(
     'lighthouse_2',
@@ -1178,7 +1335,8 @@ export function buildBeachArea(
     LIGHTHOUSE_POS.z - 10.5,
     Math.atan2(-1, 0),
     11.0,
-    false
+    false,
+    lighthouseReel
   );
 
   // --- 10. Fast Surface Height Lookup (for car & walking player on sand, boardwalk, pier!) ---
@@ -1249,6 +1407,23 @@ export function buildBeachArea(
     }
   };
 
+  const skipStaticBatch = new Set<THREE.Object3D>();
+  for (const c of palmCrowns) {
+    skipStaticBatch.add(c);
+    if ((c as THREE.Group).isGroup) {
+      batchStaticMeshes(c as THREE.Group, { cellSize: 0, disposables });
+    }
+  }
+  for (const b of animatedBoats) {
+    skipStaticBatch.add(b.group);
+    batchStaticMeshes(b.group, { cellSize: 0, disposables });
+  }
+  const batchResult = batchStaticMeshes(group, {
+    cellSize: 0,
+    skipObjects: skipStaticBatch,
+    disposables,
+  });
+
   return {
     group,
     colliders,
@@ -1259,6 +1434,7 @@ export function buildBeachArea(
     updateLighting,
     updateAnimation,
     dispose: () => {
+      batchResult.dispose();
       for (const d of disposables) d.dispose();
     },
   };

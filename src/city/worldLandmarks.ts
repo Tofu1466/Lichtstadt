@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { batchStaticMeshes } from './meshBatcher';
 import {
   FOREST_CLEARING,
   IslandModel,
@@ -463,12 +464,21 @@ export function buildWorldLandmarks(island: IslandModel): WorldLandmarksResult {
     beaconMat.color.setHex(Math.sin(elapsed * 3.8) > 0.15 ? 0xffab2e : 0x5c340b);
   };
 
+  const skipStaticBatch = new Set<THREE.Object3D>();
+  for (const cab of excavatorCabGroups) skipStaticBatch.add(cab);
+  const batchResult = batchStaticMeshes(group, {
+    cellSize: 0,
+    skipObjects: skipStaticBatch,
+    disposables,
+  });
+
   return {
     group,
     colliders,
     updateLighting,
     updateAnimation,
     dispose: () => {
+      batchResult.dispose();
       for (const d of disposables) d.dispose();
     },
   };

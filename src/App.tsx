@@ -1,9 +1,8 @@
 import { ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Armchair,
   ArrowDown,
   ArrowUp,
-  Armchair,
-  Camera,
   CarFront,
   ChevronDown,
   ChevronLeft,
@@ -12,16 +11,15 @@ import {
   Compass,
   Footprints,
   Fuel,
-  Keyboard,
   Lightbulb,
   LightbulbOff,
   Map as MapIcon,
+  Maximize2,
+  Minimize2,
   Music,
   Pause,
   Plane,
-  Play,
-  RotateCcw,
-  SlidersHorizontal,
+  Settings2,
   Smartphone,
   Volume2,
   VolumeX,
@@ -29,8 +27,17 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import {
+  isFullscreenActive,
+  isFullscreenSupported,
+  toggleFullscreen,
+} from './city/fullscreen';
 import { formatDayTime, hourToMoodId } from './city/dayNight';
 import { CityDriveEngine, ControlState } from './city/engine';
+import {
+  loadGraphicsSettings,
+  saveGraphicsSettings,
+} from './city/graphicsSettings';
 import {
   formatKeyCode,
   KeybindMap,
@@ -43,16 +50,21 @@ import {
   CameraMode,
   CarUpgrades,
   DayCycleMode,
+  GraphicsSettings,
   HudSnapshot,
   LIGHTING_MOODS,
   LightingMoodId,
   MiniMapData,
+  PerfStats,
 } from './city/types';
 import { UPGRADE_ITEMS } from './city/upgrades';
 import { FullMapModal } from './components/FullMapModal';
 import { KeybindsModal } from './components/KeybindsModal';
 import { MiniMap } from './components/MiniMap';
+import { PauseMenuTab, PauseSettingsModal } from './components/PauseSettingsModal';
+import { PerfOverlay } from './components/PerfOverlay';
 import { SpeedometerGauge } from './components/SpeedometerGauge';
+import { TitleScreen } from './components/TitleScreen';
 
 const CAMERA_OPTIONS: Array<{ id: CameraMode; label: string }> = [
   { id: 'chase', label: 'Verfolgung' },
@@ -141,9 +153,17 @@ function TouchButton({
 
 interface TouchJoystickProps {
   onMove: (x: number, y: number) => void;
+  ariaLabel?: string;
+  accentClass?: string;
+  hintLabel?: string;
 }
 
-function TouchJoystick({ onMove }: TouchJoystickProps) {
+function TouchJoystick({
+  onMove,
+  ariaLabel = 'Lauf-Joystick',
+  accentClass = 'border-amber-300/60 bg-amber-400/30',
+  hintLabel,
+}: TouchJoystickProps) {
   const padRef = useRef<HTMLDivElement | null>(null);
   const activeIdRef = useRef<number | null>(null);
   const [thumb, setThumb] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -176,7 +196,7 @@ function TouchJoystick({ onMove }: TouchJoystickProps) {
     <div
       ref={padRef}
       role="application"
-      aria-label="Lauf-Joystick"
+      aria-label={ariaLabel}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -217,12 +237,99 @@ function TouchJoystick({ onMove }: TouchJoystickProps) {
       className="touch-control-btn hud-surface relative flex h-[116px] w-[116px] touch-none items-center justify-center rounded-full border border-white/20 sm:h-[126px] sm:w-[126px]"
     >
       <div className="pointer-events-none h-20 w-20 rounded-full border border-white/10 bg-white/5" />
+      {hintLabel && (
+        <span className="pointer-events-none absolute -top-5 left-1/2 -translate-x-1/2 whitespace-nowrap text-[9px] font-semibold uppercase tracking-wider text-sky-200/80">
+          {hintLabel}
+        </span>
+      )}
       <div
-        className="pointer-events-none absolute h-12 w-12 rounded-full border border-amber-300/60 bg-amber-400/30 shadow-[0_2px_12px_rgba(0,0,0,0.45)] transition-transform duration-75"
+        className={`pointer-events-none absolute h-12 w-12 rounded-full border shadow-[0_2px_12px_rgba(0,0,0,0.45)] transition-transform duration-75 ${accentClass}`}
         style={{
           transform: `translate(${thumb.x}px, ${thumb.y}px)`,
         }}
       />
+    </div>
+  );
+}
+
+interface PlaneThrottleSliderProps {
+  valuePct: number;
+  onChange: (pct: number) => void;
+}
+
+function PlaneThrottleSlider({ valuePct, onChange }: PlaneThrottleSliderProps) {
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const activeIdRef = useRef<number | null>(null);
+
+  const updateFromClient = (clientY: number) => {
+    const el = trackRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, 1 - (clientY - rect.top) / rect.height));
+    onChange(frac);
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-1.5">
+      <span className="font-mono-tech text-[10px] font-semibold uppercase tracking-wider text-amber-200">
+        {valuePct}%
+      </span>
+      <div
+        ref={trackRef}
+        role="slider"
+        aria-label="Flugzeug-Schubregler"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={valuePct}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onPointerDown={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          activeIdRef.current = e.pointerId;
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore
+          }
+          updateFromClient(e.clientY);
+        }}
+        onPointerMove={(e) => {
+          if (activeIdRef.current !== e.pointerId) return;
+          e.preventDefault();
+          updateFromClient(e.clientY);
+        }}
+        onPointerUp={(e) => {
+          if (activeIdRef.current !== e.pointerId) return;
+          e.preventDefault();
+          activeIdRef.current = null;
+          try {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+          } catch {
+            // Ignore
+          }
+        }}
+        onPointerCancel={() => {
+          activeIdRef.current = null;
+        }}
+        className="touch-control-btn hud-surface relative flex h-36 w-14 touch-none flex-col justify-end overflow-hidden rounded-2xl border border-amber-300/35 p-1.5 sm:h-40 sm:w-16"
+      >
+        <div
+          className="pointer-events-none w-full rounded-xl bg-amber-400/35 transition-[height] duration-75"
+          style={{ height: `${Math.max(0, Math.min(100, valuePct))}%` }}
+        />
+        <div
+          className="pointer-events-none absolute left-1.5 right-1.5 h-3.5 -translate-y-1/2 rounded-md border border-amber-200/80 bg-amber-300/80 shadow"
+          style={{ bottom: `calc(${Math.max(0, Math.min(100, valuePct))}% * 0.88 + 6%)` }}
+        />
+      </div>
+      <span className="text-[9px] font-semibold uppercase tracking-wider text-slate-300/85">
+        Schub
+      </span>
     </div>
   );
 }
@@ -249,9 +356,19 @@ export default function App() {
   const [keybinds, setKeybinds] = useState<KeybindMap>(() => loadKeybinds());
   const [waterToastVisible, setWaterToastVisible] = useState<boolean>(false);
   const [garageOpen, setGarageOpen] = useState<boolean>(false);
+  const [gameState, setGameState] = useState<'title' | 'playing'>('title');
+  const [pauseOpen, setPauseOpen] = useState<boolean>(false);
+  const [pauseTab, setPauseTab] = useState<PauseMenuTab>('pause');
+  const [graphics, setGraphics] = useState<GraphicsSettings>(() => loadGraphicsSettings());
   const [dayCycleMode, setDayCycleMode] = useState<DayCycleMode>('auto1x');
+  const [perfOpen, setPerfOpen] = useState<boolean>(false);
+  const [perfStats, setPerfStats] = useState<PerfStats | null>(null);
+  const [fullscreenSupported] = useState<boolean>(() => isFullscreenSupported());
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => isFullscreenActive());
+  const [fullscreenToastVisible, setFullscreenToastVisible] = useState<boolean>(false);
   const lastWaterSeqRef = useRef<number>(0);
   const waterToastTimerRef = useRef<number | null>(null);
+  const fullscreenToastTimerRef = useRef<number | null>(null);
 
   const [hud, setHud] = useState<HudSnapshot>({
     speedKmh: 0,
@@ -308,19 +425,45 @@ export default function App() {
           setMiniMapData(data);
         },
         onHeadlightsChange: (on) => setHeadlightsOn(on),
+        onPerfUpdate: (stats) => setPerfStats(stats),
         onContextLost: () => setContextLost(true),
         onContextRestored: () => setContextLost(false),
       }
     );
     engineRef.current = engine;
     engine.setKeybinds(keybinds);
+    engine.setTitleScreenMode(true);
+    engine.applyGraphicsSettings(graphics);
 
     return () => {
       if (waterToastTimerRef.current !== null) {
         window.clearTimeout(waterToastTimerRef.current);
       }
+      if (fullscreenToastTimerRef.current !== null) {
+        window.clearTimeout(fullscreenToastTimerRef.current);
+      }
       engine.dispose();
       engineRef.current = null;
+    };
+  }, []);
+
+  // Keep fullscreen state & WebGL canvas dimensions synced across Esc / browser gestures
+  useEffect(() => {
+    let settleTimer: number | null = null;
+    const syncFullscreen = () => {
+      setIsFullscreen(isFullscreenActive());
+      window.dispatchEvent(new Event('resize'));
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        window.dispatchEvent(new Event('resize'));
+      }, 120);
+    };
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    document.addEventListener('webkitfullscreenchange', syncFullscreen);
+    return () => {
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      document.removeEventListener('fullscreenchange', syncFullscreen);
+      document.removeEventListener('webkitfullscreenchange', syncFullscreen);
     };
   }, []);
 
@@ -330,10 +473,33 @@ export default function App() {
     engineRef.current?.setKeybinds(keybinds);
   }, [keybinds]);
 
-  // Suspend driving inputs while modals or garage upgrade drawer are open
+  // Sync graphics settings to engine & localStorage
   useEffect(() => {
-    engineRef.current?.setControlsSuspended(keybindsOpen || garageOpen);
-  }, [keybindsOpen, garageOpen]);
+    saveGraphicsSettings(graphics);
+    engineRef.current?.applyGraphicsSettings(graphics);
+  }, [graphics]);
+
+  // Sync title screen & pause state to engine
+  useEffect(() => {
+    engineRef.current?.setTitleScreenMode(gameState === 'title');
+  }, [gameState]);
+
+  useEffect(() => {
+    engineRef.current?.setPaused(gameState === 'playing' && pauseOpen);
+  }, [gameState, pauseOpen]);
+
+  // Sync performance profiler state to engine (zero overhead when closed)
+  useEffect(() => {
+    engineRef.current?.setPerfEnabled(perfOpen);
+    if (!perfOpen) setPerfStats(null);
+  }, [perfOpen]);
+
+  // Suspend driving inputs while title screen, pause menu, modals or garage drawer are open
+  useEffect(() => {
+    engineRef.current?.setControlsSuspended(
+      gameState === 'title' || pauseOpen || keybindsOpen || garageOpen || mapOpen
+    );
+  }, [gameState, pauseOpen, keybindsOpen, garageOpen, mapOpen]);
 
   // Auto-close garage drawer if player drives away
   useEffect(() => {
@@ -440,12 +606,38 @@ export default function App() {
     engineRef.current?.exitPlane();
   }, []);
 
+  const handlePlaneJoystick = useCallback((x: number, y: number) => {
+    engineRef.current?.setPlaneJoystick(x, y);
+  }, []);
+
+  const handlePlaneThrottle = useCallback((pct: number) => {
+    engineRef.current?.setPlaneThrottle(pct);
+  }, []);
+
+  const handlePlaneBrake = useCallback((active: boolean) => {
+    engineRef.current?.setPlaneBrake(active);
+  }, []);
+
   const handleSitOnBench = useCallback(() => {
     engineRef.current?.sitOnBench();
   }, []);
 
   const handleStandUp = useCallback(() => {
     engineRef.current?.standUp();
+  }, []);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    const result = await toggleFullscreen();
+    setIsFullscreen(result.active);
+    if (result.blocked) {
+      setFullscreenToastVisible(true);
+      if (fullscreenToastTimerRef.current !== null) {
+        window.clearTimeout(fullscreenToastTimerRef.current);
+      }
+      fullscreenToastTimerRef.current = window.setTimeout(() => {
+        setFullscreenToastVisible(false);
+      }, 2800);
+    }
   }, []);
 
   // App-level customizable shortcuts (map, camera, lights, reset, hud, music)
@@ -455,11 +647,54 @@ export default function App() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.repeat) return;
 
-      if (mapOpen && e.code === 'Escape') {
+      if (e.code === 'F3') {
         e.preventDefault();
-        setMapOpen(false);
+        setPerfOpen((prev) => !prev);
         return;
       }
+
+      if (e.code === 'Escape') {
+        if (mapOpen) {
+          e.preventDefault();
+          setMapOpen(false);
+          return;
+        }
+        if (garageOpen) {
+          e.preventDefault();
+          setGarageOpen(false);
+          return;
+        }
+        if (pauseOpen) {
+          e.preventDefault();
+          setPauseOpen(false);
+          return;
+        }
+        if (gameState === 'playing') {
+          e.preventDefault();
+          setPauseTab('pause');
+          setPauseOpen(true);
+          return;
+        }
+      }
+
+      if (e.code === 'KeyP' && gameState === 'playing' && !mapOpen && !garageOpen) {
+        e.preventDefault();
+        if (pauseOpen) {
+          setPauseOpen(false);
+        } else {
+          setPauseTab('pause');
+          setPauseOpen(true);
+        }
+        return;
+      }
+
+      if (matchesKeybind(e.code, 'fullscreen', keybinds) && !mapOpen && !garageOpen) {
+        e.preventDefault();
+        void handleToggleFullscreen();
+        return;
+      }
+
+      if (gameState !== 'playing' || pauseOpen) return;
 
       if (matchesKeybind(e.code, 'map', keybinds)) {
         e.preventDefault();
@@ -487,7 +722,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [keybinds, keybindsOpen, mapOpen]);
+  }, [keybinds, keybindsOpen, mapOpen, garageOpen, pauseOpen, gameState, handleToggleFullscreen]);
 
   const effectiveMoodId =
     dayCycleMode === 'paused' ? moodId : hourToMoodId(hud.dayTimeHours ?? 19.2);
@@ -505,45 +740,80 @@ export default function App() {
         className="touch-control-btn absolute inset-0 h-full w-full"
       />
 
-      {/* Minimal top-left title, clock, surface & fuel metadata */}
-      <header className="pointer-events-none fixed left-4 top-4 z-20 flex flex-col gap-0.5 sm:left-5 sm:top-5">
-        <h1 className="font-display text-xl font-bold tracking-tight text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.65)] sm:text-2xl">
-          Lichtstadt
-        </h1>
-        <p className="font-mono-tech text-[11px] text-slate-200/85 drop-shadow-[0_1px_6px_rgba(0,0,0,0.75)] sm:text-xs">
-          <span>{formatDayTime(hud.dayTimeHours ?? 19.2)}</span>
-          <span className="mx-1.5 opacity-60" aria-hidden="true">·</span>
-          <span>
-            {hud.playerMode === 'plane'
-              ? hud.airborne
-                ? 'Im Flug'
-                : 'Rollbahn'
-              : hud.inTunnel
-                ? 'Tunnel'
-                : hud.surfaceKind === 'gravel'
-                  ? 'Schotter'
-                  : hud.surfaceKind === 'forest'
-                    ? 'Waldweg'
-                    : activeMood.label}
-          </span>
-          {hud.playerMode === 'car' && (
-            <>
-              <span className="mx-1.5 opacity-60" aria-hidden="true">·</span>
-              <span className={(hud.fuel ?? 100) < 20 ? 'text-amber-300' : ''}>
-                Tank {hud.fuel ?? 100}%
-              </span>
-            </>
-          )}
-          {hud.playerMode === 'plane' && (
-            <>
-              <span className="mx-1.5 opacity-60" aria-hidden="true">·</span>
-              <span className="text-sky-200">
-                Schub {hud.throttlePct ?? 0}% · {hud.elevation} m
-              </span>
-            </>
-          )}
-        </p>
-      </header>
+      {/* Live-background Title Screen */}
+      {gameState === 'title' && !pauseOpen && (
+        <TitleScreen
+          onStart={() => {
+            setGameState('playing');
+            setPauseOpen(false);
+          }}
+          onOpenSettings={() => {
+            setPauseTab('settings');
+            setPauseOpen(true);
+          }}
+          isFullscreen={isFullscreen}
+          fullscreenSupported={fullscreenSupported}
+          fullscreenKeyLabel={formatKeyCode(keybinds.fullscreen)}
+          onToggleFullscreen={() => void handleToggleFullscreen()}
+        />
+      )}
+
+      {/* Active Gameplay HUD (hidden on Title Screen so the city view stays unobstructed) */}
+      {gameState === 'playing' && (
+        <>
+          {/* Minimal top-left title, clock, surface, fuel & Pause button */}
+          <header className="fixed left-4 top-4 z-20 flex items-start gap-2.5 sm:left-5 sm:top-5">
+            <button
+              type="button"
+              onClick={() => {
+                setPauseTab('pause');
+                setPauseOpen(true);
+              }}
+              aria-label="Pause-Menü öffnen (Esc / P)"
+              title="Pause & Einstellungen (Esc / P)"
+              className="touch-control-btn hud-surface-subtle mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-200 transition-colors hover:bg-white/15 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
+            >
+              <Pause className="h-4 w-4" />
+            </button>
+            <div className="pointer-events-none flex flex-col gap-0.5">
+              <h1 className="font-display text-xl font-bold tracking-tight text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.65)] sm:text-2xl">
+                Lichtstadt
+              </h1>
+              <p className="font-mono-tech text-[11px] text-slate-200/85 drop-shadow-[0_1px_6px_rgba(0,0,0,0.75)] sm:text-xs">
+                <span>{formatDayTime(hud.dayTimeHours ?? 19.2)}</span>
+                <span className="mx-1.5 opacity-60" aria-hidden="true">·</span>
+                <span>
+                  {hud.playerMode === 'plane'
+                    ? hud.airborne
+                      ? 'Im Flug'
+                      : 'Rollbahn'
+                    : hud.inTunnel
+                      ? 'Tunnel'
+                      : hud.surfaceKind === 'gravel'
+                        ? 'Schotter'
+                        : hud.surfaceKind === 'forest'
+                          ? 'Waldweg'
+                          : activeMood.label}
+                </span>
+                {hud.playerMode === 'car' && (
+                  <>
+                    <span className="mx-1.5 opacity-60" aria-hidden="true">·</span>
+                    <span className={(hud.fuel ?? 100) < 20 ? 'text-amber-300' : ''}>
+                      Tank {hud.fuel ?? 100}%
+                    </span>
+                  </>
+                )}
+                {hud.playerMode === 'plane' && (
+                  <>
+                    <span className="mx-1.5 opacity-60" aria-hidden="true">·</span>
+                    <span className="text-sky-200">
+                      Schub {hud.throttlePct ?? 0}% · {hud.elevation} m
+                    </span>
+                  </>
+                )}
+              </p>
+            </div>
+          </header>
 
       {/* Always-accessible top-right instrument cluster: Tacho + RPM (when driving) + Tappable MiniMap */}
       <div className="fixed right-3 top-3 z-20 flex flex-col items-end gap-2 sm:right-5 sm:top-5">
@@ -580,9 +850,17 @@ export default function App() {
           {hud.playerMode === 'plane' && (
             <div className="flex items-center gap-3 px-1.5 py-0.5 font-mono-tech">
               <div className="flex flex-col items-center">
-                <span className="text-[10px] uppercase tracking-wider text-slate-400">Tempo</span>
-                <span className="text-lg font-bold text-white sm:text-xl">{hud.speedKmh}</span>
-                <span className="text-[9px] text-slate-400">km/h</span>
+                <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                  {hud.stalling ? 'STALL' : 'Tempo'}
+                </span>
+                <span
+                  className={`text-lg font-bold sm:text-xl ${hud.stalling ? 'text-rose-400' : 'text-white'}`}
+                >
+                  {hud.speedKmh}
+                </span>
+                <span className={`text-[9px] ${hud.stalling ? 'text-rose-300' : 'text-slate-400'}`}>
+                  {hud.stalling ? 'ABSTRÖM' : 'km/h'}
+                </span>
               </div>
               <div className="h-8 w-px bg-white/10" />
               <div className="flex flex-col items-center">
@@ -847,88 +1125,63 @@ export default function App() {
         </>
       )}
 
-      {/* Dedicated Mobile Touch Flight Controls */}
+      {/* Dedicated Mobile Touch Flight Controls: Left 2-axis joystick + Right vertical throttle & brake */}
       {showTouch && hud.playerMode === 'plane' && (
         <>
-          <div
-            className="fixed bottom-5 left-4 z-30 flex items-end gap-2.5 sm:bottom-6 sm:left-6 sm:gap-3"
-            onContextMenu={(e) => e.preventDefault()}
-          >
-            <TouchButton
-              label="Links neigen"
-              control="left"
-              onChange={setTouch}
-              className="h-16 w-16 sm:h-[72px] sm:w-[72px]"
-            >
-              <ChevronLeft className="h-8 w-8" />
-            </TouchButton>
-            <TouchButton
-              label="Rechts neigen"
-              control="right"
-              onChange={setTouch}
-              className="h-16 w-16 sm:h-[72px] sm:w-[72px]"
-            >
-              <ChevronRight className="h-8 w-8" />
-            </TouchButton>
+          <div className="fixed bottom-5 left-5 z-30 sm:bottom-6 sm:left-6">
+            <TouchJoystick
+              onMove={handlePlaneJoystick}
+              ariaLabel="Steuerknüppel (Höhe und Lenken)"
+              accentClass="border-sky-300/70 bg-sky-400/35"
+              hintLabel="Höhe / Lenken"
+            />
           </div>
 
           <div
-            className="fixed bottom-5 right-4 z-30 flex flex-col items-end gap-2 sm:bottom-6 sm:right-6 sm:gap-2.5"
+            className="fixed bottom-5 right-4 z-30 flex items-end gap-3 sm:bottom-6 sm:right-6"
             onContextMenu={(e) => e.preventDefault()}
           >
-            {hud.canExitPlane && (
+            <div className="flex flex-col items-end gap-2">
+              {hud.canExitPlane && (
+                <button
+                  type="button"
+                  onClick={handleExitPlane}
+                  aria-label="Aussteigen"
+                  className="touch-control-btn hud-surface flex h-10 items-center gap-1.5 rounded-xl border border-sky-300/45 px-3 text-[11px] font-semibold text-sky-100 active:scale-95"
+                >
+                  <Footprints className="h-3.5 w-3.5" />
+                  <span>Aussteigen</span>
+                </button>
+              )}
               <button
                 type="button"
-                onClick={handleExitPlane}
-                aria-label="Aussteigen"
-                className="touch-control-btn hud-surface flex h-10 items-center gap-1.5 rounded-xl border border-sky-300/45 px-3 text-[11px] font-semibold text-sky-100 active:scale-95"
+                aria-label="Radbremse"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handlePlaneThrottle(0);
+                  handlePlaneBrake(true);
+                }}
+                onPointerUp={(e) => {
+                  e.preventDefault();
+                  handlePlaneBrake(false);
+                }}
+                onPointerCancel={() => handlePlaneBrake(false)}
+                onPointerLeave={() => handlePlaneBrake(false)}
+                className={`touch-control-btn hud-surface flex h-14 w-16 flex-col items-center justify-center gap-0.5 rounded-2xl border text-[10px] font-semibold active:scale-95 ${
+                  hud.brakeActive
+                    ? 'border-rose-300/80 bg-rose-500/45 text-white'
+                    : 'border-rose-400/40 text-rose-200'
+                }`}
               >
-                <Footprints className="h-3.5 w-3.5" />
-                <span>Aussteigen</span>
+                <ArrowDown className="h-4 w-4" />
+                <span>Bremse 0</span>
               </button>
-            )}
-            <div className="flex gap-2">
-              <TouchButton
-                label="Sinken"
-                control="brake"
-                onChange={setTouch}
-                activeClassName="bg-rose-500/35 text-rose-100 scale-95 border-rose-300/60"
-                className="h-11 gap-1 px-3 text-[11px] font-semibold text-rose-200"
-              >
-                <ArrowDown className="h-3.5 w-3.5" />
-                Sinken
-              </TouchButton>
-              <TouchButton
-                label="Steigen"
-                control="boost"
-                onChange={setTouch}
-                activeClassName="bg-sky-400/35 text-sky-100 scale-95 border-sky-300/60"
-                className="h-11 gap-1 px-3 text-[11px] font-semibold text-sky-200"
-              >
-                <ArrowUp className="h-3.5 w-3.5" />
-                Steigen
-              </TouchButton>
             </div>
-            <div className="flex items-end gap-2.5 sm:gap-3">
-              <TouchButton
-                label="Schub reduzieren"
-                control="backward"
-                onChange={setTouch}
-                activeClassName="bg-amber-500/30 text-amber-100 scale-95 border-amber-300/60"
-                className="h-14 w-16 flex-col gap-0.5 text-[10px] font-semibold"
-              >
-                <span>Schub −</span>
-              </TouchButton>
-              <TouchButton
-                label="Schub erhöhen"
-                control="forward"
-                onChange={setTouch}
-                activeClassName="bg-sky-400/45 text-white scale-95 border-sky-300/80"
-                className="h-14 w-16 flex-col gap-0.5 border-sky-400/45 text-[10px] font-semibold text-sky-200"
-              >
-                <span>Schub +</span>
-              </TouchButton>
-            </div>
+            <PlaneThrottleSlider
+              valuePct={hud.throttlePct ?? 0}
+              onChange={handlePlaneThrottle}
+            />
           </div>
         </>
       )}
@@ -991,9 +1244,9 @@ export default function App() {
         </>
       )}
 
-      {/* Unified Collapsible Control Dock */}
+      {/* Streamlined Collapsible Quick-Access Bottom Dock (Karte, Licht, Ton, Musik, Touch, Einstellungen) */}
       <div
-        className={`fixed left-1/2 z-40 flex w-[calc(100vw-24px)] max-w-[1000px] -translate-x-1/2 flex-col items-center transition-transform duration-250 ease-out ${
+        className={`fixed left-1/2 z-40 flex w-fit max-w-[calc(100vw-24px)] -translate-x-1/2 flex-col items-center transition-transform duration-250 ease-out ${
           showTouch && !hudHidden && hud.playerMode !== 'sitting'
             ? 'bottom-40 sm:bottom-44'
             : hud.playerMode === 'sitting'
@@ -1007,13 +1260,12 @@ export default function App() {
           onContextMenu={(e) => e.preventDefault()}
           className="touch-control-btn hud-surface-subtle -mb-px flex items-center gap-1.5 rounded-t-xl border-b-0 px-3.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:bg-white/15 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
           aria-expanded={!hudHidden}
-          title="Einstellungen ein-/ausblenden (H)"
+          title="Schnellzugriff ein-/ausblenden (H)"
         >
           {hudHidden ? (
             <>
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span className="whitespace-nowrap">Einstellungen</span>
               <ChevronUp className="h-3.5 w-3.5" />
+              <span className="whitespace-nowrap">Schnellzugriff</span>
             </>
           ) : (
             <>
@@ -1024,8 +1276,8 @@ export default function App() {
         </button>
 
         {!hudHidden && (
-          <div className="hud-surface flex max-h-[52vh] w-full flex-col gap-2.5 overflow-y-auto rounded-2xl px-3.5 py-3 sm:w-fit sm:max-w-full sm:px-4">
-            <div className="flex flex-wrap items-center justify-center gap-x-3.5 gap-y-2.5">
+          <div className="hud-surface flex max-h-[52vh] flex-col gap-2 overflow-y-auto rounded-2xl px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center justify-center gap-2">
               {/* Clickable MiniMap quick access inside dock on small screens */}
               <div className="flex items-center gap-2 sm:hidden">
                 <MiniMap
@@ -1040,218 +1292,124 @@ export default function App() {
                 />
               </div>
 
-              {/* Lighting Mood Selector + Automatic Day/Night Cycle */}
-              <div className="flex max-w-full flex-col gap-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-slate-400">Lichtstimmung</span>
-                  <div className="flex items-center gap-0.5 text-[10px] font-mono-tech">
-                    {(
-                      [
-                        { id: 'paused', label: 'Stop' },
-                        { id: 'auto1x', label: '1×' },
-                        { id: 'auto4x', label: '4×' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => handleDayCycleChange(opt.id)}
-                        title={
-                          opt.id === 'paused'
-                            ? 'Tag-Nacht-Zyklus pausieren'
-                            : `Tag-Nacht-Zyklus ${opt.label}`
-                        }
-                        className={`flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors ${
-                          dayCycleMode === opt.id
-                            ? 'bg-amber-500/25 text-amber-200'
-                            : 'text-slate-400 hover:bg-white/10 hover:text-white'
-                        }`}
-                      >
-                        {opt.id === 'paused' ? (
-                          <Pause className="h-2.5 w-2.5" />
-                        ) : opt.id === 'auto1x' ? (
-                          <Play className="h-2.5 w-2.5" />
-                        ) : null}
-                        <span>{opt.label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center justify-center gap-1 rounded-lg bg-white/5 p-0.5">
-                  {LIGHTING_MOODS.map((m) => {
-                    const active = m.id === moodId;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => handleMoodChange(m.id)}
-                        title={m.shortDesc}
-                        className={`flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
-                          active
-                            ? 'bg-white/15 text-white'
-                            : 'text-slate-300 hover:bg-white/8 hover:text-white'
-                        }`}
-                      >
-                        <span
-                          className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/25"
-                          style={{ background: m.swatch }}
-                          aria-hidden="true"
-                        />
-                        <span>{m.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              <button
+                type="button"
+                onClick={() => setMapOpen(true)}
+                title={`Karte öffnen (${formatKeyCode(keybinds.map)})`}
+                aria-label="Karte öffnen"
+                className="flex h-10 items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
+              >
+                <MapIcon className="h-4 w-4 text-sky-300" />
+                <span>Karte</span>
+              </button>
 
-              {/* Camera View Selector */}
-              <div className="flex flex-col gap-1">
-                <span className="flex items-center gap-1 text-[11px] font-medium text-slate-400">
-                  <Camera className="h-3 w-3" aria-hidden="true" />
-                  Kamera
-                </span>
-                <div className="flex items-center gap-0.5 rounded-lg bg-white/5 p-0.5">
-                  {CAMERA_OPTIONS.map((cam) => {
-                    const active = cam.id === cameraMode;
-                    return (
-                      <button
-                        key={cam.id}
-                        type="button"
-                        onClick={() => handleCameraChange(cam.id)}
-                        className={`rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
-                          active
-                            ? 'bg-amber-500/25 text-amber-200'
-                            : 'text-slate-300 hover:bg-white/8 hover:text-white'
-                        }`}
-                      >
-                        {cam.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              <button
+                type="button"
+                onClick={handleToggleHeadlights}
+                title={`Scheinwerfer umschalten (${formatKeyCode(keybinds.headlights)})`}
+                aria-label="Scheinwerfer umschalten"
+                className={`flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                  headlightsOn
+                    ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                    : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+              >
+                {headlightsOn ? (
+                  <Lightbulb className="h-4 w-4" />
+                ) : (
+                  <LightbulbOff className="h-4 w-4" />
+                )}
+                <span>Licht</span>
+              </button>
 
-              {/* Car Paint Swatches */}
-              <div className="flex flex-col gap-1">
-                <span className="text-[11px] font-medium text-slate-400">Lack</span>
-                <div className="flex h-[32px] items-center gap-1.5">
-                  {CAR_COLORS.map((c) => {
-                    const active = c.id === carColorId;
-                    return (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => handleColorChange(c.id, c.hex)}
-                        title={c.label}
-                        aria-label={`Autofarbe ${c.label}`}
-                        className={`h-5 w-5 rounded-full transition-transform hover:scale-110 focus-visible:outline-2 focus-visible:outline-amber-400 ${
-                          active
-                            ? 'ring-2 ring-amber-300 ring-offset-2 ring-offset-[#0b0e16]'
-                            : 'ring-1 ring-white/25'
-                        }`}
-                        style={{ backgroundColor: c.swatch }}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
+              <button
+                type="button"
+                onClick={handleToggleAudio}
+                title={audioMuted ? 'Ton einschalten' : 'Ton ausschalten'}
+                aria-label={audioMuted ? 'Ton einschalten' : 'Ton ausschalten'}
+                className={`flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                  !audioMuted
+                    ? 'border-white/25 bg-white/15 text-white'
+                    : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+              >
+                {audioMuted ? (
+                  <VolumeX className="h-4 w-4" />
+                ) : (
+                  <Volume2 className="h-4 w-4" />
+                )}
+                <span>Ton</span>
+              </button>
 
-              {/* Action Icon Buttons */}
-              <div className="flex flex-wrap items-center justify-center gap-1.5 lg:border-l lg:border-white/10 lg:pl-3">
+              <button
+                type="button"
+                onClick={handleToggleMusic}
+                title={musicEnabled ? 'Musik ausschalten (M)' : 'Musik einschalten (M)'}
+                aria-label={musicEnabled ? 'Musik ausschalten' : 'Musik einschalten'}
+                className={`flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                  musicEnabled && !audioMuted
+                    ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                    : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+              >
+                <Music className="h-4 w-4" />
+                <span>Musik</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowTouch((prev) => !prev)}
+                title="Touch-Steuerung ein-/ausblenden"
+                aria-label="Touch-Steuerung umschalten"
+                className={`flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                  showTouch
+                    ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                    : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+              >
+                <Smartphone className="h-4 w-4" />
+                <span className="hidden sm:inline">Touch</span>
+              </button>
+
+              {fullscreenSupported && (
                 <button
                   type="button"
-                  onClick={() => setShowTouch((prev) => !prev)}
-                  title="Touch-Tasten ein-/ausblenden"
-                  aria-label="Touch-Tasten umschalten"
-                  className={`flex h-9 w-9 items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
-                    showTouch
-                      ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
-                      : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white'
-                  }`}
-                >
-                  <Smartphone className="h-4 w-4" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleToggleHeadlights}
-                  title="Scheinwerfer umschalten (L)"
-                  aria-label="Scheinwerfer umschalten"
-                  className={`flex h-9 w-9 items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
-                    headlightsOn
+                  onClick={() => void handleToggleFullscreen()}
+                  aria-pressed={isFullscreen}
+                  title={
+                    isFullscreen
+                      ? `Vollbild beenden (${formatKeyCode(keybinds.fullscreen)})`
+                      : `Vollbildmodus (${formatKeyCode(keybinds.fullscreen)})`
+                  }
+                  aria-label={isFullscreen ? 'Vollbild beenden' : 'Vollbildmodus aktivieren'}
+                  className={`flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                    isFullscreen
                       ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
                       : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white'
                   }`}
                 >
-                  {headlightsOn ? (
-                    <Lightbulb className="h-4 w-4" />
+                  {isFullscreen ? (
+                    <Minimize2 className="h-4 w-4" />
                   ) : (
-                    <LightbulbOff className="h-4 w-4" />
+                    <Maximize2 className="h-4 w-4" />
                   )}
+                  <span className="hidden sm:inline">Vollbild</span>
                 </button>
+              )}
 
-                <button
-                  type="button"
-                  onClick={handleToggleAudio}
-                  title={audioMuted ? 'Ton einschalten' : 'Ton ausschalten'}
-                  aria-label={audioMuted ? 'Ton einschalten' : 'Ton ausschalten'}
-                  className={`flex h-9 w-9 items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
-                    !audioMuted
-                      ? 'border-white/25 bg-white/15 text-white'
-                      : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white'
-                  }`}
-                >
-                  {audioMuted ? (
-                    <VolumeX className="h-4 w-4" />
-                  ) : (
-                    <Volume2 className="h-4 w-4" />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleToggleMusic}
-                  title={musicEnabled ? 'Musik ausschalten (M)' : 'Musik einschalten (M)'}
-                  aria-label={musicEnabled ? 'Musik ausschalten' : 'Musik einschalten'}
-                  className={`flex h-9 w-9 items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
-                    musicEnabled && !audioMuted
-                      ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
-                      : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white'
-                  }`}
-                >
-                  <Music className="h-4 w-4" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setMapOpen(true)}
-                  title={`Karte öffnen (${formatKeyCode(keybinds.map)})`}
-                  aria-label="Karte öffnen"
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
-                >
-                  <MapIcon className="h-4 w-4" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setKeybindsOpen(true)}
-                  title="Tastenbelegung anpassen"
-                  aria-label="Tastenbelegung anpassen"
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
-                >
-                  <Keyboard className="h-4 w-4" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleResetPosition}
-                  title={`Zurück zur Küstenstraße (${formatKeyCode(keybinds.reset)})`}
-                  aria-label="Position zurücksetzen"
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-300 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
-                >
-                  <RotateCcw className="h-4 w-4" />
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setPauseTab('settings');
+                  setPauseOpen(true);
+                }}
+                title="Pause & Einstellungen öffnen (Esc / P)"
+                aria-label="Einstellungen öffnen"
+                className="flex h-10 items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-amber-400"
+              >
+                <Settings2 className="h-4 w-4 text-amber-300" />
+                <span>Menü</span>
+              </button>
             </div>
 
             {/* Subtle dynamic key hint reflecting user's custom keybinds */}
@@ -1264,7 +1422,7 @@ export default function App() {
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>
-                      {formatKeyCode(keybinds.left)}/{formatKeyCode(keybinds.right)}: Rollen / Kurve
+                      {formatKeyCode(keybinds.left)}/{formatKeyCode(keybinds.right)}: Lenken
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>{formatKeyCode(keybinds.boost)}: Steigen</span>
@@ -1273,11 +1431,7 @@ export default function App() {
                     <span aria-hidden="true">·</span>
                     <span>{formatKeyCode(keybinds.interact)}: Aussteigen</span>
                     <span aria-hidden="true">·</span>
-                    <span>{formatKeyCode(keybinds.camera)}: Kamera</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{formatKeyCode(keybinds.map)}: Karte</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{formatKeyCode(keybinds.reset)}: Rollbahn</span>
+                    <span>Esc/P: Pause</span>
                   </>
                 ) : (
                   <>
@@ -1289,21 +1443,11 @@ export default function App() {
                     <span aria-hidden="true">·</span>
                     <span>{formatKeyCode(keybinds.boost)}: Boost</span>
                     <span aria-hidden="true">·</span>
-                    <span>{formatKeyCode(keybinds.map)}: Karte</span>
+                    <span>{formatKeyCode(keybinds.interact)}: Ein-/Aussteigen</span>
                     <span aria-hidden="true">·</span>
                     <span>{formatKeyCode(keybinds.camera)}: Kamera</span>
                     <span aria-hidden="true">·</span>
-                    <span>{formatKeyCode(keybinds.cameraReset)}: Zentrieren</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{formatKeyCode(keybinds.headlights)}: Licht</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{formatKeyCode(keybinds.horn)}: Hupe</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{formatKeyCode(keybinds.interact)}: Aus-/Einsteigen / Sitzen</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{formatKeyCode(keybinds.reset)}: Reset</span>
-                    <span aria-hidden="true">·</span>
-                    <span>Maus/Touch-Ziehen: Kamera</span>
+                    <span>Esc/P: Pause</span>
                   </>
                 )}
               </div>
@@ -1433,6 +1577,50 @@ export default function App() {
         </div>
       )}
 
+        </>
+      )}
+
+      {/* Unified Pause & Settings Modal */}
+      <PauseSettingsModal
+        open={pauseOpen}
+        isTitleMode={gameState === 'title'}
+        tab={pauseTab}
+        onTabChange={setPauseTab}
+        onClose={() => setPauseOpen(false)}
+        onReturnToTitle={() => {
+          setPauseOpen(false);
+          setGameState('title');
+        }}
+        onResetPosition={handleResetPosition}
+        onOpenKeybinds={() => setKeybindsOpen(true)}
+        perfOpen={perfOpen}
+        onTogglePerf={() => setPerfOpen((prev) => !prev)}
+        moodId={moodId}
+        onMoodChange={handleMoodChange}
+        dayCycleMode={dayCycleMode}
+        onDayCycleChange={handleDayCycleChange}
+        cameraMode={cameraMode}
+        onCameraChange={handleCameraChange}
+        carColorId={carColorId}
+        onColorChange={handleColorChange}
+        showTouch={showTouch}
+        onToggleTouch={() => setShowTouch((prev) => !prev)}
+        isFullscreen={isFullscreen}
+        fullscreenSupported={fullscreenSupported}
+        onToggleFullscreen={() => void handleToggleFullscreen()}
+        graphics={graphics}
+        onGraphicsChange={setGraphics}
+      />
+
+      {/* Fullscreen blocked fallback toast */}
+      {fullscreenToastVisible && (
+        <div className="pointer-events-none fixed left-1/2 top-5 z-50 -translate-x-1/2">
+          <div className="hud-surface rounded-xl border-amber-400/35 px-4 py-2 text-xs font-medium text-amber-100 sm:text-sm">
+            Vollbildmodus wird in diesem Fenster vom Browser blockiert
+          </div>
+        </div>
+      )}
+
       {/* Expandable Island Map Modal */}
       <FullMapModal
         open={mapOpen}
@@ -1456,6 +1644,19 @@ export default function App() {
         keybinds={keybinds}
         onChange={setKeybinds}
       />
+
+      {/* Toggleable In-Game Performance Profiler Overlay (F3) */}
+      {perfOpen && (
+        <PerfOverlay
+          stats={perfStats}
+          onClose={() => setPerfOpen(false)}
+          onToggleBloom={(on) => setGraphics((g) => ({ ...g, bloomEnabled: on }))}
+          onToggleShadows={(on) => setGraphics((g) => ({ ...g, shadowsEnabled: on }))}
+          onToggleLowDpr={(on) => {
+            engineRef.current?.setLowDpr(on);
+          }}
+        />
+      )}
     </div>
   );
 }

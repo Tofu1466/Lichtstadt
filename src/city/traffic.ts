@@ -18,7 +18,7 @@ import {
   TrafficNetwork,
 } from './trafficNetwork';
 import { NpcAudioSource } from './audio';
-import { TrafficLane } from './types';
+import { TrafficDensity, TrafficLane } from './types';
 
 type BlinkerState = 'none' | 'left' | 'right' | 'hazard';
 type OvertakeState = 'none' | 'announcing' | 'moving_out' | 'passing' | 'moving_in';
@@ -80,6 +80,8 @@ interface TrafficVehicle {
   stopHoldTimer: number;
   stopClearedEdgeId: string;
   yieldWaitTimer: number;
+  /** Deadlock watchdog timer for out-of-sight recycling */
+  stuckTimer: number;
   /** Parking lot state machine */
   parkState: ParkState;
   parkStallIdx: number;
@@ -104,6 +106,7 @@ export interface TrafficSystem {
     playerVz?: number
   ) => void;
   setLightsIntensity: (on: boolean) => void;
+  setDensity: (density: TrafficDensity) => void;
   checkCollision: (
     carX: number,
     carY: number,
@@ -298,17 +301,18 @@ export function createTrafficSystem(
   atlas: CityTextureAtlas,
   lightsInitiallyOn: boolean,
   island: IslandModel,
-  onHorn?: TrafficHornCallback
+  onHorn?: TrafficHornCallback,
+  initialDensity: TrafficDensity = 'standard'
 ): TrafficSystem {
-  const rng = createSeededRandom(2026);
+  let rng = createSeededRandom(2026);
   const group = new THREE.Group();
-  const disposables: Array<{ dispose: () => void }> = [];
+  const vehicleDisposables: Array<{ dispose: () => void }> = [];
   const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
-    disposables.push(g);
+    vehicleDisposables.push(g);
     return g;
   };
   const trackMat = <T extends THREE.Material>(m: T): T => {
-    disposables.push(m);
+    vehicleDisposables.push(m);
     return m;
   };
 
@@ -325,6 +329,7 @@ export function createTrafficSystem(
   const stallReservedBy = new Array<number>(network.parkingStalls.length).fill(-1);
   let headlightsGlobalOn = lightsInitiallyOn;
   let nextId = 1;
+  let currentDensity: TrafficDensity = initialDensity;
 
   const pickArchetype = () => {
     let total = 0;
@@ -512,6 +517,7 @@ export function createTrafficSystem(
       stopHoldTimer: 0,
       stopClearedEdgeId: '',
       yieldWaitTimer: 0,
+      stuckTimer: 0,
       parkState: 'driving',
       parkStallIdx: -1,
       parkTimer: 0,
@@ -531,132 +537,285 @@ export function createTrafficSystem(
     return v;
   };
 
-  // --- 1. Spawn Hero Tractor + Convoy directly on the Coastal Highway so it's immediately alive! ---
-  spawnOnEdge('hw_cw_c_64_162__c_144_162', 0.55, { isTractor: true });
-  // Two fast/medium cars following right behind the tractor creating an authentic moving queue!
-  spawnOnEdge('hw_cw_c_64_162__c_144_162', 0.34, {
-    forcedArchetype: 'coupe',
-    forcedSpeedFactor: 1.32,
-  });
-  spawnOnEdge('hw_cw_c_64_162__c_144_162', 0.14, {
-    forcedArchetype: 'sedan',
-    forcedSpeedFactor: 1.05,
-  });
-
-  // --- 2. Pre-park 2 cars in the Lighthouse Village Parking Lot (3 stalls stay free for newcomers & player!) ---
-  const preParkStalls = [1, 3];
-  for (const stallIdx of preParkStalls) {
-    const stall = network.parkingStalls[stallIdx];
-    const arch = pickArchetype();
-    const model = buildNpcCarModel(arch.type, pick(rng, CAR_PALETTE), shared, false, trackGeo, trackMat);
-    const v: TrafficVehicle = {
-      id: nextId++,
-      kind: 'car',
-      archetype: arch.type,
-      model,
-      edge: network.edges.get(network.lotExitEdgeId)!,
-      s: 0,
-      plannedOut: null,
-      speedFactor: randRange(rng, arch.speedRange[0], arch.speedRange[1]),
-      speed: 0,
-      braking: false,
-      blinker: 'none',
-      lateralOffset: 0,
-      steerVisual: 0,
-      wheelSpin: 0,
-      x: stall.x,
-      y: stall.y,
-      z: stall.z,
-      fx: 0,
-      fz: 1,
-      rx: -1,
-      rz: 0,
-      headingRad: stall.headingRad,
-      overtakeState: 'none',
-      overtakeTargetId: -1,
-      overtakeTargetIsPlayer: false,
-      overtakeTimer: 0,
-      overtakeCooldown: 4,
-      overtakePhase: 0,
-      overtakeLatStart: 0,
-      overtakeLatTarget: 0,
-      latVelSmoothed: 0,
-      hornPitch: randRange(rng, 0.92, 1.12),
-      hornCooldown: 3,
-      highBeamFlashTimer: 0,
-      playerBlockTimer: 0,
-      stopHoldTimer: 0,
-      stopClearedEdgeId: '',
-      yieldWaitTimer: 0,
-      parkState: 'parked',
-      parkStallIdx: stallIdx,
-      parkTimer: randRange(rng, 10, 26),
-      parkProgress: 0,
-      trailerX: 0,
-      trailerY: 0,
-      trailerZ: 0,
-      trailerHeadingRad: 0,
-    };
-    stallReservedBy[stallIdx] = v.id;
-    applyFlatPose(v, stall.x, stall.y, stall.z, stall.headingRad);
-    v.model.lights.hlPool.visible = false;
-    group.add(model.group);
-    vehicles.push(v);
-  }
-
-  // --- 3. Distribute Varied NPC Cars across Highway, City Grid, Roundabout & East Village ---
   const highwaySpawnEdges = network.edgeList
     .filter((e) => e.kind === 'highway' && e.length > 80)
     .map((e) => e.id);
 
-  // Place 18 cars across the long coastal highway stretches (both directions), avoiding spawn overlaps!
-  const spawnWithClearance = (edgeId: string, preferredFrac: number) => {
-    const edge = network.edges.get(edgeId);
-    if (!edge) return;
-    for (let attempt = 0; attempt < 6; attempt++) {
-      const f = attempt === 0 ? preferredFrac : randRange(rng, 0.1, 0.88);
-      const s = edge.length * f;
-      const occupied = vehicles.some((o) => {
-        if (o.edge.id !== edgeId) return false;
-        const gap = Math.abs(o.s - s);
-        const minSpan = o.kind === 'tractor' ? 24 : 17;
-        return gap < minSpan;
+  const clearVehicles = () => {
+    for (let i = 0; i < vehicles.length; i++) {
+      const v = vehicles[i];
+      group.remove(v.model.group);
+      if (v.model.lights.trailerGroup) {
+        group.remove(v.model.lights.trailerGroup);
+      }
+    }
+    vehicles.length = 0;
+    stallReservedBy.fill(-1);
+    for (let i = 0; i < vehicleDisposables.length; i++) {
+      vehicleDisposables[i].dispose();
+    }
+    vehicleDisposables.length = 0;
+    nextId = 1;
+  };
+
+  const populateTraffic = (density: TrafficDensity) => {
+    clearVehicles();
+    if (density === 'none') return;
+
+    rng = createSeededRandom(2026);
+
+    const cfg: Record<
+      Exclude<TrafficDensity, 'none'>,
+      {
+        tractor: boolean;
+        convoy: boolean;
+        preParkStalls: number[];
+        highwayCars: number;
+        cityCars: number;
+        roundaboutCars: number;
+        villageCars: number;
+        extraTrucks: number;
+        truckLimit: number;
+        attempts: number;
+        carGap: number;
+      }
+    > = {
+      low: {
+        tractor: true,
+        convoy: false,
+        preParkStalls: [1],
+        highwayCars: 5,
+        cityCars: 4,
+        roundaboutCars: 1,
+        villageCars: 1,
+        extraTrucks: 0,
+        truckLimit: 1,
+        attempts: 6,
+        carGap: 18,
+      },
+      standard: {
+        tractor: true,
+        convoy: true,
+        preParkStalls: [1, 3],
+        highwayCars: 18,
+        cityCars: 12,
+        roundaboutCars: 2,
+        villageCars: 3,
+        extraTrucks: 0,
+        truckLimit: 4,
+        attempts: 6,
+        carGap: 17,
+      },
+      high: {
+        tractor: true,
+        convoy: true,
+        preParkStalls: [1, 3],
+        highwayCars: 32,
+        cityCars: 22,
+        roundaboutCars: 4,
+        villageCars: 5,
+        extraTrucks: 4,
+        truckLimit: 4,
+        attempts: 10,
+        carGap: 15,
+      },
+      very_high: {
+        tractor: true,
+        convoy: true,
+        // Keep stall 2 and player spawn stall 4 free at the lighthouse lot!
+        preParkStalls: [0, 1, 3],
+        highwayCars: 48,
+        cityCars: 34,
+        roundaboutCars: 6,
+        villageCars: 7,
+        extraTrucks: 10,
+        truckLimit: 4,
+        attempts: 12,
+        carGap: 13.5,
+      },
+    };
+
+    const plan = cfg[density];
+
+    // --- 1. Spawn Hero Tractor + optional Convoy directly on the Coastal Highway ---
+    if (plan.tractor) {
+      spawnOnEdge('hw_cw_c_64_162__c_144_162', 0.55, { isTractor: true });
+    }
+    if (plan.convoy) {
+      spawnOnEdge('hw_cw_c_64_162__c_144_162', 0.34, {
+        forcedArchetype: 'coupe',
+        forcedSpeedFactor: 1.32,
       });
-      if (!occupied) {
-        spawnOnEdge(edgeId, f);
-        return;
+      spawnOnEdge('hw_cw_c_64_162__c_144_162', 0.14, {
+        forcedArchetype: 'sedan',
+        forcedSpeedFactor: 1.05,
+      });
+    }
+
+    // --- 2. Pre-park cars in the Lighthouse Village Parking Lot (always keeping player spawn stall 4 free!) ---
+    for (const stallIdx of plan.preParkStalls) {
+      const stall = network.parkingStalls[stallIdx];
+      if (!stall) continue;
+      const arch = pickArchetype();
+      const model = buildNpcCarModel(arch.type, pick(rng, CAR_PALETTE), shared, headlightsGlobalOn, trackGeo, trackMat);
+      const v: TrafficVehicle = {
+        id: nextId++,
+        kind: 'car',
+        archetype: arch.type,
+        model,
+        edge: network.edges.get(network.lotExitEdgeId)!,
+        s: 0,
+        plannedOut: null,
+        speedFactor: randRange(rng, arch.speedRange[0], arch.speedRange[1]),
+        speed: 0,
+        braking: false,
+        blinker: 'none',
+        lateralOffset: 0,
+        steerVisual: 0,
+        wheelSpin: 0,
+        x: stall.x,
+        y: stall.y,
+        z: stall.z,
+        fx: 0,
+        fz: 1,
+        rx: -1,
+        rz: 0,
+        headingRad: stall.headingRad,
+        overtakeState: 'none',
+        overtakeTargetId: -1,
+        overtakeTargetIsPlayer: false,
+        overtakeTimer: 0,
+        overtakeCooldown: 4,
+        overtakePhase: 0,
+        overtakeLatStart: 0,
+        overtakeLatTarget: 0,
+        latVelSmoothed: 0,
+        hornPitch: randRange(rng, 0.92, 1.12),
+        hornCooldown: 3,
+        highBeamFlashTimer: 0,
+        playerBlockTimer: 0,
+        stopHoldTimer: 0,
+        stopClearedEdgeId: '',
+        yieldWaitTimer: 0,
+        stuckTimer: 0,
+        parkState: 'parked',
+        parkStallIdx: stallIdx,
+        parkTimer: randRange(rng, 10, 26),
+        parkProgress: 0,
+        trailerX: 0,
+        trailerY: 0,
+        trailerZ: 0,
+        trailerHeadingRad: 0,
+      };
+      stallReservedBy[stallIdx] = v.id;
+      applyFlatPose(v, stall.x, stall.y, stall.z, stall.headingRad);
+      v.model.lights.hlPool.visible = false;
+      group.add(model.group);
+      vehicles.push(v);
+    }
+
+    // --- 3. Distribute Varied NPC Cars across Highway, City Grid, Roundabout & East Village ---
+
+    const spawnWithClearance = (
+      edgeId: string,
+      preferredFrac: number,
+      opts?: { isTruck?: boolean; forcedColor?: number }
+    ) => {
+      const edge = network.edges.get(edgeId);
+      if (!edge) return;
+      for (let attempt = 0; attempt < plan.attempts; attempt++) {
+        const f = attempt === 0 ? preferredFrac : randRange(rng, 0.08, 0.9);
+        const s = edge.length * f;
+        const occupied = vehicles.some((o) => {
+          if (o.edge.id !== edgeId) return false;
+          const gap = Math.abs(o.s - s);
+          const minSpan = o.kind === 'tractor' || opts?.isTruck ? 24 : plan.carGap;
+          return gap < minSpan;
+        });
+        if (!occupied) {
+          spawnOnEdge(edgeId, f, opts);
+          return;
+        }
+      }
+    };
+
+    for (let i = 0; i < plan.highwayCars; i++) {
+      const eid = highwaySpawnEdges[i % highwaySpawnEdges.length];
+      spawnWithClearance(eid, randRange(rng, 0.12, 0.85));
+    }
+
+    const citySpawnEdges = network.edgeList
+      .filter((e) => e.kind === 'city' && e.length > 26)
+      .map((e) => e.id);
+    for (let i = 0; i < plan.cityCars; i++) {
+      const eid =
+        citySpawnEdges[Math.floor((i / Math.max(1, plan.cityCars)) * citySpawnEdges.length) % citySpawnEdges.length];
+      spawnWithClearance(eid, randRange(rng, 0.15, 0.72));
+    }
+
+    const roundaboutEdges = network.edgeList
+      .filter((e) => e.id.startsWith('rb_ring_'))
+      .map((e) => e.id);
+    const coreRoundabout = ['rb_ring_s_e', 'rb_ring_n_w'];
+    for (let i = 0; i < plan.roundaboutCars; i++) {
+      const eid =
+        i < coreRoundabout.length
+          ? coreRoundabout[i]
+          : roundaboutEdges[i % Math.max(1, roundaboutEdges.length)];
+      if (eid) {
+        if (density === 'standard') {
+          spawnOnEdge(eid, 0.4);
+        } else {
+          spawnWithClearance(eid, i < coreRoundabout.length ? 0.4 : randRange(rng, 0.2, 0.8));
+        }
+      }
+    }
+
+    const baseVillageEdges = [
+      'vl_v_712_146__v_712_0',
+      'vl_v_712_-152__v_712_0',
+      'lh_v_712_0__lh_lot',
+    ];
+    const allVillageEdges = network.edgeList
+      .filter((e) => (e.id.startsWith('vl_') || e.id.startsWith('lh_')) && e.length > 18)
+      .map((e) => e.id);
+    const baseVillageFracs = [0.35, 0.55, 0.3];
+    for (let i = 0; i < plan.villageCars; i++) {
+      if (i < baseVillageEdges.length) {
+        if (density === 'standard') {
+          spawnOnEdge(baseVillageEdges[i], baseVillageFracs[i]);
+        } else {
+          spawnWithClearance(baseVillageEdges[i], baseVillageFracs[i]);
+        }
+      } else if (allVillageEdges.length > 0) {
+        const eid = allVillageEdges[i % allVillageEdges.length];
+        spawnWithClearance(eid, randRange(rng, 0.15, 0.82));
+      }
+    }
+
+    // --- 4. Spawn Cargo LKWs running routes between Downtown / Harbor / Coastal Highway <-> Airport ---
+    const coreTrucks: Array<[string, number, number]> = [
+      ['ap_c_144_-164__ap_forecourt', 0.42, TRUCK_PALETTE[0]],
+      ['ap_ap_forecourt__c_144_-164', 0.32, TRUCK_PALETTE[1]],
+      ['hw_cw_c_144_-164__c_64_-164', 0.25, TRUCK_PALETTE[2]],
+      ['hw_ccw_c_144_-164__v_712_-152', 0.72, TRUCK_PALETTE[3]],
+    ];
+    for (let i = 0; i < Math.min(plan.truckLimit, coreTrucks.length); i++) {
+      const [eid, frac, col] = coreTrucks[i];
+      spawnOnEdge(eid, frac, { isTruck: true, forcedColor: col });
+    }
+    for (let i = 0; i < plan.extraTrucks; i++) {
+      const eid = highwaySpawnEdges[(i * 2 + 1) % Math.max(1, highwaySpawnEdges.length)];
+      if (eid) {
+        spawnWithClearance(eid, randRange(rng, 0.12, 0.88), {
+          isTruck: true,
+          forcedColor: TRUCK_PALETTE[i % TRUCK_PALETTE.length],
+        });
       }
     }
   };
 
-  for (let i = 0; i < 18; i++) {
-    const eid = highwaySpawnEdges[i % highwaySpawnEdges.length];
-    spawnWithClearance(eid, randRange(rng, 0.12, 0.85));
-  }
-
-  // Place 12 cars inside the city grid (near signalized intersections & roundabout!), avoiding spawn overlaps!
-  const citySpawnEdges = network.edgeList
-    .filter((e) => e.kind === 'city' && e.length > 26)
-    .map((e) => e.id);
-  for (let i = 0; i < 12; i++) {
-    const eid = citySpawnEdges[Math.floor((i / 12) * citySpawnEdges.length) % citySpawnEdges.length];
-    spawnWithClearance(eid, randRange(rng, 0.15, 0.72));
-  }
-
-  // Place 2 cars circling the central roundabout
-  spawnOnEdge('rb_ring_s_e', 0.4);
-  spawnOnEdge('rb_ring_n_w', 0.4);
-
-  // Place 3 cars in the East Coastal Village heading toward Lighthouse Street & parking lot!
-  spawnOnEdge('vl_v_712_146__v_712_0', 0.35);
-  spawnOnEdge('vl_v_712_-152__v_712_0', 0.55);
-  spawnOnEdge('lh_v_712_0__lh_lot', 0.3);
-
-  // --- 4. Spawn Cargo LKWs running routes between Downtown / Harbor / Coastal Highway <-> Airport ---
-  spawnOnEdge('ap_c_144_-164__ap_forecourt', 0.42, { isTruck: true, forcedColor: TRUCK_PALETTE[0] });
-  spawnOnEdge('ap_ap_forecourt__c_144_-164', 0.32, { isTruck: true, forcedColor: TRUCK_PALETTE[1] });
-  spawnOnEdge('hw_cw_c_144_-164__c_64_-164', 0.25, { isTruck: true, forcedColor: TRUCK_PALETTE[2] });
-  spawnOnEdge('hw_ccw_c_144_-164__v_712_-152', 0.72, { isTruck: true, forcedColor: TRUCK_PALETTE[3] });
+  populateTraffic(currentDensity);
 
   // Helper: find a free parking stall (checks both NPC reservations AND player's car!)
   const findFreeStall = (playerX: number, playerZ: number): number => {
@@ -2111,6 +2270,52 @@ export function createTrafficSystem(
           }
         }
 
+        // 11. Out-of-sight stuck-vehicle watchdog: recycle deadlocked NPCs far from the player
+        if (v.speed < 0.35 && !mustStopAtSignal && v.overtakeState === 'none') {
+          v.stuckTimer += dt;
+          if (v.stuckTimer > 11.5 && highwaySpawnEdges.length > 0) {
+            const distToPlayer = Math.hypot(v.x - playerX, v.z - playerZ);
+            if (distToPlayer > 125) {
+              // Try up to 6 open highway spots far from the player and other NPCs
+              for (let attempt = 0; attempt < 6; attempt++) {
+                const candId = pick(rng, highwaySpawnEdges);
+                const candEdge = network.edges.get(candId);
+                if (!candEdge || candEdge.length < 40) continue;
+                const candS = randRange(rng, 10, candEdge.length - 18);
+                const candPt = sampleEdgeAt(candEdge, candS);
+                if (Math.hypot(candPt.x - playerX, candPt.z - playerZ) < 120) continue;
+                let clear = true;
+                for (const other of vehicles) {
+                  if (other.id === v.id) continue;
+                  if (Math.hypot(other.x - candPt.x, other.z - candPt.z) < 22) {
+                    clear = false;
+                    break;
+                  }
+                }
+                if (clear) {
+                  v.edge = candEdge;
+                  v.s = candS;
+                  v.plannedOut = null;
+                  v.lateralOffset = 0;
+                  v.latVelSmoothed = 0;
+                  v.speed = candEdge.speedLimit * v.speedFactor * 0.72;
+                  v.braking = false;
+                  v.blinker = 'none';
+                  v.stopHoldTimer = 0;
+                  v.stopClearedEdgeId = '';
+                  v.yieldWaitTimer = 0;
+                  v.playerBlockTimer = 0;
+                  v.stuckTimer = 0;
+                  applyPoseToMesh(v, candPt.x, candPt.y, candPt.z, candPt.tx, candPt.ty, candPt.tz);
+                  break;
+                }
+              }
+            }
+          }
+        } else {
+          v.stuckTimer = 0;
+        }
+
         updateLightVisuals(v, blinkOn);
       }
 
@@ -2152,11 +2357,28 @@ export function createTrafficSystem(
           }
         }
       }
+
+      // 12. Distance visibility culling (simulation keeps running, rendering skipped beyond 460 m)
+      const trafficCullSq = 460 * 460;
+      for (let i = 0; i < vehicles.length; i++) {
+        const v = vehicles[i];
+        const dx = v.x - playerX;
+        const dz = v.z - playerZ;
+        const vis = dx * dx + dz * dz < trafficCullSq;
+        v.model.group.visible = vis;
+        if (v.model.lights.trailerGroup) v.model.lights.trailerGroup.visible = vis;
+      }
     },
 
     setLightsIntensity: (on: boolean) => {
       headlightsGlobalOn = on;
       shared.hlPoolMat.opacity = on ? 0.34 : 0;
+    },
+
+    setDensity: (density: TrafficDensity) => {
+      if (density === currentDensity) return;
+      currentDensity = density;
+      populateTraffic(density);
     },
 
     checkCollision: (carX: number, carY: number, carZ: number, radius: number) => {
@@ -2258,8 +2480,8 @@ export function createTrafficSystem(
     },
 
     dispose: () => {
+      clearVehicles();
       shared.dispose();
-      for (const d of disposables) d.dispose();
     },
   };
 }

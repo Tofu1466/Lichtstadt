@@ -346,6 +346,53 @@ export interface HudSnapshot {
   nearPlane?: boolean;
   canExitPlane?: boolean;
   throttlePct?: number;
+  stalling?: boolean;
+  brakeActive?: boolean;
   nearBench: boolean;
   benchLabel?: string;
 }
+
+export interface PerfStats {
+  fps: number;
+  frameMs: number;
+  peakFrameMs: number;
+  physicsMs: number;
+  trafficMs: number;
+  worldMs: number;
+  moodMs: number;
+  renderMs: number;
+  drawCalls: number;
+  triangles: number;
+  geometries: number;
+  textures: number;
+  pixelRatio: number;
+  renderW: number;
+  renderH: number;
+  bloomEnabled: boolean;
+  shadowsEnabled: boolean;
+  lowDpr: boolean;
+  isSoftwareGl: boolean;
+}
+
+export type MaxFpsOption = 0 | 30 | 45 | 60 | 90 | 120;
+
+export type TrafficDensity = 'none' | 'low' | 'standard' | 'high' | 'very_high';
+
+export interface GraphicsSettings {
+  /** Render resolution multiplier relative to native DPR (0.5 .. 1.0) */
+  resolutionScale: number;
+  /** Target max frame rate (0 = unbegrenzt) */
+  maxFps: MaxFpsOption;
+  /** Number of active NPC vehicles including trucks & tractor */
+  trafficDensity: TrafficDensity;
+  bloomEnabled: boolean;
+  shadowsEnabled: boolean;
+  fogEnabled: boolean;
+  // Geplante Erweiterungen für rechenintensivere Grafik-Optionen:
+  // - weatherEnabled?: boolean;        // Dynamischer Regen / Wetterpartikel
+  // - volumetricFogEnabled?: boolean;  // Dichter / volumetrischer Nebel-Pass
+  // - viewDistanceScale?: number;      // Chunk- & Natur-Sichtweite (0.6 .. 1.2)
+  // - reflectionsEnabled?: boolean;    // Wasser-/Fahrzeug-Reflexionen (GPU-intensiv)
+  // - ssaoEnabled?: boolean;           // Umgebungsverdeckung (GPU-intensiv)
+}
+

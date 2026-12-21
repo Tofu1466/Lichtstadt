@@ -138,24 +138,56 @@ export function createPlayerCar(atlas: CityTextureAtlas, initialColorHex: number
   frontSplitter.position.set(0, 0.25, -2.18);
   bodyPivot.add(frontSplitter);
 
-  // 3. Tinted wraparound cockpit greenhouse glass
-  const glassGeo = trackGeo(new THREE.BoxGeometry(1.66, 0.36, 1.88));
+  // 3. Tinted wraparound cockpit greenhouse glass (matched cleanly to the beveled chassis profile)
+  const sideGlassShape = new THREE.Shape();
+  sideGlassShape.moveTo(-0.70, 0.89); // bottom-front inside A-pillar
+  sideGlassShape.lineTo(-0.14, 1.21); // top-front below roof lip
+  sideGlassShape.lineTo(0.84, 1.19);  // top-rear below roof lip
+  sideGlassShape.lineTo(1.44, 0.91);  // bottom-rear inside C-pillar
+  sideGlassShape.closePath();
+
+  const sideGlassDepth = chassisWidth + 0.22; // sits 1 cm proud of ±1.04 beveled body sides
+  const glassGeo = trackGeo(
+    new THREE.ExtrudeGeometry(sideGlassShape, {
+      depth: sideGlassDepth,
+      bevelEnabled: false,
+    })
+  );
+  glassGeo.translate(0, 0, -sideGlassDepth * 0.5);
+  glassGeo.rotateY(Math.PI / 2);
+  glassGeo.rotateY(Math.PI);
   const glass = new THREE.Mesh(glassGeo, glassMat);
-  glass.position.set(0, 1.01, 0.28);
   bodyPivot.add(glass);
 
-  // Slanted windshield & rear window planes
-  const wsGeo = trackGeo(new THREE.BoxGeometry(1.68, 0.06, 0.92));
-  const ws = new THREE.Mesh(wsGeo, glassMat);
-  ws.position.set(0, 1.04, -0.56);
-  ws.rotation.x = 0.52;
-  bodyPivot.add(ws);
+  // Slanted windshield & rear window planes derived directly from profile vertices + bevel (0.07)
+  // Chassis profile maps shape X -> world Z, with forward = -Z.
+  const placeSlopeWindow = (
+    z0: number,
+    y0: number,
+    z1: number,
+    y1: number,
+    width: number,
+    lenTrim: number
+  ) => {
+    const dz = z1 - z0;
+    const dy = y1 - y0;
+    const segLen = Math.hypot(dz, dy);
+    // Outward normal in YZ plane (pointing upward/outward away from cabin interior)
+    const ny = dz / segLen;
+    const nz = -dy / segLen;
+    const bevelOut = 0.075; // 0.07 bevelSize + 0.005 proud to avoid z-fighting
+    const geo = trackGeo(new THREE.BoxGeometry(width, 0.036, Math.max(0.2, segLen - lenTrim)));
+    const mesh = new THREE.Mesh(geo, glassMat);
+    mesh.position.set(0, (y0 + y1) * 0.5 + ny * bevelOut, (z0 + z1) * 0.5 + nz * bevelOut);
+    // Right-handed X rotation maps local (0, 0, +L) -> (0, -L*sin(rx), L*cos(rx))
+    mesh.rotation.x = -Math.atan2(dy, dz);
+    bodyPivot.add(mesh);
+  };
 
-  const rwGeo = trackGeo(new THREE.BoxGeometry(1.64, 0.06, 1.05));
-  const rw = new THREE.Mesh(rwGeo, glassMat);
-  rw.position.set(0, 1.03, 1.24);
-  rw.rotation.x = -0.38;
-  bodyPivot.add(rw);
+  // Front windshield: hood base (-0.85, 0.84) -> roof front (-0.18, 1.24)
+  placeSlopeWindow(-0.85, 0.84, -0.18, 1.24, 1.66, 0.08);
+  // Rear window: roof rear (0.88, 1.22) -> fastback deck (1.75, 0.86)
+  placeSlopeWindow(0.88, 1.22, 1.75, 0.86, 1.62, 0.14);
 
   // 4. Sleek rear wing / spoiler
   const wingBladeGeo = trackGeo(new THREE.BoxGeometry(1.88, 0.06, 0.32));

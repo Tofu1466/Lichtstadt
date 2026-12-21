@@ -6,7 +6,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { EngineAudio, NpcAudioSource, SpatialAudioEnvironment } from './audio';
 import { createPlayerPlane, PlayerPlane } from './airplaneBuilder';
-import { BenchSpot } from './beachBuilder';
+import { BenchCameraShot, BenchSpot } from './beachBuilder';
 import { createPlayerCar, PlayerCar } from './carBuilder';
 import {
   animateCharacter,
@@ -15,6 +15,7 @@ import {
   PLAYER_CHAR_PALETTE,
 } from './characters';
 import { GeneratedWorld, generateIslandWorld } from './cityGenerator';
+import { SpatialColliderGrid } from './colliderSpatial';
 import {
   AIRPORT_PLANE_SPAWN,
   HARBOR_PIER_CENTER,
@@ -22,6 +23,7 @@ import {
   ROUNDABOUT_CENTER,
   VILLAGE_CENTER_X,
   WATER_LEVEL,
+  hasMountainGuardrail,
 } from './islandTerrain';
 import {
   DEFAULT_KEYBINDS,
@@ -36,16 +38,21 @@ import {
 } from './dayNight';
 import { createCityTextureAtlas, CityTextureAtlas } from './textures';
 import { createTrafficSystem, TrafficSystem } from './traffic';
+import { loadGraphicsSettings } from './graphicsSettings';
 import {
   CameraMode,
   CarUpgrades,
   DayCycleMode,
+  GraphicsSettings,
   HudSnapshot,
   LIGHTING_MOODS,
   LightingMood,
   LightingMoodId,
+  MaxFpsOption,
   MiniMapData,
+  PerfStats,
   PlayerMode,
+  TrafficDensity,
 } from './types';
 import {
   clampUpgradeLevel,
@@ -58,6 +65,7 @@ export interface EngineCallbacks {
   onHudUpdate: (snapshot: HudSnapshot) => void;
   onMiniMapReady: (data: MiniMapData) => void;
   onHeadlightsChange: (on: boolean) => void;
+  onPerfUpdate?: (stats: PerfStats) => void;
   onContextLost: () => void;
   onContextRestored: () => void;
 }
@@ -90,6 +98,7 @@ const _carUp = new THREE.Vector3();
 const _basisMat = new THREE.Matrix4();
 const _targetQuat = new THREE.Quaternion();
 const _negFwd = new THREE.Vector3();
+const _titleFocus = new THREE.Vector3(ROUNDABOUT_CENTER.x, 22, ROUNDABOUT_CENTER.z);
 
 const GEAR_BANDS_KMH: ReadonlyArray<{
   min: number;
@@ -164,6 +173,7 @@ export class CityDriveEngine {
   private rimLight: THREE.DirectionalLight;
   private fog: THREE.FogExp2;
   private world: GeneratedWorld;
+  private colliderGrid: SpatialColliderGrid;
   private traffic: TrafficSystem;
   private car: PlayerCar;
   private audio: EngineAudio;
@@ -237,6 +247,9 @@ export class CityDriveEngine {
   private activeBench: BenchSpot | null = null;
   private nearestBench: BenchSpot | null = null;
   private sitCamAngle = 0;
+  private sitShotIdx = 0;
+  private sitShotTimer = 0;
+  private sitShotCutPending = false;
   private touchJoyX = 0;
   private touchJoyY = 0;
 
@@ -249,6 +262,11 @@ export class CityDriveEngine {
   private planeSpeed = 0;
   private planeThrottle = 0;
   private planeAirborne = false;
+  private planeStalling = false;
+  private planeJoyX = 0;
+  private planeJoyY = 0;
+  private planeTouchThrottle: number | null = null;
+  private planeWheelBrake = false;
   private propAngle = 0;
   private propRpm = 0;
 
@@ -298,6 +316,32 @@ export class CityDriveEngine {
   private lastTrafficDotsPush = 0;
   private cachedTrafficDots: Array<{ x: number; z: number }> = [];
   private disposed = false;
+
+  // Toggleable live performance profiler (zero overhead when closed)
+  private perfEnabled = false;
+  private bloomEnabled = true;
+  private shadowsEnabled = true;
+  private fogEnabled = true;
+  private lowDpr = false;
+  private resolutionScale = 1.0;
+  private maxFps: MaxFpsOption = 0;
+  private lastRenderTickMs = 0;
+  private paused = false;
+  private titleScreenMode = true;
+  private titleShots: BenchCameraShot[] = [];
+  private titleShotIdx = 0;
+  private titleShotTimer = 0;
+  private titleShotCutPending = true;
+  private perfFrames = 0;
+  private perfAccumMs = 0;
+  private perfPeakMs = 0;
+  private perfPhysicsMs = 0;
+  private perfTrafficMs = 0;
+  private perfWorldMs = 0;
+  private perfMoodMs = 0;
+  private perfRenderMs = 0;
+  private perfLastPush = 0;
+  private perfPrevTickStart = 0;
 
   private onKeyDownBound: (e: KeyboardEvent) => void;
   private onKeyUpBound: (e: KeyboardEvent) => void;
@@ -405,6 +449,8 @@ export class CityDriveEngine {
 
     // Handcrafted fixed island world + curved 3D spline traffic
     this.world = generateIslandWorld(this.atlas, this.mood);
+    this.titleShots = this.collectTitleShots(this.world.benches);
+    this.colliderGrid = new SpatialColliderGrid(this.world.colliders, 48);
     this.scene.add(this.world.group);
     this.traffic = createTrafficSystem(
       this.world.trafficLanes,
@@ -421,7 +467,8 @@ export class CityDriveEngine {
         const rz = -Math.sin(this.carHeading);
         const pan = (dx * rx + dz * rz) / Math.max(8, dist);
         this.audio.playHorn(style, att * att, pitch, pan);
-      }
+      },
+      loadGraphicsSettings().trafficDensity
     );
     this.scene.add(this.traffic.group);
 
@@ -600,6 +647,11 @@ export class CityDriveEngine {
     this.planeSpeed = 0;
     this.planeThrottle = 0;
     this.planeAirborne = false;
+    this.planeStalling = false;
+    this.planeJoyX = 0;
+    this.planeJoyY = 0;
+    this.planeTouchThrottle = null;
+    this.planeWheelBrake = false;
     this.propRpm = 0;
     this.plane.root.position.set(this.planeX, this.planeY, this.planeZ);
     this.plane.root.rotation.set(0, this.planeHeading, 0);
@@ -607,7 +659,33 @@ export class CityDriveEngine {
     this.plane.updateVisuals(this.propAngle, 0, this.elapsed, 0);
   }
 
+  private collectTitleShots(benches: BenchSpot[]): BenchCameraShot[] {
+    const seen = new Set<BenchCameraShot>();
+    const shots: BenchCameraShot[] = [];
+    const addFromFilter = (pred: (b: BenchSpot) => boolean) => {
+      for (const b of benches) {
+        if (!pred(b) || !b.camShots) continue;
+        for (const s of b.camShots) {
+          if (!seen.has(s)) {
+            seen.add(s);
+            shots.push(s);
+          }
+        }
+      }
+    };
+    addFromFilter((b) => b.id.startsWith('plaza_'));
+    addFromFilter((b) => b.id.startsWith('bw_') || b.id.startsWith('pier_'));
+    addFromFilter((b) => b.id.startsWith('lighthouse_'));
+    addFromFilter(() => true);
+    return shots;
+  }
+
   private snapCameraImmediate() {
+    if (this.titleScreenMode && this.titleShots.length > 0) {
+      this.titleShotCutPending = true;
+      this.updateCamera(0);
+      return;
+    }
     const refX = this.playerMode === 'plane' ? this.planeX : this.carX;
     const refY = this.playerMode === 'plane' ? this.planeY : this.carY;
     const refZ = this.playerMode === 'plane' ? this.planeZ : this.carZ;
@@ -629,20 +707,23 @@ export class CityDriveEngine {
   }
 
   private updateSunPosition() {
-    const px =
-      this.playerMode === 'car'
+    const px = this.titleScreenMode
+      ? _titleFocus.x
+      : this.playerMode === 'car'
         ? this.carX
         : this.playerMode === 'plane'
           ? this.planeX
           : this.charX;
-    const py =
-      this.playerMode === 'car'
+    const py = this.titleScreenMode
+      ? _titleFocus.y
+      : this.playerMode === 'car'
         ? this.carY
         : this.playerMode === 'plane'
           ? this.planeY
           : this.charY;
-    const pz =
-      this.playerMode === 'car'
+    const pz = this.titleScreenMode
+      ? _titleFocus.z
+      : this.playerMode === 'car'
         ? this.carZ
         : this.playerMode === 'plane'
           ? this.planeZ
@@ -769,6 +850,118 @@ export class CityDriveEngine {
     this.audio.setMusicEnabled(enabled);
   }
 
+  public setPerfEnabled(enabled: boolean) {
+    this.perfEnabled = enabled;
+    this.renderer.info.autoReset = !enabled;
+    this.perfFrames = 0;
+    this.perfAccumMs = 0;
+    this.perfPeakMs = 0;
+    this.perfPhysicsMs = 0;
+    this.perfTrafficMs = 0;
+    this.perfWorldMs = 0;
+    this.perfMoodMs = 0;
+    this.perfRenderMs = 0;
+    this.perfLastPush = performance.now();
+    this.perfPrevTickStart = performance.now();
+  }
+
+  public setBloomEnabled(enabled: boolean) {
+    this.bloomEnabled = enabled;
+    if (this.bloomPass) {
+      this.bloomPass.enabled = enabled;
+    }
+  }
+
+  public setShadowsEnabled(enabled: boolean) {
+    this.shadowsEnabled = enabled;
+    if (this.isSoftwareGl) return;
+    this.renderer.shadowMap.enabled = enabled;
+    this.sunLight.castShadow = enabled;
+    this.scene.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        const mat = (obj as THREE.Mesh).material;
+        if (Array.isArray(mat)) {
+          for (const m of mat) m.needsUpdate = true;
+        } else if (mat) {
+          mat.needsUpdate = true;
+        }
+      }
+    });
+  }
+
+  public setLowDpr(enabled: boolean) {
+    this.lowDpr = enabled;
+    const baseDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetDpr = this.isSoftwareGl
+      ? 1
+      : enabled
+        ? 1
+        : Math.max(0.5, Math.min(2, baseDpr * this.resolutionScale));
+    this.renderer.setPixelRatio(targetDpr);
+    this.handleResize();
+  }
+
+  public setResolutionScale(scale: number) {
+    this.resolutionScale = Math.max(0.5, Math.min(1.0, scale));
+    this.lowDpr = false;
+    const baseDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetDpr = this.isSoftwareGl
+      ? 1
+      : Math.max(0.5, Math.min(2, baseDpr * this.resolutionScale));
+    this.renderer.setPixelRatio(targetDpr);
+    this.handleResize();
+  }
+
+  public setMaxFps(cap: MaxFpsOption) {
+    this.maxFps = cap;
+    this.lastRenderTickMs = 0;
+  }
+
+  public setFogEnabled(enabled: boolean) {
+    this.fogEnabled = enabled;
+    this.scene.fog = enabled ? this.fog : null;
+  }
+
+  public setTrafficDensity(density: TrafficDensity) {
+    this.traffic.setDensity(density);
+    this.cachedTrafficDots = this.traffic.getMapDots();
+  }
+
+  public applyGraphicsSettings(settings: GraphicsSettings) {
+    this.setResolutionScale(settings.resolutionScale);
+    this.setMaxFps(settings.maxFps);
+    this.setTrafficDensity(settings.trafficDensity);
+    this.setBloomEnabled(settings.bloomEnabled);
+    this.setShadowsEnabled(settings.shadowsEnabled);
+    this.setFogEnabled(settings.fogEnabled);
+  }
+
+  public setPaused(paused: boolean) {
+    this.paused = paused;
+    if (paused) {
+      this.clearKeyboardInputs();
+      this.dragPointerId = null;
+    } else {
+      this.lastTime = performance.now();
+    }
+  }
+
+  public setTitleScreenMode(active: boolean) {
+    this.titleScreenMode = active;
+    if (active) {
+      this.clearKeyboardInputs();
+      this.dragPointerId = null;
+      this.titleShotIdx = 0;
+      this.titleShotTimer = 0;
+      this.titleShotCutPending = true;
+      this.updateCamera(0);
+      this.updateSunPosition();
+    } else {
+      this.lastTime = performance.now();
+      this.snapCameraImmediate();
+    }
+  }
+
   public playPlayerHorn() {
     this.audio.unlock();
     this.audio.playHorn('short', 0.85, 1.0, 0);
@@ -830,6 +1023,28 @@ export class CityDriveEngine {
     this.touchJoyX = THREE.MathUtils.clamp(x, -1, 1);
     this.touchJoyY = THREE.MathUtils.clamp(y, -1, 1);
     if (Math.abs(x) > 0.08 || Math.abs(y) > 0.08) this.audio.unlock();
+  }
+
+  public setPlaneJoystick(x: number, y: number) {
+    this.planeJoyX = THREE.MathUtils.clamp(x, -1, 1);
+    this.planeJoyY = THREE.MathUtils.clamp(y, -1, 1);
+    if (Math.abs(x) > 0.08 || Math.abs(y) > 0.08) this.audio.unlock();
+  }
+
+  public setPlaneThrottle(pct: number | null) {
+    if (pct === null) {
+      this.planeTouchThrottle = null;
+      return;
+    }
+    const clamped = THREE.MathUtils.clamp(pct, 0, 1);
+    this.planeTouchThrottle = clamped;
+    this.planeThrottle = clamped;
+    this.audio.unlock();
+  }
+
+  public setPlaneBrake(active: boolean) {
+    this.planeWheelBrake = active;
+    if (active) this.audio.unlock();
   }
 
   private sampleWalkY(x: number, z: number, refY: number): number {
@@ -915,7 +1130,10 @@ export class CityDriveEngine {
     this.playerChar.root.rotation.y = this.charHeading;
     this.playerChar.root.visible = true;
     animateCharacter(this.playerChar, 'sit', 0);
-    this.sitCamAngle = -0.58;
+    this.sitCamAngle = bench.camOrbitFromBack ? -0.35 : -0.58;
+    this.sitShotIdx = 0;
+    this.sitShotTimer = 0;
+    this.sitShotCutPending = true;
     this.camYawTarget = 0;
     this.camPitchTarget = 0;
     this.camYawOffset = 0;
@@ -979,6 +1197,11 @@ export class CityDriveEngine {
     this.charHeading = this.planeHeading;
     this.planeThrottle = 0;
     this.planeSpeed = 0;
+    this.planeStalling = false;
+    this.planeJoyX = 0;
+    this.planeJoyY = 0;
+    this.planeTouchThrottle = null;
+    this.planeWheelBrake = false;
     this.walkPhase = 0;
     this.playerMode = 'foot';
     this.playerChar.root.position.set(this.charX, this.charY, this.charZ);
@@ -1141,10 +1364,15 @@ export class CityDriveEngine {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     if (this.composer) {
+      this.composer.setPixelRatio(this.renderer.getPixelRatio());
       this.composer.setSize(w, h);
     }
     if (this.bloomPass) {
-      this.bloomPass.resolution.set(Math.max(1, w / 2), Math.max(1, h / 2));
+      const pr = this.renderer.getPixelRatio();
+      this.bloomPass.resolution.set(
+        Math.max(1, (w * pr) / 2),
+        Math.max(1, (h * pr) / 2)
+      );
     }
   }
 
@@ -1518,18 +1746,45 @@ export class CityDriveEngine {
       this.carVz = nfz * forwardVel + nrz * lateralVel;
     }
 
+    const prevCarX = this.carX;
     const prevCarY = this.carY;
+    const prevCarZ = this.carZ;
     this.carX += this.carVx * dt;
     this.carZ += this.carVz * dt;
 
     // Sample road / exact terrain triangle surface beneath center & all 4 wheels
-    const surface = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY);
+    let surface = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY);
 
-    // Bridge & mountain cliffside guardrail containment (keeps car safely sliding on deck!)
+    // Realistic steep-slope limit: prevent rocketing straight up near-vertical mountain cliffs!
+    if (!surface.onRoad && !surface.isBridge && !surface.inTunnel && !this.airborne) {
+      const horizStep = Math.hypot(this.carX - prevCarX, this.carZ - prevCarZ);
+      const climbRise = surface.y - prevCarY;
+      const slopeTan = horizStep > 0.005 ? climbRise / horizStep : 0;
+      const normalSteep = surface.ny < 0.72; // steeper than ~44°
+      if (climbRise > 0.06 && (slopeTan > 0.85 || normalSteep)) {
+        // Compute downhill tangent (projection of terrain normal onto XZ)
+        const nLenXZ = Math.hypot(surface.nx, surface.nz);
+        const slopeX = nLenXZ > 0.001 ? surface.nx / nLenXZ : 0;
+        const slopeZ = nLenXZ > 0.001 ? surface.nz / nLenXZ : 0;
+        const intoSlope = this.carVx * slopeX + this.carVz * slopeZ;
+        if (intoSlope < 0) {
+          this.carX = prevCarX + (this.carX - prevCarX) * 0.18;
+          this.carZ = prevCarZ + (this.carZ - prevCarZ) * 0.18;
+          this.carVx -= 1.08 * intoSlope * slopeX;
+          this.carVz -= 1.08 * intoSlope * slopeZ;
+          this.carVx *= 0.88;
+          this.carVz *= 0.88;
+          surface = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY);
+        }
+      }
+    }
+
+    // Bridge & mountain cliffside guardrail containment (exact same range as cityGenerator.ts visual barriers!)
     if (
       surface.roadSample &&
       (surface.isBridge ||
-        (surface.roadKind === 'mountain' && surface.y > 13.5 && surface.y < 34.8))
+        (surface.roadKind === 'mountain' &&
+          hasMountainGuardrail(surface.roadSample.x, surface.roadSample.y, surface.roadSample.z)))
     ) {
       const sp = surface.roadSample;
       const dx = this.carX - sp.x;
@@ -1551,101 +1806,27 @@ export class CityDriveEngine {
       }
     }
 
-    // Building, rock, fountain & landmark collisions (supports rotated OBB + circles!)
+    // Building, rock, fountain & landmark collisions via unified 3D SpatialColliderGrid
     const carRadius = 1.42;
-    for (const c of this.world.colliders) {
-      if (
-        this.carX + carRadius < c.minX ||
-        this.carX - carRadius > c.maxX ||
-        this.carZ + carRadius < c.minZ ||
-        this.carZ - carRadius > c.maxZ
-      ) {
-        continue;
-      }
-      if (c.maxY !== undefined && this.carY > c.maxY) {
-        continue;
-      }
-      if (c.baseY !== undefined && this.carY + 1.8 < c.baseY) {
-        continue;
-      }
-
-      if (c.radius !== undefined && c.cx !== undefined && c.cz !== undefined) {
-        const dx = this.carX - c.cx;
-        const dz = this.carZ - c.cz;
-        const dist = Math.hypot(dx, dz);
-        const minDist = c.radius + carRadius;
-        if (dist < minDist) {
-          const nx = dist > 0.001 ? dx / dist : 0;
-          const nz = dist > 0.001 ? dz / dist : 1;
-          const push = minDist - dist;
-          this.carX += nx * push;
-          this.carZ += nz * push;
-          const vn = this.carVx * nx + this.carVz * nz;
-          if (vn < 0) {
-            this.carVx -= 1.2 * vn * nx;
-            this.carVz -= 1.2 * vn * nz;
-            this.carVx *= 0.85;
-            this.carVz *= 0.85;
-          }
-        }
-        continue;
-      }
-
-      if (
-        c.cx !== undefined &&
-        c.cz !== undefined &&
-        c.halfW !== undefined &&
-        c.halfD !== undefined
-      ) {
-        const rot = c.rotY ?? 0;
-        const cosR = Math.cos(-rot);
-        const sinR = Math.sin(-rot);
-        const relX = this.carX - c.cx;
-        const relZ = this.carZ - c.cz;
-        const lx = relX * cosR - relZ * sinR;
-        const lz = relX * sinR + relZ * cosR;
-        const clampedX = THREE.MathUtils.clamp(lx, -c.halfW, c.halfW);
-        const clampedZ = THREE.MathUtils.clamp(lz, -c.halfD, c.halfD);
-        const dlx = lx - clampedX;
-        const dlz = lz - clampedZ;
-        const distSq = dlx * dlx + dlz * dlz;
-        if (distSq < carRadius * carRadius) {
-          const dist = Math.sqrt(distSq);
-          let lnx = 0;
-          let lnz = 1;
-          let push = carRadius - dist;
-          if (dist > 0.0001) {
-            lnx = dlx / dist;
-            lnz = dlz / dist;
-          } else {
-            const ox = c.halfW - Math.abs(lx);
-            const oz = c.halfD - Math.abs(lz);
-            if (ox < oz) {
-              lnx = lx >= 0 ? 1 : -1;
-              lnz = 0;
-              push = ox + carRadius;
-            } else {
-              lnx = 0;
-              lnz = lz >= 0 ? 1 : -1;
-              push = oz + carRadius;
-            }
-          }
-          const cosW = Math.cos(rot);
-          const sinW = Math.sin(rot);
-          const nx = lnx * cosW - lnz * sinW;
-          const nz = lnx * sinW + lnz * cosW;
-          this.carX += nx * push;
-          this.carZ += nz * push;
-          const vn = this.carVx * nx + this.carVz * nz;
-          if (vn < 0) {
-            this.carVx -= 1.2 * vn * nx;
-            this.carVz -= 1.2 * vn * nz;
-            this.carVx *= 0.85;
-            this.carVz *= 0.85;
-          }
+    this.colliderGrid.resolveCircle(
+      this.carX,
+      this.carZ,
+      carRadius,
+      this.carY,
+      this.carY + 1.8,
+      undefined,
+      (hit) => {
+        this.carX += hit.nx * hit.penetration;
+        this.carZ += hit.nz * hit.penetration;
+        const vn = this.carVx * hit.nx + this.carVz * hit.nz;
+        if (vn < 0) {
+          this.carVx -= 1.2 * vn * hit.nx;
+          this.carVz -= 1.2 * vn * hit.nz;
+          this.carVx *= 0.85;
+          this.carVz *= 0.85;
         }
       }
-    }
+    );
 
     // Re-sample exact rendered terrain/road height after collisions
     const finalSurf = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY);
@@ -2074,7 +2255,7 @@ export class CityDriveEngine {
     }
 
     const sprint = this.keys.boost || this.touchControls.boost;
-    const moveSpeed = sprint ? 10.6 : 6.6;
+    const moveSpeed = sprint ? 15.9 : 9.9;
 
     if (inputLen > 0.08) {
       // Move relative to current camera horizontal facing direction
@@ -2110,7 +2291,7 @@ export class CityDriveEngine {
       while (dH < -Math.PI) dH += Math.PI * 2;
       this.charHeading += dH * Math.min(1, dt * 11.5);
 
-      this.walkPhase += dt * (sprint ? 12.5 : 8.6) * mag;
+      this.walkPhase += dt * (sprint ? 14.5 : 10.2) * mag;
       animateCharacter(this.playerChar, 'walk', this.walkPhase);
     } else {
       const groundY = this.sampleWalkY(this.charX, this.charZ, this.charY);
@@ -2119,60 +2300,20 @@ export class CityDriveEngine {
       animateCharacter(this.playerChar, 'idle', this.walkPhase);
     }
 
-    // Soft collision against buildings/palms/lifeguard tower
+    // Soft collision against buildings/palms/lifeguard tower via unified 3D SpatialColliderGrid
     const charR = 0.48;
-    for (const c of this.world.colliders) {
-      if (
-        this.charX + charR < c.minX ||
-        this.charX - charR > c.maxX ||
-        this.charZ + charR < c.minZ ||
-        this.charZ - charR > c.maxZ
-      ) {
-        continue;
+    this.colliderGrid.resolveCircle(
+      this.charX,
+      this.charZ,
+      charR,
+      this.charY,
+      this.charY + 1.8,
+      undefined,
+      (hit) => {
+        this.charX += hit.nx * hit.penetration;
+        this.charZ += hit.nz * hit.penetration;
       }
-      if (c.maxY !== undefined && this.charY > c.maxY) {
-        continue;
-      }
-      if (c.baseY !== undefined && this.charY + 1.8 < c.baseY) {
-        continue;
-      }
-      if (c.radius !== undefined && c.cx !== undefined && c.cz !== undefined) {
-        const dx = this.charX - c.cx;
-        const dz = this.charZ - c.cz;
-        const d = Math.hypot(dx, dz);
-        const minD = c.radius + charR;
-        if (d < minD && d > 0.001) {
-          this.charX += (dx / d) * (minD - d);
-          this.charZ += (dz / d) * (minD - d);
-        }
-      } else if (
-        c.cx !== undefined &&
-        c.cz !== undefined &&
-        c.halfW !== undefined &&
-        c.halfD !== undefined
-      ) {
-        const rot = c.rotY ?? 0;
-        const cosR = Math.cos(-rot);
-        const sinR = Math.sin(-rot);
-        const rx = this.charX - c.cx;
-        const rz = this.charZ - c.cz;
-        const lx = rx * cosR - rz * sinR;
-        const lz = rx * sinR + rz * cosR;
-        const clx = THREE.MathUtils.clamp(lx, -c.halfW, c.halfW);
-        const clz = THREE.MathUtils.clamp(lz, -c.halfD, c.halfD);
-        const dlx = lx - clx;
-        const dlz = lz - clz;
-        const dSq = dlx * dlx + dlz * dlz;
-        if (dSq < charR * charR && dSq > 0.0001) {
-          const d = Math.sqrt(dSq);
-          const push = charR - d;
-          const pLx = (dlx / d) * push;
-          const pLz = (dlz / d) * push;
-          this.charX += pLx * Math.cos(rot) - pLz * Math.sin(rot);
-          this.charZ += pLx * Math.sin(rot) + pLz * Math.cos(rot);
-        }
-      }
-    }
+    );
 
     // Soft collision against parked player car
     {
@@ -2278,11 +2419,17 @@ export class CityDriveEngine {
     const climbHeld = this.keys.boost || this.touchControls.boost; // Shift / Steigen
     const descendHeld = this.keys.brake || this.touchControls.brake; // Space / Sinken
 
-    const steerInput = (steerLeft ? 1 : 0) - (steerRight ? 1 : 0);
-    const pitchInput = (climbHeld ? 1 : 0) - (descendHeld ? 1 : 0);
+    const keySteer = (steerLeft ? 1 : 0) - (steerRight ? 1 : 0);
+    const keyPitch = (climbHeld ? 1 : 0) - (descendHeld ? 1 : 0);
+    const joyActive = Math.hypot(this.planeJoyX, this.planeJoyY) > 0.08;
+    const steerInput = joyActive ? -this.planeJoyX : keySteer;
+    // Joystick up (negative Y) -> climb / nose up, down (positive Y) -> descend / nose down
+    const pitchInput = joyActive ? -this.planeJoyY : keyPitch;
 
-    // Smooth throttle quadrant
-    if (throttleUp) {
+    // Smooth throttle quadrant (touch slider overrides when active)
+    if (this.planeTouchThrottle !== null) {
+      this.planeThrottle = this.planeTouchThrottle;
+    } else if (throttleUp) {
       this.planeThrottle = Math.min(1, this.planeThrottle + 0.56 * dt);
     } else if (throttleDown) {
       this.planeThrottle = Math.max(0, this.planeThrottle - 0.68 * dt);
@@ -2291,55 +2438,76 @@ export class CityDriveEngine {
     const groundUnderBefore = this.world.island.getDriveSurface(this.planeX, this.planeZ, this.planeY);
     const roughRolling = !this.planeAirborne && !groundUnderBefore.onRoad;
 
-    // Airspeed acceleration / glide / wheel brakes
-    const minCruiseFloor = this.planeAirborne ? 15.0 : 0;
-    const rawTargetSpeed = Math.max(minCruiseFloor, this.planeThrottle * (roughRolling ? 32 : 58));
-    if (throttleDown && !this.planeAirborne) {
-      this.planeSpeed = Math.max(0, this.planeSpeed - 18.0 * dt);
+    // Realistic airspeed acceleration, stall aerodynamics & firm wheel brakes down to 0 km/h
+    const STALL_SPEED = 19.5; // ~70 km/h
+    const brakeHeld = !this.planeAirborne && (this.planeWheelBrake || throttleDown || this.planeThrottle < 0.08);
+    const rawTargetSpeed = this.planeThrottle * (roughRolling ? 32 : 58);
+
+    if (brakeHeld) {
+      const decel = this.planeWheelBrake ? 24.0 : throttleDown ? 19.5 : 10.5;
+      this.planeSpeed = Math.max(0, this.planeSpeed - decel * dt);
     } else if (rawTargetSpeed > this.planeSpeed) {
       this.planeSpeed = THREE.MathUtils.damp(this.planeSpeed, rawTargetSpeed, 0.95, dt);
     } else {
-      const dragRate = this.planeAirborne ? 0.38 : 0.72;
+      const dragRate = this.planeAirborne ? 0.34 : 0.72;
       this.planeSpeed = THREE.MathUtils.damp(this.planeSpeed, rawTargetSpeed, dragRate, dt);
     }
 
+    // Gravity energy coupling: diving gains speed, steep climbing bleeds speed
+    if (this.planeAirborne) {
+      this.planeSpeed = THREE.MathUtils.clamp(
+        this.planeSpeed - Math.sin(this.planePitch) * 9.2 * dt,
+        5.5,
+        66
+      );
+    }
+
+    // Stall check when airborne below stall speed
+    this.planeStalling = this.planeAirborne && this.planeSpeed < STALL_SPEED;
+
     // Takeoff rotation & airborne flight attitude
+    let sinkRate = 0;
     if (!this.planeAirborne) {
+      this.planeStalling = false;
       this.planeRoll = THREE.MathUtils.damp(this.planeRoll, 0, 10, dt);
       const wheelTurn = steerInput * Math.min(1, this.planeSpeed / 6.5) * 1.15 * dt;
       this.planeHeading += wheelTurn;
 
-      // Smooth takeoff rotation above V_rot (~17.5 m/s with climb, or natural lift-off above ~23.5 m/s)
-      if ((climbHeld && this.planeSpeed >= 17.5) || this.planeSpeed >= 23.5) {
+      // Smooth takeoff rotation above V_rot (~18.0 m/s with climb, or natural lift-off above ~24.0 m/s)
+      if ((pitchInput > 0.2 && this.planeSpeed >= 18.0) || this.planeSpeed >= 24.0) {
         this.planeAirborne = true;
         this.planePitch = 0.17;
         this.planeY = Math.max(this.planeY + 0.25, groundUnderBefore.y + 0.25);
       } else {
-        const noseUpGround = climbHeld && this.planeSpeed > 9 ? 0.08 : 0;
+        const noseUpGround = pitchInput > 0.2 && this.planeSpeed > 9 ? 0.08 * pitchInput : 0;
         this.planePitch = THREE.MathUtils.damp(this.planePitch, noseUpGround, 6.0, dt);
       }
     } else {
       // Banked coordinated turns & pitch authority (auto-levels gently when neutral)
+      const authority = THREE.MathUtils.clamp(this.planeSpeed / 24, 0.38, 1.35);
       const targetRoll = steerInput * 0.72;
       this.planeRoll = THREE.MathUtils.damp(this.planeRoll, targetRoll, 5.2, dt);
-      const turnRate = Math.sin(this.planeRoll) * THREE.MathUtils.clamp(this.planeSpeed / 24, 0.45, 1.35) * 0.88;
+      const turnRate = Math.sin(this.planeRoll) * authority * 0.88;
       this.planeHeading += turnRate * dt;
 
-      let targetPitch = pitchInput !== 0 ? (pitchInput > 0 ? 0.42 : -0.38) : 0.015;
-      if (this.planeSpeed < 16.5 && targetPitch > 0) {
-        targetPitch = 0.02;
+      let targetPitch = Math.abs(pitchInput) > 0.04 ? (pitchInput > 0 ? 0.42 * pitchInput : 0.38 * pitchInput) : 0.01;
+      if (this.planeStalling) {
+        const stallFrac = THREE.MathUtils.clamp((STALL_SPEED - this.planeSpeed) / 9.5, 0, 1);
+        // Nose naturally drops during a stall and aircraft loses altitude realistically
+        targetPitch = Math.min(targetPitch, THREE.MathUtils.lerp(-0.14, -0.44, stallFrac));
+        sinkRate = THREE.MathUtils.lerp(2.2, 10.5, stallFrac);
       }
       if (this.planeY > 245 && targetPitch > 0) {
         targetPitch = 0;
       }
-      this.planePitch = THREE.MathUtils.damp(this.planePitch, targetPitch, 4.4, dt);
+      this.planePitch = THREE.MathUtils.damp(this.planePitch, targetPitch, this.planeStalling ? 5.8 : 4.4, dt);
     }
 
     // Integrate 3D flight velocity
     const cosP = Math.cos(this.planePitch);
     const vx = -Math.sin(this.planeHeading) * cosP * this.planeSpeed;
     const vz = -Math.cos(this.planeHeading) * cosP * this.planeSpeed;
-    const vy = this.planeAirborne ? Math.sin(this.planePitch) * this.planeSpeed : 0;
+    const vy = this.planeAirborne ? Math.sin(this.planePitch) * this.planeSpeed - sinkRate : 0;
 
     this.planeX += vx * dt;
     this.planeZ += vz * dt;
@@ -2362,88 +2530,23 @@ export class CityDriveEngine {
     let hitBuilding = false;
     const planeR = 2.6;
     const planeTopY = this.planeY + 2.4;
-    for (const c of this.world.colliders) {
-      if (
-        this.planeX + planeR < c.minX ||
-        this.planeX - planeR > c.maxX ||
-        this.planeZ + planeR < c.minZ ||
-        this.planeZ - planeR > c.maxZ
-      ) {
-        continue;
-      }
-      const colBaseY = c.baseY ?? groundY;
-      const colMaxY =
-        c.maxY ??
-        (colBaseY + (c.kind === 'pylon' ? 12 : c.kind === 'building' ? 14 : 4.5));
-      if (this.planeY > colMaxY || planeTopY < colBaseY) continue;
-
-      if (c.radius !== undefined && c.cx !== undefined && c.cz !== undefined) {
-        const dx = this.planeX - c.cx;
-        const dz = this.planeZ - c.cz;
-        const minR = c.radius + planeR;
-        const d = Math.hypot(dx, dz);
-        if (d < minR && d > 0.001) {
-          this.planeX += (dx / d) * (minR - d);
-          this.planeZ += (dz / d) * (minR - d);
-          if (this.planeAirborne && this.planeSpeed > 18) {
-            hitBuilding = true;
-          } else {
-            this.planeSpeed *= 0.45;
-          }
-        }
-      } else if (
-        c.cx !== undefined &&
-        c.cz !== undefined &&
-        c.halfW !== undefined &&
-        c.halfD !== undefined
-      ) {
-        const rot = c.rotY ?? 0;
-        const cosR = Math.cos(-rot);
-        const sinR = Math.sin(-rot);
-        const relX = this.planeX - c.cx;
-        const relZ = this.planeZ - c.cz;
-        const lx = relX * cosR - relZ * sinR;
-        const lz = relX * sinR + relZ * cosR;
-        const clampedX = THREE.MathUtils.clamp(lx, -c.halfW, c.halfW);
-        const clampedZ = THREE.MathUtils.clamp(lz, -c.halfD, c.halfD);
-        const dlx = lx - clampedX;
-        const dlz = lz - clampedZ;
-        const distSq = dlx * dlx + dlz * dlz;
-        if (distSq < planeR * planeR) {
-          const dist = Math.sqrt(distSq);
-          let lnx = 0;
-          let lnz = 1;
-          let push = planeR - dist;
-          if (dist > 0.0001) {
-            lnx = dlx / dist;
-            lnz = dlz / dist;
-          } else {
-            const ox = c.halfW - Math.abs(lx);
-            const oz = c.halfD - Math.abs(lz);
-            if (ox < oz) {
-              lnx = lx >= 0 ? 1 : -1;
-              lnz = 0;
-              push = ox + planeR;
-            } else {
-              lnx = 0;
-              lnz = lz >= 0 ? 1 : -1;
-              push = oz + planeR;
-            }
-          }
-          const cosW = Math.cos(rot);
-          const sinW = Math.sin(rot);
-          const nx = lnx * cosW - lnz * sinW;
-          const nz = lnx * sinW + lnz * cosW;
-          this.planeX += nx * push;
-          this.planeZ += nz * push;
-          if (this.planeAirborne && this.planeSpeed > 18) {
-            hitBuilding = true;
-          } else {
-            this.planeSpeed *= 0.45;
-          }
+    this.colliderGrid.resolveCircle(
+      this.planeX,
+      this.planeZ,
+      planeR,
+      this.planeY,
+      planeTopY,
+      groundY,
+      (hit) => {
+        this.planeX += hit.nx * hit.penetration;
+        this.planeZ += hit.nz * hit.penetration;
+        if (this.planeAirborne && this.planeSpeed > 18) {
+          hitBuilding = true;
+        } else {
+          this.planeSpeed *= 0.45;
         }
       }
-    }
+    );
 
     // Water landing or hard terrain impact -> splash & clean reset on Airport Runway
     if (
@@ -2539,12 +2642,95 @@ export class CityDriveEngine {
         nearPlane: false,
         canExitPlane: !this.planeAirborne && this.planeSpeed < 5.0,
         throttlePct: Math.round(this.planeThrottle * 100),
+        stalling: this.planeStalling,
+        brakeActive: !this.planeAirborne && this.planeWheelBrake,
         nearBench: false,
       });
     }
   }
 
+  private stepCameraShotReel(
+    shots: BenchCameraShot[],
+    dt: number,
+    idx: number,
+    timer: number,
+    cutPending: boolean,
+    yawOffset: number,
+    pitchOffset: number
+  ): { idx: number; timer: number; cutPending: boolean } {
+    let shotIdx = idx % shots.length;
+    let shotTimer = timer + dt;
+    let shotCut = cutPending;
+    let shot = shots[shotIdx];
+    if (shotTimer >= shot.duration) {
+      shotIdx = (shotIdx + 1) % shots.length;
+      shotTimer = 0;
+      shotCut = true;
+      shot = shots[shotIdx];
+    }
+    const t = THREE.MathUtils.clamp(shotTimer / Math.max(0.1, shot.duration), 0, 1);
+    // Smooth ease-in / ease-out curve for cinematic acceleration & deceleration on every shot
+    const ease = t * t * (3 - 2 * t);
+    if (shot.kind === 'dolly') {
+      _camDesired.set(
+        THREE.MathUtils.lerp(shot.from.x, shot.to.x, ease),
+        THREE.MathUtils.lerp(shot.from.y, shot.to.y, ease) + Math.sin(pitchOffset) * 5.0,
+        THREE.MathUtils.lerp(shot.from.z, shot.to.z, ease)
+      );
+      _lookTarget.set(
+        THREE.MathUtils.lerp(shot.lookFrom.x, shot.lookTo.x, ease),
+        THREE.MathUtils.lerp(shot.lookFrom.y, shot.lookTo.y, ease),
+        THREE.MathUtils.lerp(shot.lookFrom.z, shot.lookTo.z, ease)
+      );
+    } else {
+      const totalSweep = shot.angularSpeed * shot.duration;
+      const ang = shot.startAngle + totalSweep * ease + yawOffset;
+      _camDesired.set(
+        shot.center.x + Math.sin(ang) * shot.radius,
+        shot.height + Math.sin(pitchOffset) * 5.5,
+        shot.center.z + Math.cos(ang) * shot.radius
+      );
+      _lookTarget.set(shot.center.x, shot.center.y, shot.center.z);
+    }
+    if (shotCut) {
+      // Crisp cinematic hard cut directly onto the new shot framing
+      this.camera.position.copy(_camDesired);
+      shotCut = false;
+    } else {
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, 8.0, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, 8.0, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, 8.0, dt);
+    }
+    this.camera.lookAt(_lookTarget);
+    this.sky.mesh.position.copy(this.camera.position);
+    return { idx: shotIdx, timer: shotTimer, cutPending: shotCut };
+  }
+
   private updateCamera(dt: number) {
+    // Live scenic bench camera reel behind the Title Screen
+    if (this.titleScreenMode) {
+      if (Math.abs(this.camera.fov - 55) > 0.2) {
+        this.camera.fov = 55;
+        this.camera.updateProjectionMatrix();
+      }
+      if (this.titleShots.length > 0) {
+        const res = this.stepCameraShotReel(
+          this.titleShots,
+          dt,
+          this.titleShotIdx,
+          this.titleShotTimer,
+          this.titleShotCutPending,
+          0,
+          0
+        );
+        this.titleShotIdx = res.idx;
+        this.titleShotTimer = res.timer;
+        this.titleShotCutPending = res.cutPending;
+        _titleFocus.copy(_lookTarget);
+      }
+      return;
+    }
+
     const speedAbs = Math.hypot(this.carVx, this.carVz);
     const displaySpeed = speedAbs / WORLD_SPEED_FACTOR;
 
@@ -2575,25 +2761,62 @@ export class CityDriveEngine {
       this.camera.updateProjectionMatrix();
     }
 
-    // Sitting scenic camera orbit ("Kamerafahrt aus der Umgebung")
+    // Sitting scenic camera reel & orbit ("Kamerafahrt aus der Umgebung")
     if (this.playerMode === 'sitting' && this.activeBench) {
       const b = this.activeBench;
-      this.sitCamAngle += dt * 0.14;
-      // Gently sweep in a wide panoramic arc facing the bench's scenic view + ocean/city
-      const swing = Math.sin(this.sitCamAngle) * 0.95;
+      if (b.camShots && b.camShots.length > 0) {
+        const res = this.stepCameraShotReel(
+          b.camShots,
+          dt,
+          this.sitShotIdx,
+          this.sitShotTimer,
+          this.sitShotCutPending,
+          this.camYawOffset,
+          this.camPitchOffset
+        );
+        this.sitShotIdx = res.idx;
+        this.sitShotTimer = res.timer;
+        this.sitShotCutPending = res.cutPending;
+        return;
+      }
+
       const dist = b.camDist ?? 10.5;
-      const orbitYaw = b.headingRad + Math.PI + swing + this.camYawOffset;
-      const camX = b.x + Math.sin(orbitYaw) * dist;
-      const camZ = b.z + Math.cos(orbitYaw) * dist;
-      const gY = Math.max(WATER_LEVEL + 0.6, this.sampleWalkY(camX, camZ, b.groundY));
-      const camY = Math.max(
-        gY + 1.8,
-        b.groundY + 3.4 + Math.sin(this.sitCamAngle * 0.6) * 0.9 + Math.sin(this.camPitchOffset) * 4.5
-      );
-      _camDesired.set(camX, camY, camZ);
-      const bFx = -Math.sin(b.headingRad);
-      const bFz = -Math.cos(b.headingRad);
-      _lookTarget.set(b.x + bFx * 1.4, b.groundY + 1.45, b.z + bFz * 1.4);
+      if (b.camOrbitFromBack && b.camLookTarget) {
+        // High, brisk sweeping arc behind the bench ("(  @") looking continuously at the city
+        this.sitCamAngle += dt * 0.28;
+        const swing = Math.sin(this.sitCamAngle) * 0.88;
+        const lookDx = b.camLookTarget.x - b.x;
+        const lookDz = b.camLookTarget.z - b.z;
+        // viewYaw points from camera -> lookTarget; behind bench along sightline is +sin(viewYaw), +cos(viewYaw)
+        const viewYaw = Math.atan2(-lookDx, -lookDz);
+        const orbitYaw = viewYaw + swing + this.camYawOffset;
+        const camX = b.x + Math.sin(orbitYaw) * dist;
+        const camZ = b.z + Math.cos(orbitYaw) * dist;
+        const gY = Math.max(WATER_LEVEL + 0.6, this.sampleWalkY(camX, camZ, b.groundY));
+        const baseH = b.camHeightOffset ?? 15.0;
+        const camY = Math.max(
+          gY + 4.0,
+          b.groundY + baseH + Math.sin(this.sitCamAngle * 0.65) * 2.2 + Math.sin(this.camPitchOffset) * 6.0
+        );
+        _camDesired.set(camX, camY, camZ);
+        _lookTarget.set(b.camLookTarget.x, b.camLookTarget.y, b.camLookTarget.z);
+      } else {
+        this.sitCamAngle += dt * 0.14;
+        // Gently sweep in a wide panoramic arc facing the bench's scenic view + ocean/city
+        const swing = Math.sin(this.sitCamAngle) * 0.95;
+        const orbitYaw = b.headingRad + Math.PI + swing + this.camYawOffset;
+        const camX = b.x + Math.sin(orbitYaw) * dist;
+        const camZ = b.z + Math.cos(orbitYaw) * dist;
+        const gY = Math.max(WATER_LEVEL + 0.6, this.sampleWalkY(camX, camZ, b.groundY));
+        const camY = Math.max(
+          gY + 1.8,
+          b.groundY + 3.4 + Math.sin(this.sitCamAngle * 0.6) * 0.9 + Math.sin(this.camPitchOffset) * 4.5
+        );
+        _camDesired.set(camX, camY, camZ);
+        const bFx = -Math.sin(b.headingRad);
+        const bFz = -Math.cos(b.headingRad);
+        _lookTarget.set(b.x + bFx * 1.4, b.groundY + 1.45, b.z + bFz * 1.4);
+      }
       this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, 3.2, dt);
       this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, 3.2, dt);
       this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, 3.2, dt);
@@ -2772,27 +2995,55 @@ export class CityDriveEngine {
   private tick = () => {
     if (this.disposed) return;
     const now = performance.now();
+
+    // Optional frame-rate cap (smooth -1.2ms margin avoids halving on 60/120Hz displays)
+    if (!this.isSoftwareGl && this.maxFps > 0 && this.lastRenderTickMs > 0) {
+      const targetMs = 1000 / this.maxFps;
+      if (now - this.lastRenderTickMs < targetMs - 1.2) {
+        this.frameId = requestAnimationFrame(this.tick);
+        return;
+      }
+    }
+    this.lastRenderTickMs = now;
+
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
     this.lastTime = now;
-    this.elapsed += dt;
+    if (!this.paused) {
+      this.elapsed += dt;
+    }
 
-    if (this.playerMode === 'car') {
-      this.stepPhysics(dt);
-    } else if (this.playerMode === 'plane') {
-      this.stepFlight(dt);
-    } else {
-      this.stepOnFoot(dt);
+    const profiling = this.perfEnabled;
+    if (profiling) {
+      const frameDeltaMs = this.perfPrevTickStart > 0 ? now - this.perfPrevTickStart : dt * 1000;
+      this.perfPrevTickStart = now;
+      this.perfFrames += 1;
+      this.perfAccumMs += frameDeltaMs;
+      if (frameDeltaMs > this.perfPeakMs) this.perfPeakMs = frameDeltaMs;
+    }
+
+    const tPhys0 = profiling ? performance.now() : 0;
+    if (!this.paused && !this.titleScreenMode) {
+      if (this.playerMode === 'car') {
+        this.stepPhysics(dt);
+      } else if (this.playerMode === 'plane') {
+        this.stepFlight(dt);
+      } else {
+        this.stepOnFoot(dt);
+      }
     }
     // Keep parked aircraft strobe & ground shadow updated smoothly when out on foot / driving!
-    if (this.playerMode !== 'plane') {
+    if (!this.paused && this.playerMode !== 'plane') {
       this.propRpm = THREE.MathUtils.damp(this.propRpm, 0, 4.0, dt);
       if (this.propRpm > 0.01) {
         this.propAngle += dt * this.propRpm * 28;
       }
       this.plane.updateVisuals(this.propAngle, this.propRpm, this.elapsed, 0);
     }
+    if (profiling) this.perfPhysicsMs += performance.now() - tPhys0;
+
     // Smooth continuous automatic day-night cycle (throttled uniform updates for crisp FPS)
-    if (this.dayCycleMode !== 'paused') {
+    const tMood0 = profiling ? performance.now() : 0;
+    if (!this.paused && this.dayCycleMode !== 'paused') {
       const speedMult = this.dayCycleMode === 'auto4x' ? 4.0 : 1.0;
       this.dayTimeHours = (this.dayTimeHours + (dt * 24 * speedMult) / DAY_CYCLE_SECONDS) % 24;
       if (now - this.lastDayApplyTime > 120) {
@@ -2801,37 +3052,100 @@ export class CityDriveEngine {
         this.applyContinuousMood(sampled);
       }
     }
+    if (profiling) this.perfMoodMs += performance.now() - tMood0;
 
-    const px =
-      this.playerMode === 'car'
+    if (this.titleScreenMode) {
+      this.updateCamera(this.paused ? 0 : dt);
+    }
+
+    const px = this.titleScreenMode
+      ? _titleFocus.x
+      : this.playerMode === 'car'
         ? this.carX
         : this.playerMode === 'plane'
           ? this.planeX
           : this.charX;
-    const py =
-      this.playerMode === 'car'
+    const py = this.titleScreenMode
+      ? _titleFocus.y
+      : this.playerMode === 'car'
         ? this.carY
         : this.playerMode === 'plane'
           ? this.planeY
           : this.charY;
-    const pz =
-      this.playerMode === 'car'
+    const pz = this.titleScreenMode
+      ? _titleFocus.z
+      : this.playerMode === 'car'
         ? this.carZ
         : this.playerMode === 'plane'
           ? this.planeZ
           : this.charZ;
-    const pvx = this.playerMode === 'car' ? this.carVx : 0;
-    const pvz = this.playerMode === 'car' ? this.carVz : 0;
-    this.traffic.update(dt, this.elapsed, px, py, pz, pvx, pvz);
-    this.world.updateAnimation(this.elapsed, dt, px, pz);
-    this.sky.uniforms.uTime.value = this.elapsed;
-    this.updateCamera(dt);
-    this.updateSunPosition();
+    const pvx = this.playerMode === 'car' && !this.titleScreenMode && !this.paused ? this.carVx : 0;
+    const pvz = this.playerMode === 'car' && !this.titleScreenMode && !this.paused ? this.carVz : 0;
 
+    const tTraffic0 = profiling ? performance.now() : 0;
+    if (!this.paused) {
+      this.traffic.update(dt, this.elapsed, px, py, pz, pvx, pvz);
+    }
+    if (profiling) this.perfTrafficMs += performance.now() - tTraffic0;
+
+    const tWorld0 = profiling ? performance.now() : 0;
+    if (!this.paused) {
+      this.world.updateAnimation(this.elapsed, dt, px, pz);
+      this.sky.uniforms.uTime.value = this.elapsed;
+      if (!this.titleScreenMode) {
+        this.updateCamera(dt);
+      }
+    }
+    this.updateSunPosition();
+    if (profiling) this.perfWorldMs += performance.now() - tWorld0;
+
+    const tRender0 = profiling ? performance.now() : 0;
+    if (profiling) {
+      this.renderer.info.reset();
+    }
     if (this.composer && !this.isSoftwareGl) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
+    }
+    if (profiling) {
+      this.perfRenderMs += performance.now() - tRender0;
+      const sincePush = now - this.perfLastPush;
+      if (sincePush >= 300 && this.perfFrames > 0) {
+        const inv = 1 / this.perfFrames;
+        const avgFrameMs = this.perfAccumMs * inv;
+        const sizeVec = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+        this.callbacks.onPerfUpdate?.({
+          fps: avgFrameMs > 0.01 ? Math.round(1000 / avgFrameMs) : 0,
+          frameMs: avgFrameMs,
+          peakFrameMs: this.perfPeakMs,
+          physicsMs: this.perfPhysicsMs * inv,
+          trafficMs: this.perfTrafficMs * inv,
+          worldMs: this.perfWorldMs * inv,
+          moodMs: this.perfMoodMs * inv,
+          renderMs: this.perfRenderMs * inv,
+          drawCalls: this.renderer.info.render.calls,
+          triangles: this.renderer.info.render.triangles,
+          geometries: this.renderer.info.memory.geometries,
+          textures: this.renderer.info.memory.textures,
+          pixelRatio: this.renderer.getPixelRatio(),
+          renderW: sizeVec.x,
+          renderH: sizeVec.y,
+          bloomEnabled: this.bloomEnabled && !this.isSoftwareGl,
+          shadowsEnabled: this.shadowsEnabled && !this.isSoftwareGl,
+          lowDpr: this.lowDpr,
+          isSoftwareGl: this.isSoftwareGl,
+        });
+        this.perfFrames = 0;
+        this.perfAccumMs = 0;
+        this.perfPeakMs = 0;
+        this.perfPhysicsMs = 0;
+        this.perfTrafficMs = 0;
+        this.perfWorldMs = 0;
+        this.perfMoodMs = 0;
+        this.perfRenderMs = 0;
+        this.perfLastPush = now;
+      }
     }
 
     if (this.isSoftwareGl) {

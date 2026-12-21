@@ -13,7 +13,8 @@ export type KeybindAction =
   | 'interact'
   | 'music'
   | 'reset'
-  | 'toggleHud';
+  | 'toggleHud'
+  | 'fullscreen';
 
 export type KeybindMap = Record<KeybindAction, string>;
 
@@ -34,6 +35,7 @@ export const KEYBIND_LIST: KeybindMeta[] = [
   { action: 'camera', label: 'Kamera wechseln', group: 'Ansicht & Karte' },
   { action: 'cameraReset', label: 'Kamera zentrieren', group: 'Ansicht & Karte' },
   { action: 'toggleHud', label: 'HUD ein-/ausblenden', group: 'Ansicht & Karte' },
+  { action: 'fullscreen', label: 'Vollbild umschalten', group: 'Ansicht & Karte' },
   { action: 'headlights', label: 'Scheinwerfer', group: 'Fahrzeug & HUD' },
   { action: 'horn', label: 'Hupe', group: 'Fahrzeug & HUD' },
   { action: 'interact', label: 'Aus-/Einsteigen / Sitzen', group: 'Fahrzeug & HUD' },
@@ -57,6 +59,7 @@ export const DEFAULT_KEYBINDS: KeybindMap = {
   music: 'KeyM',
   reset: 'KeyR',
   toggleHud: 'KeyH',
+  fullscreen: 'KeyB',
 };
 
 /** Fallback secondary codes when not bound to another action */

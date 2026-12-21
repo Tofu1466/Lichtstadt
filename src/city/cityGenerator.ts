@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { batchStaticMeshes } from './meshBatcher';
 import { buildIslandArchitecture } from './architectureBuilder';
 import { BenchSpot, buildBeachArea } from './beachBuilder';
 import { createPedestrianSystem } from './characters';
@@ -22,6 +23,7 @@ import {
   ROUNDABOUT_OUTER_R,
   SUMMIT_TURNAROUND_R,
   WEST_HARBOR_CENTER,
+  hasMountainGuardrail,
 } from './islandTerrain';
 import { buildIslandNature } from './natureBuilder';
 import { buildWorldLandmarks } from './worldLandmarks';
@@ -154,11 +156,39 @@ function createEdgeBarrierGeo(
       indices.push(a, a + 1, b, a + 1, b + 1, b);
       indices.push(a + 1, a + 2, b + 1, a + 2, b + 2, b + 1);
       indices.push(a + 2, a + 3, b + 2, a + 3, b + 3, b + 2);
+      indices.push(a + 3, a, b + 3, a, b, b + 3); // bottom face
     } else {
       indices.push(a, b, a + 1, a + 1, b, b + 1);
       indices.push(a + 1, b + 1, a + 2, a + 2, b + 1, b + 2);
       indices.push(a + 2, b + 2, a + 3, a + 3, b + 2, b + 3);
+      indices.push(a, a + 3, b, a + 3, b + 3, b); // bottom face
     }
+  }
+
+  // Dedicated flat-normal solid end caps so barrier ends are never hollow/transparent
+  if (samples.length >= 2) {
+    const addCap = (sampleIdx: number, isStart: boolean) => {
+      const s = samples[sampleIdx];
+      const rInner = halfRoadW;
+      const rOuter = halfRoadW + thickness;
+      const ix = s.x + s.rx * side * rInner;
+      const iz = s.z + s.rz * side * rInner;
+      const ox = s.x + s.rx * side * rOuter;
+      const oz = s.z + s.rz * side * rOuter;
+      const y0 = s.y + bottomOffset;
+      const y1 = s.y + height;
+      const base = positions.length / 3;
+      positions.push(ix, y0, iz, ix, y1, iz, ox, y1, oz, ox, y0, oz);
+      // side=+1: U×R = +T; side=-1: U×(-R) = -T
+      const flip = (side === 1) === isStart;
+      if (flip) {
+        indices.push(base, base + 3, base + 2, base, base + 2, base + 1);
+      } else {
+        indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+      }
+    };
+    addCap(0, true);
+    addCap(samples.length - 1, false);
   }
 
   const geo = new THREE.BufferGeometry();
@@ -647,11 +677,11 @@ export function generateIslandWorld(
     group.add(apron);
   }
 
-  // Mountain road guardrails (stop cleanly outside the summit turnaround plaza!)
+  // Mountain road guardrails (exact same range as engine.ts collision via hasMountainGuardrail!)
   const mtnRoad = island.roads.find((r) => r.id === 'mountain_pass');
   if (mtnRoad) {
-    const railSamples = mtnRoad.samples.filter(
-      (s) => s.y > 15.0 && !isNearSummit(s.x, s.z, 1.8)
+    const railSamples = mtnRoad.samples.filter((s) =>
+      hasMountainGuardrail(s.x, s.y, s.z)
     );
     if (railSamples.length > 2) {
       const rL = trackGeo(createEdgeBarrierGeo(railSamples, -1, mtnRoad.width * 0.5 + 0.15, 0.95, 0.28, 0.3));
@@ -906,6 +936,8 @@ export function generateIslandWorld(
       lampPoolPositions.push(new THREE.Vector3(lx - sp.rx * side * 2.0, sp.y + 0.08, lz - sp.rz * side * 2.0));
     }
   }
+  batchStaticMeshes(bridgeGroup, { cellSize: 0, disposables });
+  batchStaticMeshes(viaductGroup, { cellSize: 0, disposables });
   group.add(viaductGroup);
 
   // --- 6. Instanced Markings ---
@@ -1182,11 +1214,11 @@ export function generateIslandWorld(
     group,
     island,
     colliders,
-    benches: beach.benches,
+    benches: [...beach.benches, ...arch.benches],
     miniMap,
     trafficLanes,
     spawnPoint: island.spawnPoint,
-    getExtraWalkY: beach.getSurfaceY,
+    getExtraWalkY: (x: number, z: number) => arch.getExtraWalkY(x, z) ?? beach.getSurfaceY(x, z),
     updateLighting,
     updateAnimation,
     dispose: () => {

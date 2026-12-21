@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { batchStaticMeshes } from './meshBatcher';
 
 export interface TrafficLightSpec {
   x: number;
@@ -365,10 +366,16 @@ export function buildRoadFurniture(
     setPhase(ewRedMat, ewYelMat, ewGrnMat, phases.ew);
   };
 
+  const batchResult = batchStaticMeshes(group, {
+    cellSize: 0,
+    disposables,
+  });
+
   return {
     group,
     updateAnimation,
     dispose: () => {
+      batchResult.dispose();
       for (const d of disposables) d.dispose();
     },
   };

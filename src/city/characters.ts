@@ -356,10 +356,17 @@ export function createPedestrianSystem(
     });
   }
 
+  const PED_VIEW_DIST_SQ = 185 * 185;
+
   const update = (elapsed: number, dt: number, playerX: number, playerZ: number) => {
     for (let i = 0; i < agents.length; i++) {
       const a = agents[i];
       if (a.kind === 'sit') {
+        const dx = a.rig.root.position.x - playerX;
+        const dz = a.rig.root.position.z - playerZ;
+        const vis = dx * dx + dz * dz < PED_VIEW_DIST_SQ;
+        a.rig.root.visible = vis;
+        if (!vis) continue;
         a.phase += dt;
         animateCharacter(a.rig, 'sit', a.phase + elapsed * 0.1);
         continue;
@@ -378,6 +385,9 @@ export function createPedestrianSystem(
         const fz = Math.cos(a.angle) * dirSign;
         a.rig.root.position.set(nx, a.groundY ?? CITY_Y, nz);
         a.rig.root.rotation.y = Math.atan2(-fx, -fz);
+        const vis = pDistSq < PED_VIEW_DIST_SQ;
+        a.rig.root.visible = vis;
+        if (!vis) continue;
         if (pauseMult > 0) {
           a.phase += dt * 7.2;
           animateCharacter(a.rig, 'walk', a.phase);
@@ -416,6 +426,10 @@ export function createPedestrianSystem(
       const fz = (p1.z - p0.z) * a.dir;
       a.rig.root.position.set(cx, cy, cz);
       a.rig.root.rotation.y = Math.atan2(-fx, -fz);
+
+      const vis = pDistSq < PED_VIEW_DIST_SQ;
+      a.rig.root.visible = vis;
+      if (!vis) continue;
 
       if (pauseMult > 0) {
         a.phase += dt * (4.4 * a.speed);

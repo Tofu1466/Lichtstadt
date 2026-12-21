@@ -397,19 +397,20 @@ export function buildIslandNature(
   };
 
   // --- 1. Expansive Animated PBR Ocean (snaps cleanly under player across 5.12 km map) ---
-  const oceanUniforms = { uTime: { value: 0 } };
+  const oceanUniforms = { uTime: { value: 0 }, uSunN: { value: 0.5 } };
   const oceanGeo = trackGeo(new THREE.PlaneGeometry(7200, 7200, 120, 120));
   oceanGeo.rotateX(-Math.PI / 2);
 
   const oceanMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0x0f2e44,
-      roughness: 0.24,
-      metalness: 0.35,
+      roughness: 0.44,
+      metalness: 0.16,
     })
   );
   oceanMat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = oceanUniforms.uTime;
+    shader.uniforms.uSunN = oceanUniforms.uSunN;
     shader.vertexShader =
       `uniform float uTime;\nvarying vec2 vOceanPos;\n` +
       shader.vertexShader.replace(
@@ -423,14 +424,15 @@ export function buildIslandNature(
          transformed.y += w1 + w2 + w3;`
       );
     shader.fragmentShader =
-      `uniform float uTime;\nvarying vec2 vOceanPos;\n` +
+      `uniform float uTime;\nuniform float uSunN;\nvarying vec2 vOceanPos;\n` +
       shader.fragmentShader.replace(
         '#include <color_fragment>',
         `#include <color_fragment>
          float shimmer = sin(vOceanPos.x * 0.075 + uTime * 1.25) * cos(vOceanPos.y * 0.085 - uTime * 1.05);
          float ripple = sin(vOceanPos.x * 0.18 - vOceanPos.y * 0.16 + uTime * 1.9);
          float swell = smoothstep(-0.2, 0.9, shimmer * 0.65 + ripple * 0.35);
-         diffuseColor.rgb = mix(diffuseColor.rgb * 0.88, diffuseColor.rgb * 1.28 + vec3(0.03, 0.06, 0.08), swell * 0.55);`
+         float nightDim = mix(0.18, 1.0, uSunN);
+         diffuseColor.rgb = mix(diffuseColor.rgb * 0.88, diffuseColor.rgb * mix(1.08, 1.26, uSunN) + vec3(0.02, 0.045, 0.06) * nightDim, swell * 0.48);`
       );
   };
   const oceanMesh = new THREE.Mesh(oceanGeo, oceanMat);
@@ -1054,7 +1056,9 @@ export function buildIslandNature(
     cHorizonTint.setHex(mood.skyHorizon);
     cOcean.lerp(cHorizonTint, 0.12);
     oceanMat.color.copy(cOcean);
-    oceanMat.roughness = THREE.MathUtils.lerp(0.19, 0.28, sunN);
+    oceanMat.roughness = THREE.MathUtils.lerp(0.62, 0.34, sunN);
+    oceanMat.metalness = THREE.MathUtils.lerp(0.06, 0.22, sunN);
+    oceanUniforms.uSunN.value = sunN;
   };
 
   const updateAnimation = (elapsed: number) => {

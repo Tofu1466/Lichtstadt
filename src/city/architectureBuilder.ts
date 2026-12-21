@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { batchStaticMeshes } from './meshBatcher';
 import { createSeededRandom, pick, randRange } from './random';
 import {
   AIRPORT_APRON,
@@ -26,6 +27,7 @@ import {
   VILLAGE_Y,
   WEST_HARBOR_CENTER,
 } from './islandTerrain';
+import type { BenchSpot } from './beachBuilder';
 import { CityTextureAtlas } from './textures';
 import { CityCollider, LightingMood } from './types';
 import { createVolumetricConeMaterial } from './volumetricLight';
@@ -33,6 +35,8 @@ import { createVolumetricConeMaterial } from './volumetricLight';
 export interface ArchitectureBuildResult {
   group: THREE.Group;
   colliders: CityCollider[];
+  benches: BenchSpot[];
+  getExtraWalkY: (x: number, z: number) => number | null;
   updateLighting: (mood: LightingMood) => void;
   updateAnimation: (elapsed: number) => void;
   dispose: () => void;
@@ -175,6 +179,8 @@ export function buildIslandArchitecture(
   const rng = createSeededRandom(1337);
   const group = new THREE.Group();
   const colliders: CityCollider[] = [];
+  const benches: BenchSpot[] = [];
+  const walkSurfaces: Array<(x: number, z: number) => number | null> = [];
   const disposables: Array<{ dispose: () => void }> = [];
   const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
     disposables.push(g);
@@ -2344,15 +2350,34 @@ export function buildIslandArchitecture(
       bg.add(seat, back, legL, legR);
       group.add(bg);
     };
-    addBench(eastEdge - 2.6, deckZ - 6.8);
-    addBench(eastEdge - 2.6, deckZ + 6.8);
+
+    const deckSurfaceY = deckTopY + 0.08;
+    const registerSummitBench = (id: string, bx: number, bz: number) => {
+      addBench(bx, bz);
+      benches.push({
+        id,
+        label: 'Gipfelblick',
+        x: bx,
+        groundY: deckSurfaceY,
+        seatY: deckSurfaceY + 0.52,
+        z: bz,
+        headingRad: -Math.PI / 2, // faces East (+X) directly toward Downtown City
+        camDist: 20.0,
+        camOrbitFromBack: true,
+        camHeightOffset: 15.0,
+        camLookTarget: { x: ROUNDABOUT_CENTER.x, y: 20, z: ROUNDABOUT_CENTER.z },
+        allowNpc: false,
+      });
+    };
+    registerSummitBench('summit_1', eastEdge - 2.6, deckZ - 6.8);
+    registerSummitBench('summit_2', eastEdge - 2.6, deckZ + 6.8);
 
     // Classic lookout binocular telescope pointing right toward Downtown City (-20, 18)
     {
       const tx = eastEdge - 1.4;
       const tz = deckZ + 1.2;
       const teleG = new THREE.Group();
-      teleG.position.set(tx, deckTopY + 0.08, tz);
+      teleG.position.set(tx, deckSurfaceY, tz);
       teleG.rotation.y = Math.atan2(-20 - tx, 18 - tz);
       const stand = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.08, 0.14, 1.32, 8)), trimMat);
       stand.position.y = 0.66;
@@ -2373,8 +2398,18 @@ export function buildIslandArchitecture(
       group.add(b, cap);
     }
 
-    // Protect the raised viewing balcony edge while keeping the entire circular asphalt plaza free!
-    registerBoxCollider(deckX + 1.6, deckZ, deckW - 2.6, deckD, 0, 'container', my, deckTopY + 1.1);
+    // Make the entire East viewing balcony walkable on foot!
+    walkSurfaces.push((x: number, z: number) => {
+      if (Math.abs(x - deckX) <= deckW * 0.5 && Math.abs(z - deckZ) <= deckD * 0.5) {
+        return deckSurfaceY;
+      }
+      return null;
+    });
+
+    // Thin outer railing colliders along East, North & South edges (West side stays wide open!)
+    registerBoxCollider(eastEdge, deckZ, 0.55, deckD, 0, 'container', my, deckTopY + 1.2);
+    registerBoxCollider(deckX, nEdge, deckW, 0.55, 0, 'container', my, deckTopY + 1.2);
+    registerBoxCollider(deckX, sEdge, deckW, 0.55, 0, 'container', my, deckTopY + 1.2);
 
     // B. Lookout Pavilion placed cleanly to the NORTH-EAST outside the turnaround road (zero overlap!)
     const px = mx + 17.5;
@@ -2853,12 +2888,46 @@ export function buildIslandArchitecture(
     }
   };
 
+  // Batch all static architecture meshes by material & 380m spatial cell (collapses ~2,500+ city draw calls → ~45–80)
+  const skipStaticBatch = new Set<THREE.Object3D>();
+  for (const r of radarDishes) skipStaticBatch.add(r);
+  for (const ab of airportBeacons) skipStaticBatch.add(ab);
+  for (const ws of windsocks) skipStaticBatch.add(ws);
+  if (lighthouseBeam) skipStaticBatch.add(lighthouseBeam);
+  for (const fr of fountainRings) skipStaticBatch.add(fr);
+  for (const mb of mooredBoats) {
+    skipStaticBatch.add(mb);
+    batchStaticMeshes(mb, { cellSize: 0, disposables });
+  }
+  for (const s of activeShips) skipStaticBatch.add(s.group);
+  for (const c of animatedCranes) {
+    skipStaticBatch.add(c.trolley);
+    skipStaticBatch.add(c.quayExportSlot);
+    skipStaticBatch.add(c.quayImportSlot);
+  }
+  const batchResult = batchStaticMeshes(group, {
+    cellSize: 700,
+    skipObjects: skipStaticBatch,
+    disposables,
+  });
+
+  const getExtraWalkY = (x: number, z: number): number | null => {
+    for (let i = 0; i < walkSurfaces.length; i++) {
+      const y = walkSurfaces[i](x, z);
+      if (y !== null) return y;
+    }
+    return null;
+  };
+
   return {
     group,
     colliders,
+    benches,
+    getExtraWalkY,
     updateLighting,
     updateAnimation,
     dispose: () => {
+      batchResult.dispose();
       for (const d of disposables) d.dispose();
     },
   };
