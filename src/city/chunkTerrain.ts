@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 import {
   IslandModel,
-  NORTH_TUNNEL,
   QUARRY_CENTER,
   TERRAIN_CHUNK_SIZE,
   TERRAIN_WORLD_D,
   TERRAIN_WORLD_W,
+  TUNNEL_BRANCHES,
+  getTunnelCurve,
+  projectOntoTunnel,
 } from './islandTerrain';
 import { CityTextureAtlas } from './textures';
 
@@ -32,6 +34,42 @@ const LOD0_SEGS = 32;
 const LOD1_SEGS = 8;
 const SKIRT_DROP = 4.5;
 
+const OPEN_PORTALS = TUNNEL_BRANCHES.flatMap((t) => {
+  const c = getTunnelCurve(t);
+  const list: Array<{
+    px: number;
+    pz: number;
+    outFx: number;
+    outFz: number;
+    halfW: number;
+    floorY: number;
+    roofY: number;
+  }> = [];
+  if (t.openStart) {
+    list.push({
+      px: t.x0,
+      pz: t.z0,
+      outFx: -c.startTanX,
+      outFz: -c.startTanZ,
+      halfW: t.halfW,
+      floorY: t.y0,
+      roofY: t.y0 + t.clearH,
+    });
+  }
+  if (t.openEnd) {
+    list.push({
+      px: t.x1,
+      pz: t.z1,
+      outFx: c.endTanX,
+      outFz: c.endTanZ,
+      halfW: t.halfW,
+      floorY: t.y1,
+      roofY: t.y1 + t.clearH,
+    });
+  }
+  return list;
+});
+
 function buildChunkGeometry(
   island: IslandModel,
   centerX: number,
@@ -49,21 +87,34 @@ function buildChunkGeometry(
   const uvs = new Float32Array(totalVerts * 2);
   const half = size * 0.5;
   const step = size / segs;
+  const openPortals = OPEN_PORTALS;
 
-  const tunnelZ = NORTH_TUNNEL.z;
-  const tunnelMinX = NORTH_TUNNEL.minX;
-  const tunnelMaxX = NORTH_TUNNEL.maxX;
-  const tunnelHW = NORTH_TUNNEL.halfW;
-  const tunnelFloor = NORTH_TUNNEL.floorY;
+  const isInPortalMouth = (wx: number, wz: number, insideDepth = 16, outsideDepth = 8, sidePad = 2.5): boolean => {
+    for (let i = 0; i < openPortals.length; i++) {
+      const p = openPortals[i];
+      const dx = wx - p.px;
+      const dz = wz - p.pz;
+      const outProj = dx * p.outFx + dz * p.outFz;
+      const sideProj = Math.abs(-dx * p.outFz + dz * p.outFx);
+      if (outProj >= -insideDepth && outProj <= outsideDepth && sideProj <= p.halfW + sidePad) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const sampleH = (wx: number, wz: number): number => {
     let h = island.terrainHeightAt(wx, wz);
-    // Keep approach ground cleanly flush beneath the road right up to both tunnel portals
-    if (Math.abs(wz - tunnelZ) <= tunnelHW + 5.5) {
-      const inWestApron = wx >= tunnelMinX - 36 && wx <= tunnelMinX + 2;
-      const inEastApron = wx >= tunnelMaxX - 2 && wx <= tunnelMaxX + 36;
-      if (inWestApron || inEastApron) {
-        h = Math.min(h, tunnelFloor - 0.14);
+    // Keep approach ground cleanly flush beneath the road & wing walls right up to all 3 curved open tunnel portals
+    for (let i = 0; i < openPortals.length; i++) {
+      const p = openPortals[i];
+      const dx = wx - p.px;
+      const dz = wz - p.pz;
+      const outProj = dx * p.outFx + dz * p.outFz;
+      const sideProj = Math.abs(-dx * p.outFz + dz * p.outFx);
+      const flareSide = outProj > 4.0 ? Math.min(7.5, 2.8 + (outProj - 4.0) * 0.45) : 2.8;
+      if (sideProj <= p.halfW + flareSide && outProj >= 1.2 && outProj <= 38) {
+        h = Math.min(h, p.floorY - 0.16);
       }
     }
     return h;
@@ -89,116 +140,135 @@ function buildChunkGeometry(
     }
   }
 
-  // Indices for main grid — replace the two 10m LOD0 quads at each tunnel portal with a terrain brow meeting the lintel
+  // Adaptive 8x8 micro-grid subdivision strictly on LOD0 quads overlapping an open portal mouth
+  // so terrain wraps pier wings tightly with zero T-junction cracks and zero large cliff holes!
   const isLod0 = segs >= 24;
-  const browY = NORTH_TUNNEL.roofY + 1.4;
   const indices: number[] = [];
+  const subdivideMask = new Uint8Array(segs * segs);
+  if (isLod0) {
+    for (let iz = 0; iz < segs; iz++) {
+      const quadCz = centerZ - half + (iz + 0.5) * step;
+      for (let ix = 0; ix < segs; ix++) {
+        const quadCx = centerX - half + (ix + 0.5) * step;
+        if (isInPortalMouth(quadCx, quadCz, 12.0, 16.0, 9.0)) {
+          subdivideMask[iz * segs + ix] = 1;
+        }
+      }
+    }
+  }
+
   const extraPos: number[] = [];
   const extraNorm: number[] = [];
   const extraUv: number[] = [];
-  const addExtraVert = (
-    lx: number,
-    y: number,
-    lz: number,
-    nx: number,
-    ny: number,
-    nz: number,
-    u: number,
-    v: number
-  ): number => {
-    const idx = totalVerts + extraPos.length / 3;
-    extraPos.push(lx, y, lz);
-    extraNorm.push(nx, ny, nz);
-    extraUv.push(u, v);
-    return idx;
+  const SUB = 8;
+
+  const isDoorwayMicroQuad = (wx: number, wz: number, minCornerY: number): boolean => {
+    for (let i = 0; i < openPortals.length; i++) {
+      const p = openPortals[i];
+      const dx = wx - p.px;
+      const dz = wz - p.pz;
+      const outProj = dx * p.outFx + dz * p.outFz;
+      const sideProj = Math.abs(-dx * p.outFz + dz * p.outFx);
+      if (
+        outProj >= -4.2 &&
+        outProj <= 9.0 &&
+        sideProj <= p.halfW + 0.5 &&
+        minCornerY < p.roofY + 0.2
+      ) {
+        return true;
+      }
+    }
+    return false;
   };
 
   for (let iz = 0; iz < segs; iz++) {
-    const quadCz = centerZ - half + (iz + 0.5) * step;
-    const inTunnelZ = Math.abs(quadCz - tunnelZ) < tunnelHW;
     for (let ix = 0; ix < segs; ix++) {
       const a = iz * stride + ix;
       const b = a + stride;
       const c = b + 1;
       const d = a + 1;
 
-      if (isLod0 && inTunnelZ) {
-        const quadCx = centerX - half + (ix + 0.5) * step;
-        const inWestMouth = quadCx > tunnelMinX && quadCx < tunnelMinX + 10.5;
-        const inEastMouth = quadCx > tunnelMaxX - 10.5 && quadCx < tunnelMaxX;
-        if (inWestMouth) {
-          const yd = positions[d * 3 + 1];
-          const yc = positions[c * 3 + 1];
-          const sx0 = Math.max(0.25, (yd - browY) / step);
-          const sx1 = Math.max(0.25, (yc - browY) / step);
-          const l0 = Math.hypot(sx0, 1);
-          const l1 = Math.hypot(sx1, 1);
-          const aBrow = addExtraVert(
-            positions[a * 3],
-            browY,
-            positions[a * 3 + 2],
-            -sx0 / l0,
-            1 / l0,
-            0,
-            uvs[a * 2],
-            uvs[a * 2 + 1]
-          );
-          const bBrow = addExtraVert(
-            positions[b * 3],
-            browY,
-            positions[b * 3 + 2],
-            -sx1 / l1,
-            1 / l1,
-            0,
-            uvs[b * 2],
-            uvs[b * 2 + 1]
-          );
-          indices.push(aBrow, bBrow, d, bBrow, c, d);
-          if (quadCz < tunnelZ) {
-            indices.push(a, d, aBrow, a, aBrow, d);
-          } else {
-            indices.push(b, bBrow, c, b, c, bBrow);
-          }
-          continue;
-        }
-        if (inEastMouth) {
-          const ya = positions[a * 3 + 1];
-          const yb = positions[b * 3 + 1];
-          const sx0 = Math.max(0.25, (ya - browY) / step);
-          const sx1 = Math.max(0.25, (yb - browY) / step);
-          const l0 = Math.hypot(sx0, 1);
-          const l1 = Math.hypot(sx1, 1);
-          const cBrow = addExtraVert(
-            positions[c * 3],
-            browY,
-            positions[c * 3 + 2],
-            sx1 / l1,
-            1 / l1,
-            0,
-            uvs[c * 2],
-            uvs[c * 2 + 1]
-          );
-          const dBrow = addExtraVert(
-            positions[d * 3],
-            browY,
-            positions[d * 3 + 2],
-            sx0 / l0,
-            1 / l0,
-            0,
-            uvs[d * 2],
-            uvs[d * 2 + 1]
-          );
-          indices.push(a, b, dBrow, b, cBrow, dBrow);
-          if (quadCz < tunnelZ) {
-            indices.push(a, d, dBrow, a, dBrow, d);
-          } else {
-            indices.push(b, cBrow, c, b, c, cBrow);
-          }
-          continue;
+      if (!subdivideMask[iz * segs + ix]) {
+        indices.push(a, b, d, b, c, d);
+        continue;
+      }
+
+      const subN = SUB + 1;
+      const subVertIdx = new Int32Array(subN * subN);
+      const subWest = ix > 0 && subdivideMask[iz * segs + (ix - 1)] === 1;
+      const subEast = ix < segs - 1 && subdivideMask[iz * segs + (ix + 1)] === 1;
+      const subNorth = iz > 0 && subdivideMask[(iz - 1) * segs + ix] === 1;
+      const subSouth = iz < segs - 1 && subdivideMask[(iz + 1) * segs + ix] === 1;
+
+      const x0 = positions[a * 3];
+      const z0 = positions[a * 3 + 2];
+
+      const pushLerpCorner = (i0: number, i1: number, t: number): number => {
+        const vi = totalVerts + extraPos.length / 3;
+        const px = positions[i0 * 3] + (positions[i1 * 3] - positions[i0 * 3]) * t;
+        const py = positions[i0 * 3 + 1] + (positions[i1 * 3 + 1] - positions[i0 * 3 + 1]) * t;
+        const pz = positions[i0 * 3 + 2] + (positions[i1 * 3 + 2] - positions[i0 * 3 + 2]) * t;
+        let nx = normals[i0 * 3] + (normals[i1 * 3] - normals[i0 * 3]) * t;
+        let ny = normals[i0 * 3 + 1] + (normals[i1 * 3 + 1] - normals[i0 * 3 + 1]) * t;
+        let nz = normals[i0 * 3 + 2] + (normals[i1 * 3 + 2] - normals[i0 * 3 + 2]) * t;
+        const nl = Math.hypot(nx, ny, nz) || 1;
+        nx /= nl; ny /= nl; nz /= nl;
+        extraPos.push(px, py, pz);
+        extraNorm.push(nx, ny, nz);
+        extraUv.push(
+          uvs[i0 * 2] + (uvs[i1 * 2] - uvs[i0 * 2]) * t,
+          uvs[i0 * 2 + 1] + (uvs[i1 * 2 + 1] - uvs[i0 * 2 + 1]) * t
+        );
+        return vi;
+      };
+
+      for (let sj = 0; sj <= SUB; sj++) {
+        const fj = sj / SUB;
+        const lz = z0 + fj * step;
+        const wz = centerZ + lz;
+        for (let si = 0; si <= SUB; si++) {
+          const fi = si / SUB;
+          if (si === 0 && sj === 0) { subVertIdx[sj * subN + si] = a; continue; }
+          if (si === 0 && sj === SUB) { subVertIdx[sj * subN + si] = b; continue; }
+          if (si === SUB && sj === SUB) { subVertIdx[sj * subN + si] = c; continue; }
+          if (si === SUB && sj === 0) { subVertIdx[sj * subN + si] = d; continue; }
+
+          // Clamp edges adjoining non-subdivided 10m quads to their exact straight linear edge (0 T-junctions!)
+          if (si === 0 && !subWest) { subVertIdx[sj * subN + si] = pushLerpCorner(a, b, fj); continue; }
+          if (si === SUB && !subEast) { subVertIdx[sj * subN + si] = pushLerpCorner(d, c, fj); continue; }
+          if (sj === 0 && !subNorth) { subVertIdx[sj * subN + si] = pushLerpCorner(a, d, fi); continue; }
+          if (sj === SUB && !subSouth) { subVertIdx[sj * subN + si] = pushLerpCorner(b, c, fi); continue; }
+
+          const lx = x0 + fi * step;
+          const wx = centerX + lx;
+          const y = sampleH(wx, wz);
+          const n = island.getTerrainNormal(wx, wz);
+          const vi = totalVerts + extraPos.length / 3;
+          extraPos.push(lx, y, lz);
+          extraNorm.push(n.x, n.y, n.z);
+          extraUv.push(wx / 64, wz / 64);
+          subVertIdx[sj * subN + si] = vi;
         }
       }
 
-      indices.push(a, b, d, b, c, d);
+      const getY = (vi: number) =>
+        vi < totalVerts ? positions[vi * 3 + 1] : extraPos[(vi - totalVerts) * 3 + 1];
+
+      for (let sj = 0; sj < SUB; sj++) {
+        const mCz = centerZ + z0 + ((sj + 0.5) / SUB) * step;
+        for (let si = 0; si < SUB; si++) {
+          const mCx = centerX + x0 + ((si + 0.5) / SUB) * step;
+          const sa = subVertIdx[sj * subN + si];
+          const sb = subVertIdx[(sj + 1) * subN + si];
+          const sc = subVertIdx[(sj + 1) * subN + (si + 1)];
+          const sd = subVertIdx[sj * subN + (si + 1)];
+          const minY = Math.min(getY(sa), getY(sb), getY(sc), getY(sd));
+          if (isDoorwayMicroQuad(mCx, mCz, minY)) {
+            continue;
+          }
+          indices.push(sa, sb, sd, sb, sc, sd);
+        }
+      }
     }
   }
 
@@ -223,14 +293,19 @@ function buildChunkGeometry(
       const t1 = edgeIndices[i + 1];
       const midWx = centerX + (positions[t0 * 3] + positions[t1 * 3]) * 0.5;
       const midWz = centerZ + (positions[t0 * 3 + 2] + positions[t1 * 3 + 2]) * 0.5;
-      // Never emit downward chunk skirts across the z=-480 mountain tunnel bore/mouth seams
-      if (
-        Math.abs(midWz - tunnelZ) < 16 &&
-        midWx >= tunnelMinX - 24 &&
-        midWx <= tunnelMaxX + 24
-      ) {
-        continue;
+      // Never emit downward chunk skirts across any tunnel bore or portal mouth seam
+      let skipSkirt = false;
+      if (isInPortalMouth(midWx, midWz, 28, 22, 8)) skipSkirt = true;
+      if (!skipSkirt) {
+        for (const t of TUNNEL_BRANCHES) {
+          const tp = projectOntoTunnel(t, midWx, midWz);
+          if (tp.along >= -10 && tp.along <= tp.frame.length + 10 && Math.abs(tp.side) <= t.halfW + 10) {
+            skipSkirt = true;
+            break;
+          }
+        }
       }
+      if (skipSkirt) continue;
       const b0 = base + i;
       const b1 = base + i + 1;
       if (flip) {
@@ -264,11 +339,9 @@ function buildChunkGeometry(
     finalPos = new Float32Array((totalVerts + extraCount) * 3);
     finalPos.set(positions);
     finalPos.set(extraPos, totalVerts * 3);
-
     finalNorm = new Float32Array((totalVerts + extraCount) * 3);
     finalNorm.set(normals);
     finalNorm.set(extraNorm, totalVerts * 3);
-
     finalUv = new Float32Array((totalVerts + extraCount) * 2);
     finalUv.set(uvs);
     finalUv.set(extraUv, totalVerts * 2);
@@ -283,12 +356,16 @@ function buildChunkGeometry(
   return geo;
 }
 
-function createTerrainSplatMaterial(atlas: CityTextureAtlas): THREE.MeshStandardMaterial {
+export function createTerrainSplatMaterial(
+  atlas: CityTextureAtlas,
+  side: THREE.Side = THREE.FrontSide
+): THREE.MeshStandardMaterial {
   const mat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: atlas.terrainDetailMap,
     roughness: 0.94,
     metalness: 0.02,
+    side,
   });
 
   mat.onBeforeCompile = (shader) => {
@@ -328,8 +405,9 @@ function createTerrainSplatMaterial(atlas: CityTextureAtlas): THREE.MeshStandard
          vec3 cForest = vec3(0.11, 0.21, 0.085);
          vec3 cForestHumus = vec3(0.13, 0.105, 0.062);
          vec3 cHill = vec3(0.16, 0.26, 0.16);
-         vec3 cCliff = mix(vec3(0.28, 0.27, 0.25), vec3(0.39, 0.37, 0.33), strata);
-         vec3 cPeak = vec3(0.38, 0.37, 0.34);
+         vec3 cCliff = mix(vec3(0.28, 0.27, 0.25), vec3(0.41, 0.39, 0.35), strata);
+         vec3 cPeak = vec3(0.42, 0.41, 0.39);
+         vec3 cSnow = vec3(0.84, 0.87, 0.91);
          vec3 cQuarry = mix(vec3(0.50, 0.46, 0.39), vec3(0.62, 0.57, 0.48), strata * 0.7 + nMid * 0.3);
 
          // Keep northern inland terrain lush green rather than beach sand
@@ -348,21 +426,28 @@ function createTerrainSplatMaterial(atlas: CityTextureAtlas): THREE.MeshStandard
          } else if (ty < 4.5) {
            baseCol = mix(cSand, cMeadow, smoothstep(2.4, 4.4, ty));
            baseCol = mix(baseCol, cMeadow, inlandGreen);
-         } else if (ty < 18.0) {
-           baseCol = mix(cMeadow, cHill, smoothstep(4.5, 18.0, ty));
+         } else if (ty < 36.0) {
+           baseCol = mix(cMeadow, cHill, smoothstep(4.5, 36.0, ty));
+         } else if (ty < 108.0) {
+           baseCol = mix(cHill, cCliff, smoothstep(36.0, 108.0, ty) * 0.82);
          } else {
-           baseCol = mix(cHill, cPeak, smoothstep(18.0, 44.0, ty) * 0.7);
+           baseCol = mix(cCliff, cPeak, smoothstep(108.0, 150.0, ty) * 0.85);
          }
 
          // Northern woodland rich mossy pine-needle humus floor tint (strictly edge0 < edge1!)
-         float forestMask = smoothstep(200.0, 390.0, -txz.y) * smoothstep(1.8, 4.2, ty);
+         float forestMask = smoothstep(200.0, 390.0, -txz.y) * smoothstep(1.8, 4.2, ty) * (1.0 - smoothstep(65.0, 105.0, ty));
          float humusPatch = smoothstep(-0.25, 0.55, nMacro * 0.7 + nMid * 0.5);
          vec3 forestCol = mix(cForest, cForestHumus, humusPatch * 0.45);
          baseCol = mix(baseCol, forestCol, forestMask * 0.88);
 
          // Steep rock cliffs with horizontal strata
-         float cliffMask = smoothstep(0.08, 0.28, slope) * smoothstep(0.8, 2.4, ty);
+         float cliffMask = smoothstep(0.11, 0.34, slope) * smoothstep(2.0, 6.0, ty);
          baseCol = mix(baseCol, cCliff, cliffMask);
+
+         // High-alpine frost & snow dusting on upper crests & gentler summit ledges
+         float snowLine = smoothstep(140.0, 174.0, ty + nMacro * 12.0 + nMid * 5.0);
+         float snowHold = 1.0 - smoothstep(0.28, 0.62, slope);
+         baseCol = mix(baseCol, cSnow, snowLine * snowHold * 0.82);
 
          // Pale crushed limestone & gravel around the Quarry (Steinbruch)
          float qDist = length(txz - uQuarryPos);
@@ -427,39 +512,69 @@ export function createChunkedTerrain(
     return mesh;
   };
 
+  const LOD0_RADIUS_SQ = LOD0_RADIUS * LOD0_RADIUS;
+  const LOD1_RADIUS_SQ = LOD1_RADIUS * LOD1_RADIUS;
+  const HIDE_RADIUS_SQ = HIDE_RADIUS * HIDE_RADIUS;
+  let lastUpdateX = Number.NaN;
+  let lastUpdateZ = Number.NaN;
+  let hasPendingBuilds = true;
+
   const update = (fx: number, fz: number, budget = 2) => {
+    if (!hasPendingBuilds && !Number.isNaN(lastUpdateX)) {
+      const dx = fx - lastUpdateX;
+      const dz = fz - lastUpdateZ;
+      if (dx * dx + dz * dz < 18 * 18) return;
+    }
+    lastUpdateX = fx;
+    lastUpdateZ = fz;
+    hasPendingBuilds = false;
+
     let remaining = budget;
 
-    // Sort candidates close-first when building so near terrain always upgrades first
+    // Update visible LOD chunks and defer any over-budget builds cleanly across frames
     for (let i = 0; i < chunks.length; i++) {
       const ch = chunks[i];
-      const dist = Math.hypot(ch.worldX - fx, ch.worldZ - fz);
+      const dx = ch.worldX - fx;
+      const dz = ch.worldZ - fz;
+      const d2 = dx * dx + dz * dz;
 
-      if (dist > HIDE_RADIUS) {
+      if (d2 > HIDE_RADIUS_SQ) {
         if (ch.lod0) ch.lod0.visible = false;
         if (ch.lod1) ch.lod1.visible = false;
         continue;
       }
 
-      if (dist <= LOD0_RADIUS) {
-        if (!ch.lod0 && remaining > 0) {
-          ensureLodMesh(ch, 0);
-          remaining--;
+      if (d2 <= LOD0_RADIUS_SQ) {
+        if (!ch.lod0) {
+          if (remaining > 0) {
+            ensureLodMesh(ch, 0);
+            remaining--;
+          } else {
+            hasPendingBuilds = true;
+          }
         }
         if (ch.lod0) {
           ch.lod0.visible = true;
           if (ch.lod1) ch.lod1.visible = false;
         } else {
-          if (!ch.lod1 && remaining > 0) {
-            ensureLodMesh(ch, 1);
-            remaining--;
+          if (!ch.lod1) {
+            if (remaining > 0) {
+              ensureLodMesh(ch, 1);
+              remaining--;
+            } else {
+              hasPendingBuilds = true;
+            }
           }
           if (ch.lod1) ch.lod1.visible = true;
         }
-      } else if (dist <= LOD1_RADIUS) {
-        if (!ch.lod1 && remaining > 0) {
-          ensureLodMesh(ch, 1);
-          remaining--;
+      } else if (d2 <= LOD1_RADIUS_SQ) {
+        if (!ch.lod1) {
+          if (remaining > 0) {
+            ensureLodMesh(ch, 1);
+            remaining--;
+          } else {
+            hasPendingBuilds = true;
+          }
         }
         if (ch.lod1) {
           ch.lod1.visible = true;

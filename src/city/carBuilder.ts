@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { CityTextureAtlas } from './textures';
 import { createVolumetricConeMaterial } from './volumetricLight';
+import { ConformingGrid, createConformingQuadGrid } from './groundLightProjection';
 
 export interface PlayerCar {
   root: THREE.Group;
@@ -10,6 +11,9 @@ export interface PlayerCar {
   headlightSpots: THREE.SpotLight[];
   headlightCones: THREE.Mesh[];
   headlightPool: THREE.Mesh;
+  headlightGrid: ConformingGrid;
+  brakeGlowGrid: ConformingGrid;
+  contactShadowGrid: ConformingGrid;
   headlightBarMat: THREE.MeshBasicMaterial;
   taillightBarMat: THREE.MeshBasicMaterial;
   brakeGlowMat: THREE.MeshBasicMaterial;
@@ -252,8 +256,9 @@ export function createPlayerCar(atlas: CityTextureAtlas, initialColorHex: number
   tl.position.set(0, 0.72, 2.27);
   bodyPivot.add(tl);
 
-  // Soft red taillight glow pool on road behind car
-  const brakeGlowGeo = trackGeo(new THREE.PlaneGeometry(4.2, 3.6));
+  // Soft red taillight glow pool on road behind car (dynamically conformed to road/terrain!)
+  const brakeGlowGrid = createConformingQuadGrid(4, 4, 4.2, -4.9, -1.3, 0.05);
+  trackGeo(brakeGlowGrid.geometry);
   const brakeGlowMat = trackMat(
     new THREE.MeshBasicMaterial({
       map: atlas.lampPoolMap,
@@ -262,28 +267,29 @@ export function createPlayerCar(atlas: CityTextureAtlas, initialColorHex: number
       opacity: 0.28,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
+      vertexColors: true,
       polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
     })
   );
-  const brakeGlow = new THREE.Mesh(brakeGlowGeo, brakeGlowMat);
-  brakeGlow.rotation.x = -Math.PI / 2;
-  brakeGlow.position.set(0, 0.05, 3.1);
+  const brakeGlow = new THREE.Mesh(brakeGlowGrid.geometry, brakeGlowMat);
+  brakeGlow.frustumCulled = false;
   root.add(brakeGlow);
 
-  // 8. Real SpotLight headlights + Fresnel-faded volumetric headlight beams + subtle road sheen pool
+  // 8. Real SpotLight headlights + Fresnel-faded volumetric headlight beams + conforming road sheen pool
   const headlightSpots: THREE.SpotLight[] = [];
   const headlightCones: THREE.Mesh[] = [];
-  const coneGeo = trackGeo(new THREE.ConeGeometry(2.35, 22, 24, 1, true));
+  const coneGeo = trackGeo(new THREE.ConeGeometry(1.9, 16.5, 24, 1, true));
   coneGeo.rotateX(Math.PI / 2);
-  coneGeo.translate(0, 0, -11);
+  coneGeo.translate(0, 0, -8.25);
   const coneMat = trackMat(
     createVolumetricConeMaterial({
       color: 0xffefc9,
-      opacity: 0.14,
+      opacity: 0.13,
       edgePower: 2.9,
-      falloff: 1.7,
+      falloff: 2.0,
+      endSoft: 0.30,
     })
   );
 
@@ -292,22 +298,23 @@ export function createPlayerCar(atlas: CityTextureAtlas, initialColorHex: number
     const spot = new THREE.SpotLight(0xfff2d4, 68, 95, Math.PI / 4.0, 0.92, 1.44);
     spot.position.set(sx, 0.96, -2.28);
     const target = new THREE.Object3D();
-    target.position.set(sx * 1.45, 0.22, -26);
+    target.position.set(sx * 1.45, 0.34, -26);
     bodyPivot.add(target);
     spot.target = target;
     bodyPivot.add(spot);
     headlightSpots.push(spot);
 
     const cone = new THREE.Mesh(coneGeo, coneMat);
-    cone.position.set(sx, 0.6, -2.26);
-    cone.rotation.x = 0.028;
-    cone.rotation.y = sx < 0 ? 0.045 : -0.045;
+    cone.position.set(sx, 0.58, -2.26);
+    cone.rotation.x = -0.018;
+    cone.rotation.y = sx < 0 ? 0.042 : -0.042;
     bodyPivot.add(cone);
     headlightCones.push(cone);
   }
 
-  // Subtle wet-asphalt glow sheen matched tightly to headlamps at bumper (0.12 * 5.5 = 0.66m), fanning gently outward
-  const hlPoolGeo = trackGeo(new THREE.PlaneGeometry(11.0, 30));
+  // Conforming wet-asphalt headlight projection grid matched to headlamps & terrain/road slope
+  const headlightGrid = createConformingQuadGrid(6, 10, 11.0, 1.9, 31.9, 0.06);
+  trackGeo(headlightGrid.geometry);
   const hlPoolMat = trackMat(
     new THREE.MeshBasicMaterial({
       map: atlas.headlightPoolMap,
@@ -315,14 +322,14 @@ export function createPlayerCar(atlas: CityTextureAtlas, initialColorHex: number
       opacity: 0.24,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
+      vertexColors: true,
       polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
     })
   );
-  const headlightPool = new THREE.Mesh(hlPoolGeo, hlPoolMat);
-  headlightPool.rotation.x = -Math.PI / 2;
-  headlightPool.position.set(0, 0.06, -16.9);
+  const headlightPool = new THREE.Mesh(headlightGrid.geometry, hlPoolMat);
+  headlightPool.frustumCulled = false;
   root.add(headlightPool);
 
   // 9. Four articulated wheels (tire + metallic multi-spoke rim + disc + caliper)
@@ -371,22 +378,23 @@ export function createPlayerCar(atlas: CityTextureAtlas, initialColorHex: number
     wheelRollers.push(roller);
   }
 
-  // 10. Soft radial contact shadow beneath chassis so car never looks floating
-  const shadowGeo = trackGeo(new THREE.PlaneGeometry(3.4, 6.2));
+  // 10. Soft radial contact shadow beneath chassis (conformed to ground crests/curbs!)
+  const contactShadowGrid = createConformingQuadGrid(4, 5, 3.4, -3.1, 3.1, 0.03);
+  trackGeo(contactShadowGrid.geometry);
   const shadowMat = trackMat(
     new THREE.MeshBasicMaterial({
       map: atlas.contactShadowMap,
       transparent: true,
       opacity: 0.72,
       depthWrite: false,
+      vertexColors: true,
       polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
     })
   );
-  const contactShadow = new THREE.Mesh(shadowGeo, shadowMat);
-  contactShadow.rotation.x = -Math.PI / 2;
-  contactShadow.position.y = 0.03;
+  const contactShadow = new THREE.Mesh(contactShadowGrid.geometry, shadowMat);
+  contactShadow.frustumCulled = false;
   root.add(contactShadow);
 
   return {
@@ -397,6 +405,9 @@ export function createPlayerCar(atlas: CityTextureAtlas, initialColorHex: number
     headlightSpots,
     headlightCones,
     headlightPool,
+    headlightGrid,
+    brakeGlowGrid,
+    contactShadowGrid,
     headlightBarMat,
     taillightBarMat,
     brakeGlowMat,

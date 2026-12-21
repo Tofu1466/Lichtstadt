@@ -233,6 +233,38 @@ export interface TunnelSpec {
   roofY: number;
 }
 
+export interface TunnelCurvePoint {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface TunnelBranchSpec {
+  id: string;
+  x0: number;
+  z0: number;
+  x1: number;
+  z1: number;
+  y0: number;
+  y1: number;
+  /** Optional 3D spline control points from start to end for curved alpine tunnels */
+  waypoints?: TunnelCurvePoint[];
+  halfW: number;
+  clearH: number;
+  /** True when the start end opens out of the mountain side with a portal headwall */
+  openStart: boolean;
+  /** True when the end opens out of the mountain side with a portal headwall */
+  openEnd: boolean;
+  /** Optional junction gap along a side wall where another tunnel branch joins this bore */
+  junctionGap?: {
+    /** Signed side: -1 = left (-rightVec), +1 = right (+rightVec) */
+    side: -1 | 1;
+    /** Start & end distance along branch centerline from start portal */
+    startAlong: number;
+    endAlong: number;
+  };
+}
+
 export interface CityCollider {
   minX: number;
   maxX: number;
@@ -251,6 +283,8 @@ export interface CityCollider {
   baseY?: number;
   /** Optional max Y so car can drive under elevated beams if needed */
   maxY?: number;
+  /** Optional: blocks vehicles only, allowing pedestrians on foot to pass onto terraces/steps */
+  carOnly?: boolean;
 }
 
 export interface Point2D {

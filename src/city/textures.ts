@@ -95,31 +95,50 @@ function buildAsphalt(anisotropy: number) {
     ctxR.fillRect(x, y, 3, 3);
   }
 
-  // Smooth damp puddle patches (soft sheen, never mirror-zero roughness!)
+  // Smooth damp puddle patches wrapped seamlessly across tile boundaries
   for (let i = 0; i < 20; i++) {
     const px = rng() * size;
     const py = rng() * size;
     const r = 34 + rng() * 66;
-    const gC = ctxC.createRadialGradient(px, py, 2, px, py, r);
-    gC.addColorStop(0, 'rgba(12, 15, 22, 0.36)');
-    gC.addColorStop(1, 'rgba(12, 15, 22, 0)');
-    ctxC.fillStyle = gC;
-    ctxC.fillRect(px - r, py - r, r * 2, r * 2);
+    for (let dy = -size; dy <= size; dy += size) {
+      if (py + dy + r < 0 || py + dy - r > size) continue;
+      for (let dx = -size; dx <= size; dx += size) {
+        if (px + dx + r < 0 || px + dx - r > size) continue;
+        const cx = px + dx;
+        const cy = py + dy;
+        const gC = ctxC.createRadialGradient(cx, cy, 2, cx, cy, r);
+        gC.addColorStop(0, 'rgba(12, 15, 22, 0.36)');
+        gC.addColorStop(1, 'rgba(12, 15, 22, 0)');
+        ctxC.fillStyle = gC;
+        ctxC.fillRect(cx - r, cy - r, r * 2, r * 2);
 
-    const gR = ctxR.createRadialGradient(px, py, 2, px, py, r);
-    gR.addColorStop(0, 'rgba(118, 118, 118, 0.72)');
-    gR.addColorStop(0.55, 'rgba(155, 155, 155, 0.38)');
-    gR.addColorStop(1, 'rgba(212, 212, 212, 0)');
-    ctxR.fillStyle = gR;
-    ctxR.fillRect(px - r, py - r, r * 2, r * 2);
+        const gR = ctxR.createRadialGradient(cx, cy, 2, cx, cy, r);
+        gR.addColorStop(0, 'rgba(118, 118, 118, 0.72)');
+        gR.addColorStop(0.55, 'rgba(155, 155, 155, 0.38)');
+        gR.addColorStop(1, 'rgba(212, 212, 212, 0)');
+        ctxR.fillStyle = gR;
+        ctxR.fillRect(cx - r, cy - r, r * 2, r * 2);
+      }
+    }
   }
 
-  // Subtle tire wear lanes
+  // Softly feathered tire wear lanes (no hard-edged rectangular bands)
   for (const lane of [0.24, 0.37, 0.63, 0.76]) {
-    ctxC.fillStyle = 'rgba(10, 12, 16, 0.14)';
-    ctxC.fillRect(size * lane - 14, 0, 28, size);
-    ctxR.fillStyle = 'rgba(150, 150, 150, 0.22)';
-    ctxR.fillRect(size * lane - 14, 0, 28, size);
+    const cx = size * lane;
+    const hw = 24;
+    const gLaneC = ctxC.createLinearGradient(cx - hw, 0, cx + hw, 0);
+    gLaneC.addColorStop(0, 'rgba(10, 12, 16, 0)');
+    gLaneC.addColorStop(0.5, 'rgba(10, 12, 16, 0.14)');
+    gLaneC.addColorStop(1, 'rgba(10, 12, 16, 0)');
+    ctxC.fillStyle = gLaneC;
+    ctxC.fillRect(cx - hw, 0, hw * 2, size);
+
+    const gLaneR = ctxR.createLinearGradient(cx - hw, 0, cx + hw, 0);
+    gLaneR.addColorStop(0, 'rgba(150, 150, 150, 0)');
+    gLaneR.addColorStop(0.5, 'rgba(150, 150, 150, 0.22)');
+    gLaneR.addColorStop(1, 'rgba(150, 150, 150, 0)');
+    ctxR.fillStyle = gLaneR;
+    ctxR.fillRect(cx - hw, 0, hw * 2, size);
   }
 
   return {

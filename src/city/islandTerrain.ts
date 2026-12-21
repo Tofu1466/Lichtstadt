@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { Point2D, RoadKind, ServiceStationSpec, TunnelSpec } from './types';
+import { Point2D, RoadKind, ServiceStationSpec, TunnelBranchSpec, TunnelSpec } from './types';
 
 export const ISLAND_HALF_X = 2400;
 export const ISLAND_HALF_Z = 1360;
@@ -8,32 +8,305 @@ export const TERRAIN_WORLD_D = 2880; //  9 chunks × 320 m
 export const TERRAIN_CHUNK_SIZE = 320;
 export const WATER_LEVEL = 0;
 
-// Broad, natural coastal mountain with gentle slopes & panoramic eastern summit overlook
-export const MOUNTAIN_PEAK = { x: -515, z: -58, y: 44.0, label: 'Gipfel' };
+// Merged massive alpine mountain massif (~4x taller than old 44m hill)
+// Scenic lookout terrace overlooks downtown & bay while the craggy main alpine peak rises behind it
+export const ALPINE_PEAK = { x: -680, z: -135, y: 176.0 };
+export const MOUNTAIN_PEAK = { x: -465, z: -35, y: 118.0, label: 'Gipfel' };
 export const SUMMIT_TURNAROUND_R = 19.2;
 
 /** Single source of truth for where mountain pass guardrails exist (both visual mesh & collision). */
 export function hasMountainGuardrail(x: number, y: number, z: number): boolean {
   return (
-    y > 15.0 &&
+    y > 16.0 &&
     Math.hypot(x - MOUNTAIN_PEAK.x, z - MOUNTAIN_PEAK.z) >= SUMMIT_TURNAROUND_R + 1.8
   );
 }
 
-// New West-Southwest Quarry Massif (Steinbruch) with terraced walls & flat pit floor
+// West-Southwest Quarry Massif (Steinbruch) with terraced walls & flat pit floor
 export const QUARRY_CENTER = { x: -1460, z: 140, pitY: 7.5, rimY: 46.0, radius: 165, label: 'Steinbruch' };
 export const FOREST_CLEARING = { x: -140, z: -780, label: 'Nordwald' };
 
-// Illuminated straight mountain tunnel piercing the tall northern ridge
-export const NORTH_TUNNEL: TunnelSpec = {
-  id: 'tunnel_north_pass',
-  minX: -1020,
-  maxX: -760,
-  z: -480,
-  halfW: 7.8,
-  floorY: 9.0,
-  roofY: 16.8,
+// Unified curved Y-shaped Alpine Tunnel system piercing the merged mountain:
+// 1. Main highway bore: Portal A (city/inlet side) sweeps gracefully SW -> Portal B (quarry junction / beach side)
+// 2. Side exit branch: curves right (NW) out of the mountain -> Portal C (direct onto Schotterweg / quarry_gravel)
+export const TUNNEL_MAIN: TunnelBranchSpec = {
+  id: 'tunnel_main',
+  x0: -442,
+  z0: -188,
+  x1: -788,
+  z1: 128,
+  y0: 6.0,
+  y1: 5.6,
+  waypoints: [
+    { x: -442, y: 6.0, z: -188 },
+    { x: -492, y: 5.95, z: -176 },
+    { x: -552, y: 5.89, z: -155 },
+    { x: -614, y: 5.82, z: -120 },
+    { x: -672, y: 5.75, z: -72 },
+    { x: -724, y: 5.69, z: -12 },
+    { x: -762, y: 5.64, z: 52 },
+    { x: -788, y: 5.6, z: 128 },
+  ],
+  halfW: 8.6,
+  clearH: 8.4,
+  openStart: true,
+  openEnd: true,
+  junctionGap: {
+    side: 1, // right (+rx, +rz) points NW into curved tunnel_exit
+    startAlong: 178.0,
+    endAlong: 196.0,
+  },
 };
+
+export const TUNNEL_EXIT: TunnelBranchSpec = {
+  id: 'tunnel_exit',
+  x0: -614,
+  z0: -120,
+  x1: -848,
+  z1: -432,
+  y0: 5.82,
+  y1: 8.6,
+  waypoints: [
+    { x: -614, y: 5.82, z: -120 },
+    { x: -670, y: 6.25, z: -190 },
+    { x: -732, y: 7.0, z: -280 },
+    { x: -796, y: 7.9, z: -372 },
+    { x: -848, y: 8.6, z: -432 },
+  ],
+  halfW: 5.8,
+  clearH: 8.4,
+  openStart: false,
+  openEnd: true,
+};
+
+export const TUNNEL_BRANCHES: TunnelBranchSpec[] = [TUNNEL_MAIN, TUNNEL_EXIT];
+
+// Compatibility summary for minimap labels
+export const NORTH_TUNNEL: TunnelSpec = {
+  id: TUNNEL_MAIN.id,
+  minX: Math.min(TUNNEL_MAIN.x0, TUNNEL_MAIN.x1),
+  maxX: Math.max(TUNNEL_MAIN.x0, TUNNEL_MAIN.x1),
+  z: (TUNNEL_MAIN.z0 + TUNNEL_MAIN.z1) * 0.5,
+  halfW: TUNNEL_MAIN.halfW,
+  floorY: (TUNNEL_MAIN.y0 + TUNNEL_MAIN.y1) * 0.5,
+  roofY: (TUNNEL_MAIN.y0 + TUNNEL_MAIN.y1) * 0.5 + TUNNEL_MAIN.clearH,
+};
+
+export interface TunnelFrame {
+  length: number;
+  fx: number;
+  fz: number;
+  rx: number;
+  rz: number;
+  fy: number;
+  yaw: number;
+}
+
+export interface TunnelCurveSample {
+  x: number;
+  y: number;
+  z: number;
+  tx: number;
+  ty: number;
+  tz: number;
+  rx: number;
+  rz: number;
+  s: number;
+  yaw: number;
+}
+
+export interface TunnelCurveData {
+  length: number;
+  samples: TunnelCurveSample[];
+  startTanX: number;
+  startTanZ: number;
+  endTanX: number;
+  endTanZ: number;
+}
+
+const tunnelCurveCache = new Map<string, TunnelCurveData>();
+
+/** Cached smooth centerline curve for any tunnel branch (supports curved splines or straight fallbacks) */
+export function getTunnelCurve(t: TunnelBranchSpec): TunnelCurveData {
+  const cached = tunnelCurveCache.get(t.id);
+  if (cached) return cached;
+
+  const pts =
+    t.waypoints && t.waypoints.length >= 2
+      ? t.waypoints.map((p) => new THREE.Vector3(p.x, p.y, p.z))
+      : [new THREE.Vector3(t.x0, t.y0, t.z0), new THREE.Vector3(t.x1, t.y1, t.z1)];
+  const curve = new THREE.CatmullRomCurve3(pts, false, 'catmullrom', 0.5);
+  const length = curve.getLength();
+  const segCount = Math.max(12, Math.round(length / 4.0));
+  const samples: TunnelCurveSample[] = [];
+  for (let i = 0; i <= segCount; i++) {
+    const f = i / segCount;
+    const p = curve.getPointAt(f);
+    const tan = curve.getTangentAt(f);
+    const hLen = Math.hypot(tan.x, tan.z) || 1;
+    const tx = tan.x / hLen;
+    const tz = tan.z / hLen;
+    const ty = tan.y / hLen;
+    const rx = -tz;
+    const rz = tx;
+    samples.push({
+      x: p.x,
+      y: p.y,
+      z: p.z,
+      tx,
+      ty,
+      tz,
+      rx,
+      rz,
+      s: f * length,
+      yaw: Math.atan2(tx, tz),
+    });
+  }
+  const first = samples[0];
+  const last = samples[samples.length - 1];
+  const data: TunnelCurveData = {
+    length,
+    samples,
+    startTanX: first.tx,
+    startTanZ: first.tz,
+    endTanX: last.tx,
+    endTanZ: last.tz,
+  };
+  tunnelCurveCache.set(t.id, data);
+  return data;
+}
+
+export function getTunnelFrame(t: TunnelBranchSpec): TunnelFrame {
+  const dx = t.x1 - t.x0;
+  const dz = t.z1 - t.z0;
+  const chordLen = Math.hypot(dx, dz) || 1;
+  const fx = dx / chordLen;
+  const fz = dz / chordLen;
+  const rx = -fz;
+  const rz = fx;
+  const fy = (t.y1 - t.y0) / chordLen;
+  const yaw = Math.atan2(fx, fz);
+  return { length: getTunnelCurve(t).length, fx, fz, rx, rz, fy, yaw };
+}
+
+/** Projects world (x,z) onto the exact curved tunnel centerline: along [0..length], signed side (-left/+right), floorY & local frame */
+export function projectOntoTunnel(
+  t: TunnelBranchSpec,
+  x: number,
+  z: number
+): {
+  along: number;
+  side: number;
+  floorY: number;
+  roofY: number;
+  tx: number;
+  ty: number;
+  tz: number;
+  rx: number;
+  rz: number;
+  frame: TunnelFrame;
+} {
+  const curve = getTunnelCurve(t);
+  const samples = curve.samples;
+  let bestDistSq = Infinity;
+  let along = 0;
+  let side = 0;
+  let floorY = t.y0;
+  let tx = samples[0].tx;
+  let ty = samples[0].ty;
+  let tz = samples[0].tz;
+  let rx = samples[0].rx;
+  let rz = samples[0].rz;
+
+  for (let i = 0; i < samples.length - 1; i++) {
+    const a = samples[i];
+    const b = samples[i + 1];
+    const segDx = b.x - a.x;
+    const segDz = b.z - a.z;
+    const segL2 = segDx * segDx + segDz * segDz || 1e-6;
+    let frac = ((x - a.x) * segDx + (z - a.z) * segDz) / segL2;
+    if (i === 0 && frac < 0) {
+      // Allow smooth linear extension right before start portal
+      frac = Math.max(-16, frac);
+    } else if (i === samples.length - 2 && frac > 1) {
+      // Allow smooth linear extension right past end portal
+      frac = Math.min(17, frac);
+    } else {
+      frac = clamp(frac, 0, 1);
+    }
+    const px = a.x + segDx * frac;
+    const pz = a.z + segDz * frac;
+    const ddx = x - px;
+    const ddz = z - pz;
+    const d2 = ddx * ddx + ddz * ddz;
+    if (d2 < bestDistSq) {
+      bestDistSq = d2;
+      const cf = clamp(frac, 0, 1);
+      tx = a.tx + (b.tx - a.tx) * cf;
+      tz = a.tz + (b.tz - a.tz) * cf;
+      const hl = Math.hypot(tx, tz) || 1;
+      tx /= hl;
+      tz /= hl;
+      ty = a.ty + (b.ty - a.ty) * cf;
+      rx = -tz;
+      rz = tx;
+      along = a.s + (b.s - a.s) * frac;
+      side = ddx * rx + ddz * rz;
+      floorY = a.y + (b.y - a.y) * cf;
+    }
+  }
+
+  return {
+    along,
+    side,
+    floorY,
+    roofY: floorY + t.clearH,
+    tx,
+    ty,
+    tz,
+    rx,
+    rz,
+    frame: {
+      length: curve.length,
+      fx: tx,
+      fz: tz,
+      rx,
+      rz,
+      fy: ty,
+      yaw: Math.atan2(tx, tz),
+    },
+  };
+}
+
+/** Returns true if (x,z) lies over any underground curved tunnel bore (excluding portal ends where terrain opens) */
+export function isOverAnyTunnelBore(x: number, z: number, sidePad = 24, endInset = 4): boolean {
+  for (const t of TUNNEL_BRANCHES) {
+    const p = projectOntoTunnel(t, x, z);
+    const sMin = t.openStart ? endInset : -8;
+    const sMax = t.openEnd ? p.frame.length - endInset : p.frame.length + 8;
+    if (p.along >= sMin && p.along <= sMax && Math.abs(p.side) <= t.halfW + sidePad) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Returns true if (x,z) is near any open tunnel portal mouth or approach ramp */
+export function isNearAnyOpenPortal(x: number, z: number, outsideDist = 52, sidePad = 16): boolean {
+  for (const t of TUNNEL_BRANCHES) {
+    const c = getTunnelCurve(t);
+    const checkEnd = (px: number, pz: number, outFx: number, outFz: number) => {
+      const dx = x - px;
+      const dz = z - pz;
+      const outProj = dx * outFx + dz * outFz;
+      const sideProj = Math.abs(-dx * outFz + dz * outFx);
+      return outProj > -10 && outProj < outsideDist && sideProj < t.halfW + sidePad;
+    };
+    if (t.openStart && checkEnd(t.x0, t.z0, -c.startTanX, -c.startTanZ)) return true;
+    if (t.openEnd && checkEnd(t.x1, t.z1, c.endTanX, c.endTanZ)) return true;
+  }
+  return false;
+}
 
 export const VILLAGE_Y = 6.0;
 export const VILLAGE_CENTER_X = 712;
@@ -283,6 +556,7 @@ export interface IslandModel {
   getTerrainNormal: (x: number, z: number) => THREE.Vector3;
   isInsidePlayableLand: (x: number, z: number) => boolean;
   bindTerrainGrid: (w: number, d: number, segX: number, segZ: number, heights: Float32Array) => void;
+  hasTerrainGrid: () => boolean;
   findNearestRoadPoint: (x: number, z: number) => { x: number; y: number; z: number; heading: number };
 }
 
@@ -375,10 +649,10 @@ function computeRawLandHeight(x: number, z: number): number {
   const wx = x + Math.sin(z * 0.0052 + 0.5) * 42 + Math.cos(z * 0.012 - 0.3) * 18;
   const wz = z + Math.cos(x * 0.0048 - 0.4) * 34 + Math.sin(x * 0.011 + 0.9) * 14;
 
-  // Original central landmass lobes (exact bay & city coastline preserved!)
-  const westHead = lobe(wx, wz, -605, -24, 385, 315, -0.14);
-  const westSouth = lobe(wx, wz, -495, 130, 345, 225, 0.18);
-  const westTip = lobe(wx, wz, -855, -35, 175, 185, 0.3);
+  // Merged massive landmass supporting the single colossal alpine mountain (fills old gap between both hills!)
+  const westHead = lobe(wx, wz, -650, -135, 420, 355, -0.22);
+  const westSouth = lobe(wx, wz, -505, 130, 360, 235, 0.18);
+  const westTip = lobe(wx, wz, -870, -45, 210, 215, 0.25);
   const midBasin = lobe(wx, wz, -38, 16, 365, 295, 0.06);
   const cityNorth = lobe(wx, wz, 28, -148, 285, 168, -0.08);
   const harborShoulder = lobe(wx, wz, 118, 118, 235, 175, -0.08);
@@ -386,12 +660,17 @@ function computeRawLandHeight(x: number, z: number): number {
   // EXPANDED: Vast West Quarry Highlands + North Forest Plateau + SW headland
   const quarryMassif = lobe(wx, wz, -1450, 120, 620, 520, 0.12);
   const farWestCoast = lobe(wx, wz, -1820, -180, 420, 440, -0.18);
-  const nwTunnelRidge = lobe(wx, wz, -960, -500, 440, 360, 0.08);
+  const nwMergedBridge = lobe(wx, wz, -820, -340, 420, 340, -0.18);
   const northForestWest = lobe(wx, wz, -420, -680, 620, 420, -0.05);
   const northForestEast = lobe(wx, wz, 215, -690, 540, 420, 0.05);
   const airportHeadland = lobe(wx, wz, 365, -750, 260, 310, 0.02);
   const northCoastCap = lobe(wx, wz, -110, -930, 720, 320, 0.04);
   const swForestSpur = lobe(wx, wz, -1380, 470, 360, 260, -0.10);
+
+  // Fill the small hollow between city north highway & alpine base so no isolated puddle forms
+  const inletHollowFill = lobe(wx, wz, -295, -110, 115, 92, 0.08);
+  // Natural green land bridge beneath the shifted inland airport road across the bay neck
+  const airportCauseway = lobe(x, z, 198, -360, 74, 138, 0.24) * 0.62;
 
   const mainMask = Math.max(
     westHead,
@@ -402,12 +681,14 @@ function computeRawLandHeight(x: number, z: number): number {
     harborShoulder,
     quarryMassif,
     farWestCoast,
-    nwTunnelRidge,
+    nwMergedBridge,
     northForestWest,
     northForestEast,
     airportHeadland,
     northCoastCap,
-    swForestSpur
+    swForestSpur,
+    inletHollowFill,
+    airportCauseway
   );
 
   // East Peninsula (Village & Lighthouse stay dramatically on the eastern bay cape!)
@@ -467,26 +748,56 @@ function computeRawLandHeight(x: number, z: number): number {
     h += fRidges * forestZone;
   }
 
-  // Existing West Summit Peak (preserved!)
-  const dxPeak = x - MOUNTAIN_PEAK.x;
-  const peakScaleX = dxPeak > 0 ? 0.88 : 1.32;
-  const peakDist = Math.hypot(dxPeak / peakScaleX, (z - MOUNTAIN_PEAK.z) / 1.05);
-  const peakBump = Math.exp(-(peakDist * peakDist) / (230 * 230)) * 40.5;
-  const ridgeWestDist = Math.hypot((x - -720) / 1.25, (z - 40) / 1.1);
-  const ridgeWest = Math.exp(-(ridgeWestDist * ridgeWestDist) / (215 * 215)) * 16.5;
+  // MERGED COLOSSAL ALPINE MOUNTAIN MASSIF (~4x taller than old 44m hill -> ~176m main crest!)
+  const landBlend = smoothstep(0.18, 0.54, shaped);
 
-  const summitFlat = 1 - smoothstep(26, 60, peakDist);
-  h += (peakBump + ridgeWest) * smoothstep(0.22, 0.58, shaped);
-  h = h * (1 - summitFlat * 0.94) + MOUNTAIN_PEAK.y * (summitFlat * 0.94);
+  // Primary towering craggy alpine peak over the heart of the Y-tunnel massif
+  const aDx = x - ALPINE_PEAK.x;
+  const aDz = z - ALPINE_PEAK.z;
+  const aDist = Math.hypot(aDx / 1.18, aDz / 1.08);
+  const alpineBase = Math.exp(-(aDist * aDist) / (235 * 235)) * 126.0;
+  const alpineSpire = Math.exp(-(aDist * aDist) / (98 * 98)) * 42.0;
+  const alpineRidgeNoise = (fbm(x * 0.011 + 2.3, z * 0.011 - 5.1, 4) - 0.42) * 28.0 * Math.exp(-(aDist * aDist) / (210 * 210));
 
-  // Tall Mountain Ridge directly OVER the North Tunnel (-890, -480)
-  const tRidgeDx = (x - (NORTH_TUNNEL.minX + NORTH_TUNNEL.maxX) * 0.5) / 0.96;
-  const tRidgeDz = (z - NORTH_TUNNEL.z) / 1.38;
-  const tRidgeDist = Math.hypot(tRidgeDx, tRidgeDz);
-  const tRidgeBump = Math.exp(-(tRidgeDist * tRidgeDist) / (155 * 155)) * 52.0;
-  // Gentle rock shoulders framing the portals without a sheer cliff wall
-  const portalShoulder = Math.exp(-(tRidgeDist * tRidgeDist) / (240 * 240)) * 12.0;
-  h += (tRidgeBump + portalShoulder) * smoothstep(0.2, 0.55, shaped);
+  // North-west alpine shoulder (over tunnel_exit bore, connecting the old second hill into one massif)
+  const nwDx = x - -760;
+  const nwDz = z - -255;
+  const nwDist = Math.hypot(nwDx / 1.06, nwDz / 1.14);
+  const nwPeak = Math.exp(-(nwDist * nwDist) / (145 * 145)) * 112.0;
+
+  // South-west alpine shoulder (over tunnel_main toward Portal B)
+  const swDx = x - -735;
+  const swDz = z - -10;
+  const swDist = Math.hypot(swDx / 1.12, swDz / 0.96);
+  const swShoulder = Math.exp(-(swDist * swDist) / (135 * 135)) * 96.0;
+
+  // Broad forested north shoulder that the new green Feldweg curves around/over (~30-45m high)
+  const nShoulderDist = Math.hypot((x - -765) / 1.45, (z - -565) / 1.0);
+  const nShoulder = Math.exp(-(nShoulderDist * nShoulderDist) / (170 * 170)) * 32.0;
+
+  // Scenic East Lookout shoulder (MOUNTAIN_PEAK terrace at ~118m overlooking Downtown)
+  const peakDx = x - MOUNTAIN_PEAK.x;
+  const peakDz = z - MOUNTAIN_PEAK.z;
+  const peakDist = Math.hypot(peakDx / (peakDx > 0 ? 0.95 : 1.35), peakDz / 1.05);
+  const lookoutBump = Math.exp(-(peakDist * peakDist) / (165 * 165)) * 88.0;
+
+  // Soft supportive southern ridge shoulder so the exterior mountain_pass hugs the flank smoothly
+  const southPassDist = Math.hypot((x - -625) / 1.55, (z - 98) / 0.85);
+  const southPassShoulder = Math.exp(-(southPassDist * southPassDist) / (155 * 155)) * 42.0;
+
+  // Combine massif ridges smoothly (max avoids double-stacking too wildly while keeping one huge alpine body)
+  const combinedMassif =
+    Math.max(alpineBase + alpineSpire, nwPeak, swShoulder, lookoutBump) +
+    alpineBase * 0.16 +
+    nShoulder +
+    southPassShoulder +
+    alpineRidgeNoise;
+
+  h += combinedMassif * landBlend;
+
+  // Smoothly integrated lookout terrace right at MOUNTAIN_PEAK (avoids steep cylinder cliff edge!)
+  const summitFlat = 1 - smoothstep(26, 98, peakDist);
+  h = h * (1 - summitFlat * 0.88) + MOUNTAIN_PEAK.y * (summitFlat * 0.88);
 
   // NEW: Stepped Quarry Massif & Excavated Terraced Bowl (Steinbruch)
   const qdx = x - QUARRY_CENTER.x;
@@ -538,20 +849,36 @@ function computeRawLandHeight(x: number, z: number): number {
     }
   }
 
-  // Carve flat approach valleys with smooth side embankments directly up to both tunnel portals (West & East)
-  const carvPortal = (px: number, pz: number, dirX: number) => {
+  // Carve compact, natural approach valleys directly up to all 3 curved open tunnel portals
+  const carveOrientedPortal = (
+    px: number,
+    pz: number,
+    outFx: number,
+    outFz: number,
+    halfW: number,
+    floorY: number
+  ) => {
     const ddx = x - px;
     const ddz = z - pz;
-    if (ddx * dirX > -4 && ddx * dirX < 140 && Math.abs(ddz) < 42) {
+    const outProj = ddx * outFx + ddz * outFz;
+    const sideProj = Math.abs(-ddx * outFz + ddz * outFx);
+    const roadFlare = smoothstep(2.0, 16.0, outProj);
+    const innerSide = halfW + 2.6 + roadFlare * 4.4;
+    const maxSide = halfW + 17.5 + roadFlare * 9.5;
+    if (outProj > -16.0 && outProj < 118 && sideProj < maxSide) {
       const aw =
-        (1 - smoothstep(10, 42, Math.abs(ddz))) *
-        (1 - smoothstep(48, 140, Math.max(0, ddx * dirX)));
-      const inner = smoothstep(-4, 0.5, ddx * dirX);
-      h = h * (1 - aw * inner * 0.96) + (NORTH_TUNNEL.floorY - 0.25) * (aw * inner * 0.96);
+        (1 - smoothstep(innerSide, maxSide, sideProj)) *
+        (1 - smoothstep(42, 118, Math.max(0, outProj)));
+      // Smoothly slope mountain face over [-16 .. +2.8] down to flat roadbed while wrapping sides tightly against piers
+      const inner = smoothstep(-16.0, 2.8, outProj);
+      h = h * (1 - aw * inner * 0.97) + (floorY - 0.22) * (aw * inner * 0.97);
     }
   };
-  carvPortal(NORTH_TUNNEL.minX, NORTH_TUNNEL.z, -1);
-  carvPortal(NORTH_TUNNEL.maxX, NORTH_TUNNEL.z, 1);
+  for (const t of TUNNEL_BRANCHES) {
+    const c = getTunnelCurve(t);
+    if (t.openStart) carveOrientedPortal(t.x0, t.z0, -c.startTanX, -c.startTanZ, t.halfW, t.y0);
+    if (t.openEnd) carveOrientedPortal(t.x1, t.z1, c.endTanX, c.endTanZ, t.halfW, t.y1);
+  }
 
   if (bayCut > 0.45 || beachOpen > 0.48) {
     h = Math.min(h, -4.0 - Math.max(bayCut, beachOpen) * 5.0);
@@ -628,7 +955,7 @@ function sampleRoadSpline(
   closed: boolean,
   waypoints: RawWaypoint[],
   stepMeters: number,
-  bridgeCheck?: (x: number, z: number) => 'bridge' | 'viaduct' | null
+  bridgeCheck?: (x: number, z: number) => 'bridge' | 'viaduct' | 'tunnel' | null
 ): RoadDefinition {
   const vectors = waypoints.map((wp) => {
     const y = wp.y !== undefined ? wp.y : Math.max(CITY_Y, computeRawLandHeight(wp.x, wp.z) + 0.15);
@@ -648,10 +975,10 @@ function sampleRoadSpline(
     const tan = curve.getTangentAt(t).normalize();
     tmpRight.crossVectors(tan, up).normalize();
     const bKind = bridgeCheck ? bridgeCheck(p.x, p.z) : null;
-    const isBridge = bKind !== null;
+    const isBridge = bKind === 'bridge' || bKind === 'viaduct';
     const effKind: RoadKind = bKind ?? kind;
-    const y = isBridge ? p.y : Math.max(3.6, p.y);
-    const needsCliffRail = !isBridge && kind === 'mountain' && y > 13.5;
+    const y = isBridge || bKind === 'tunnel' ? p.y : Math.max(3.6, p.y);
+    const needsCliffRail = !isBridge && bKind !== 'tunnel' && kind === 'mountain' && y > 16.0;
 
     samples.push({
       x: p.x,
@@ -914,50 +1241,70 @@ export function createIslandModel(): IslandModel {
   // --- 1. Coastal Highway Loop ---
   const mainHighwayWaypoints: RawWaypoint[] = [
     { x: -332, z: 162, y: CITY_Y },
+    { x: -306, z: 162, y: CITY_Y },
     { x: -275, z: 162, y: CITY_Y }, // Mountain road inland T-junction
     { x: -195, z: 162, y: CITY_Y },
     { x: -110, z: 162, y: CITY_Y },
     { x: -20, z: 162, y: CITY_Y },
     { x: 64, z: 162, y: CITY_Y },
     { x: 144, z: 162, y: CITY_Y },
-    { x: 195, z: 152, y: CITY_Y + 0.15 },
+    { x: 158, z: 162, y: CITY_Y },
+    { x: 174, z: 162, y: CITY_Y },
+    { x: 204, z: 146, y: CITY_Y + 0.15 },
     { x: 238, z: 118, y: 5.3 },
     { x: 278, z: 82, y: 7.4 },
     { x: 348, z: 76, y: 15.6 },
     { x: 418, z: 76, y: 19.6 },
     { x: 488, z: 76, y: 15.4 },
     { x: 556, z: 76, y: 7.5 },
-    { x: 606, z: 116, y: VILLAGE_Y },
-    { x: 656, z: 146, y: VILLAGE_Y },
+    { x: 604, z: 112, y: 4.5 },
+    { x: 644, z: 140, y: VILLAGE_Y },
+    { x: 672, z: 146, y: VILLAGE_Y },
+    { x: 692, z: 146, y: VILLAGE_Y },
     { x: VILLAGE_CENTER_X, z: 146, y: VILLAGE_Y }, // East village south T-junction
-    { x: 774, z: 146, y: VILLAGE_Y },
-    { x: 868, z: 108, y: VILLAGE_Y },
+    { x: 732, z: 146, y: VILLAGE_Y },
+    { x: 752, z: 146, y: VILLAGE_Y },
+    { x: 786, z: 140, y: VILLAGE_Y },
+    { x: 842, z: 120, y: VILLAGE_Y },
+    { x: 888, z: 82, y: VILLAGE_Y },
     { x: 924, z: 0, y: VILLAGE_Y },
-    { x: 868, z: -110, y: VILLAGE_Y },
-    { x: 774, z: -152, y: VILLAGE_Y },
+    { x: 888, z: -84, y: VILLAGE_Y },
+    { x: 842, z: -124, y: VILLAGE_Y },
+    { x: 786, z: -146, y: VILLAGE_Y },
+    { x: 752, z: -152, y: VILLAGE_Y },
+    { x: 732, z: -152, y: VILLAGE_Y },
     { x: VILLAGE_CENTER_X, z: -152, y: VILLAGE_Y }, // East village north T-junction
-    { x: 656, z: -152, y: VILLAGE_Y },
-    { x: 608, z: -134, y: 6.2 },
+    { x: 692, z: -152, y: VILLAGE_Y },
+    { x: 672, z: -152, y: VILLAGE_Y },
+    { x: 644, z: -146, y: VILLAGE_Y },
+    { x: 604, z: -132, y: 5.8 },
     { x: 556, z: -124, y: 7.0 },
     { x: 486, z: -122, y: 10.6 },
     { x: 418, z: -122, y: 11.4 },
     { x: 350, z: -122, y: 10.4 },
     { x: 280, z: -122, y: 6.8 },
-    { x: 195, z: -156, y: CITY_Y + 0.15 },
+    { x: 204, z: -154, y: CITY_Y + 0.15 },
+    { x: 174, z: -164, y: CITY_Y },
+    { x: 158, z: -164, y: CITY_Y },
     { x: 144, z: -164, y: CITY_Y },
     { x: 64, z: -164, y: CITY_Y },
     { x: -20, z: -164, y: CITY_Y },
     { x: -92, z: -164, y: CITY_Y },
     { x: -162, z: -164, y: CITY_Y },
-    { x: -225, z: -166, y: CITY_Y + 0.15 },
-    { x: -325, z: -188, y: 5.2 },
-    { x: -535, z: -232, y: 5.8 },
-    { x: -745, z: -192, y: 6.2 },
-    { x: -876, z: -68, y: 6.0 },
-    { x: -845, z: 82, y: 5.4 },
-    { x: -702, z: 192, y: 5.0 },
+    { x: -178, z: -164, y: CITY_Y },
+    { x: -194, z: -164, y: CITY_Y },
+    { x: -232, z: -168, y: CITY_Y + 0.15 },
+    { x: -320, z: -184, y: 5.4 }, // mountain_pass branches RIGHT (north) well before Portal A!
+    // Dead-straight gentle approach right into Portal A (zero S-bend!)
+    { x: -382, z: -190, y: 5.75 },
+    ...(TUNNEL_MAIN.waypoints ?? []),
+    // Smooth straight run out of Portal B before curving east onto the SW beach road
+    { x: -792, z: 162, y: 5.38 },
+    { x: -768, z: 194, y: 5.18 },
+    { x: -708, z: 210, y: 5.0 },
     { x: -512, z: 204, y: 4.8 },
     { x: -392, z: 174, y: CITY_Y },
+    { x: -356, z: 164, y: CITY_Y },
   ];
 
   const mainHighway = sampleRoadSpline(
@@ -966,50 +1313,17 @@ export function createIslandModel(): IslandModel {
     15.5,
     true,
     mainHighwayWaypoints,
-    6.0,
+    4.5,
     (x, z) => {
       if (z > 0 && x > 268 && x < 562) return 'bridge';
       if (z < 0 && x > 274 && x < 562) return 'viaduct';
+      const tp = projectOntoTunnel(TUNNEL_MAIN, x, z);
+      if (tp.along > -2 && tp.along < tp.frame.length + 2 && Math.abs(tp.side) < TUNNEL_MAIN.halfW + 4) {
+        return 'tunnel';
+      }
       return null;
     }
   );
-
-  // Enforce razor-straight flat stretches across all T-junction zones so roads always meet at exact 90°!
-  for (const s of mainHighway.samples) {
-    if (s.z > 140 && s.x >= -312 && s.x <= 156) {
-      s.z = 162;
-      s.y = CITY_Y;
-      s.tx = 1;
-      s.ty = 0;
-      s.tz = 0;
-      s.rx = 0;
-      s.rz = 1;
-    } else if (s.z < -140 && s.x >= -176 && s.x <= 156) {
-      s.z = -164;
-      s.y = CITY_Y;
-      s.tx = -1;
-      s.ty = 0;
-      s.tz = 0;
-      s.rx = 0;
-      s.rz = -1;
-    } else if (s.z > 125 && s.x >= 668 && s.x <= 758) {
-      s.z = 146;
-      s.y = VILLAGE_Y;
-      s.tx = 1;
-      s.ty = 0;
-      s.tz = 0;
-      s.rx = 0;
-      s.rz = 1;
-    } else if (s.z < -125 && s.x >= 668 && s.x <= 758) {
-      s.z = -152;
-      s.y = VILLAGE_Y;
-      s.tx = -1;
-      s.ty = 0;
-      s.tz = 0;
-      s.rx = 0;
-      s.rz = -1;
-    }
-  }
 
   // --- 2. Central Roundabout ---
   const rcX = ROUNDABOUT_CENTER.x;
@@ -1062,25 +1376,55 @@ export function createIslandModel(): IslandModel {
     s.y = CITY_Y * (1 - f) + HARBOR_DECK_Y * f;
   }
 
-  // --- 4. Scenic Inland Mountain Road (branches straight NORTH off SW Coastal Highway — ZERO overlap, >= 80m clearance everywhere!) ---
+  // --- 4. Scenic Alpine Mountain Pass (branches RIGHT before Portal A and climbs OUTSIDE around the entire massif!) ---
+  const mtnEntryPt = (() => {
+    let best = mainHighway.samples[0];
+    let bestD2 = Infinity;
+    for (const s of mainHighway.samples) {
+      const d2 = (s.x + 325) * (s.x + 325) + (s.z + 188) * (s.z + 188);
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = s;
+      }
+    }
+    // Turn RIGHT (northward) off the westbound coastal_highway before Portal A
+    const outX = best.rx;
+    const outZ = best.rz;
+    return {
+      x: best.x,
+      y: best.y,
+      z: best.z,
+      tx: best.tx,
+      tz: best.tz,
+      outX,
+      outZ,
+      edgeX: best.x + outX * (best.width * 0.5 + 0.15),
+      edgeZ: best.z + outZ * (best.width * 0.5 + 0.15),
+    };
+  })();
+
   const mountainRoad = sampleRoadSpline(
     'mountain_pass',
     'mountain',
     11.0,
     false,
     [
-      { x: -275, z: 154.5, y: CITY_Y },
-      { x: -275, z: 138, y: CITY_Y }, // Straight flat entry apron aligned strictly with mtn_entry!
-      { x: -275, z: 118, y: 5.4 },
-      { x: -282, z: 58, y: 8.6 },
-      { x: -318, z: -22, y: 12.8 },
-      { x: -382, z: -98, y: 17.6 },
-      { x: -476, z: -138, y: 22.8 },
-      { x: -578, z: -126, y: 27.6 },
-      { x: -648, z: -62, y: 32.4 },
-      { x: -644, z: 24, y: 36.6 },
-      { x: -586, z: 54, y: 40.4 },
-      { x: -532, z: 8, y: 42.6 },
+      { x: mtnEntryPt.edgeX, z: mtnEntryPt.edgeZ, y: mtnEntryPt.y },
+      { x: mtnEntryPt.edgeX + mtnEntryPt.outX * 22, z: mtnEntryPt.edgeZ + mtnEntryPt.outZ * 22, y: mtnEntryPt.y + 0.6 },
+      { x: -315, z: -242, y: 7.4 },
+      { x: -348, z: -302, y: 13.5 },
+      { x: -422, z: -368, y: 22.0 },
+      { x: -520, z: -426, y: 30.0 },
+      { x: -640, z: -446, y: 36.0 },
+      { x: -770, z: -412, y: 42.0 }, // High above tunnel_exit (>26m rock cover!)
+      { x: -880, z: -342, y: 50.0 },
+      { x: -925, z: -225, y: 60.0 },
+      { x: -918, z: -95, y: 70.0 },
+      { x: -865, z: 25, y: 80.0 },
+      { x: -775, z: 92, y: 90.0 },
+      { x: -660, z: 112, y: 98.0 },
+      { x: -548, z: 86, y: 106.0 },
+      { x: -476, z: 35, y: 113.5 },
       { x: MOUNTAIN_PEAK.x, z: MOUNTAIN_PEAK.z, y: MOUNTAIN_PEAK.y },
     ],
     5.5
@@ -1146,8 +1490,8 @@ export function createIslandModel(): IslandModel {
     };
   };
 
-  // --- 5b. NEW: Quarry Gravel Haul Road (Schotterstraße), Mountain Tunnel & Twisty Forest Roads ---
-  const quarryJoin = getHighwayOuterStart(-852, 68, -1, 0.25);
+  // --- 5b. Quarry Gravel Haul Road (Schotterweg), Curved Y-Tunnel Exit Branch, New Forest Loop (Feldweg) & Inland Airport Road ---
+  const quarryJoin = getHighwayOuterStart(-792, 162, -1, 0.25);
   const quarryGravelRoad = sampleRoadSpline(
     'quarry_gravel',
     'gravel',
@@ -1155,81 +1499,77 @@ export function createIslandModel(): IslandModel {
     false,
     [
       { x: quarryJoin.edgeX, z: quarryJoin.edgeZ, y: quarryJoin.hy },
-      { x: quarryJoin.edgeX + quarryJoin.outX * 26, z: quarryJoin.edgeZ + quarryJoin.outZ * 26, y: quarryJoin.hy + 0.25 },
-      { x: -945, z: 98, y: 6.4 },
-      { x: -1075, z: 132, y: 7.2 },
-      { x: -1220, z: 148, y: 7.5 },
+      { x: quarryJoin.edgeX + quarryJoin.outX * 28, z: quarryJoin.edgeZ + quarryJoin.outZ * 28, y: quarryJoin.hy + 0.3 },
+      { x: -945, z: 165, y: 6.4 },
+      { x: -1095, z: 158, y: 7.2 },
+      { x: -1235, z: 152, y: 7.5 },
       { x: -1350, z: 148, y: QUARRY_CENTER.pitY + 0.08 },
-      // Wide unobstructed sweep right through the open East-Central quarry pit floor!
+      // Wide unobstructed sweep right through the open East-Central quarry pit floor
       { x: -1435, z: 142, y: QUARRY_CENTER.pitY + 0.08 },
       { x: -1462, z: 96, y: QUARRY_CENTER.pitY + 0.08 },
       { x: -1456, z: 28, y: QUARRY_CENTER.pitY + 0.25 },
       { x: -1418, z: -72, y: 9.2 },
       { x: -1345, z: -205, y: 10.6 },
       { x: -1245, z: -348, y: 10.2 },
-      { x: -1140, z: -452, y: 9.3 },
-      { x: -1052, z: NORTH_TUNNEL.z, y: NORTH_TUNNEL.floorY },
-      { x: NORTH_TUNNEL.minX, z: NORTH_TUNNEL.z, y: NORTH_TUNNEL.floorY },
+      // Continues along the NW coast as Schotterweg and connects cleanly straight into Portal C of tunnel_exit!
+      { x: -1125, z: -448, y: 9.8 },
+      { x: -1005, z: -492, y: 9.2 }, // Clean junction where the green Feldweg branches off later!
+      { x: -925, z: -486, y: 8.85 },
+      { x: -874, z: -462, y: TUNNEL_EXIT.y1 },
+      { x: TUNNEL_EXIT.x1, z: TUNNEL_EXIT.z1, y: TUNNEL_EXIT.y1 },
     ],
     6.0
   );
 
-  // Straight illuminated mountain tunnel piercing the ridge along X at z = -480
-  const northTunnelRoad = sampleStraightRoad(
-    'tunnel_north_pass',
-    'tunnel',
-    NORTH_TUNNEL.halfW * 2,
-    NORTH_TUNNEL.minX,
-    NORTH_TUNNEL.z,
-    NORTH_TUNNEL.maxX,
-    NORTH_TUNNEL.z,
-    NORTH_TUNNEL.floorY,
-    8.0
-  );
+  // Curved tunnel exit branch splitting smoothly right from inside tunnel_main out to Portal C (straight onto Schotterweg!)
+  const makeTunnelRoad = (t: TunnelBranchSpec): RoadDefinition => {
+    const c = getTunnelCurve(t);
+    const width = t.halfW * 2;
+    const samples: RoadSample[] = c.samples.map((sp) => ({
+      x: sp.x,
+      y: sp.y,
+      z: sp.z,
+      tx: sp.tx,
+      ty: sp.ty,
+      tz: sp.tz,
+      rx: sp.rx,
+      rz: sp.rz,
+      s: sp.s,
+      width,
+      kind: 'tunnel',
+      isBridge: false,
+      guardrailLeft: false,
+      guardrailRight: false,
+    }));
+    return { id: t.id, kind: 'tunnel', width, closed: false, samples, totalLength: c.length };
+  };
 
-  // Twisty narrow muddy forest road winding across the dense northern woodland & reconnecting to Downtown North Blvd
+  const tunnelExitRoad = makeTunnelRoad(TUNNEL_EXIT);
+
+  // New green Feldweg (forest_loop): branches off Schotterweg (quarry_gravel) well west of Portal C,
+  // runs cleanly along the forested north edge past Nordwald, and joins the shifted inland Airport Road!
   const forestLoopRoad = sampleRoadSpline(
     'forest_loop',
     'forest',
-    5.2,
+    5.4,
     false,
     [
-      { x: NORTH_TUNNEL.maxX, z: NORTH_TUNNEL.z, y: NORTH_TUNNEL.floorY },
-      { x: -690, z: -480, y: NORTH_TUNNEL.floorY },
-      { x: -575, z: -535, y: 8.4 },
-      { x: -495, z: -645, y: 8.2 },
-      { x: -395, z: -740, y: 8.0 },
-      { x: -245, z: -805, y: 7.6 },
-      { x: FOREST_CLEARING.x, z: FOREST_CLEARING.z, y: 7.4 },
-      { x: 15, z: -845, y: 7.8 },
-      { x: 155, z: -755, y: 7.8 },
-      { x: 172, z: -585, y: 7.4 },
-      { x: 122, z: -420, y: 6.2 },
-      { x: 76, z: -270, y: 5.1 },
-      { x: 64, z: -171.7, y: CITY_Y },
+      { x: -1005, z: -492, y: 9.2 },
+      { x: -925, z: -565, y: 11.2 },
+      { x: -795, z: -650, y: 12.2 },
+      { x: -630, z: -735, y: 11.8 },
+      { x: -435, z: -805, y: 10.6 },
+      { x: -225, z: -850, y: 9.4 },
+      { x: -35, z: -855, y: 9.2 },
+      { x: 115, z: -790, y: 8.8 },
+      { x: 190, z: -695, y: 8.4 },
+      { x: 222, z: -622, y: 8.0 }, // Clean junction with shifted inland airport_road
     ],
     6.5
   );
 
-  // Secondary tight forest shortcut spur looping south back toward NW coastal highway (flush at highway outer curb!)
-  const forestSpurJoin = getHighwayOuterStart(-535, -232, 0, -1);
-  const forestSpurRoad = sampleRoadSpline(
-    'forest_spur',
-    'forest',
-    4.5,
-    false,
-    [
-      { x: -395, z: -740, y: 8.0 },
-      { x: -455, z: -590, y: 7.6 },
-      { x: -495, z: -440, y: 7.0 },
-      { x: -522, z: -320, y: 6.2 },
-      { x: forestSpurJoin.edgeX + forestSpurJoin.outX * 22, z: forestSpurJoin.edgeZ + forestSpurJoin.outZ * 22, y: forestSpurJoin.hy + 0.1 },
-      { x: forestSpurJoin.edgeX, z: forestSpurJoin.edgeZ, y: forestSpurJoin.hy },
-    ],
-    6.5
-  );
-
-  // Paved two-lane Airport Avenue connecting East Avenue / North Boulevard cleanly up to the Northeast Forest Airport
+  // Shifted inland Airport Avenue: sits further west/left with generous breathing room from the East Bay & airport,
+  // curving smoothly into the terminal apron with zero sharp kink!
   const airportRoad = sampleRoadSpline(
     'airport_road',
     'city',
@@ -1237,25 +1577,39 @@ export function createIslandModel(): IslandModel {
     false,
     [
       { x: 144, z: -171.7, y: CITY_Y },
-      { x: 144, z: -210, y: CITY_Y + 0.1 },
-      { x: 178, z: -325, y: 5.8 },
-      { x: 222, z: -465, y: 7.25 },
-      { x: 256, z: -600, y: 8.0 },
-      { x: 268, z: -700, y: AIRPORT_CENTER.y },
-      { x: 274, z: -745, y: AIRPORT_CENTER.y },
-      { x: 282, z: -745, y: AIRPORT_CENTER.y },
+      { x: 148, z: -222, y: CITY_Y + 0.2 },
+      { x: 176, z: -310, y: 6.2 },
+      { x: 202, z: -415, y: 7.0 },
+      { x: 218, z: -525, y: 7.6 },
+      { x: 222, z: -622, y: 8.0 }, // Clean Y/T junction where forest_loop branches into the north woods
+      { x: 224, z: -678, y: AIRPORT_CENTER.y },
+      { x: 238, z: -720, y: AIRPORT_CENTER.y },
+      { x: 264, z: -744, y: AIRPORT_CENTER.y },
+      { x: 292, z: -746, y: AIRPORT_CENTER.y },
     ],
     6.0
   );
 
-  // Paved/gravel access spur branching off quarry_gravel down to the West Harbor quay (Westhafen)
+  // Paved/gravel access spur branching cleanly off quarry_gravel down to the West Harbor quay (Westhafen)
+  const whJoin = (() => {
+    let best = quarryGravelRoad.samples[0];
+    let bestD2 = Infinity;
+    for (const s of quarryGravelRoad.samples) {
+      const d2 = (s.x + 1220) * (s.x + 1220) + (s.z + 377) * (s.z + 377);
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = s;
+      }
+    }
+    return best;
+  })();
   const westHarborRoad = sampleRoadSpline(
     'west_harbor_road',
     'gravel',
     9.4,
     false,
     [
-      { x: -1219.8, z: -376.8, y: 10.0 },
+      { x: whJoin.x, z: whJoin.z, y: whJoin.y },
       { x: -1242, z: -392, y: 8.4 },
       { x: -1272, z: -404, y: 5.8 },
       { x: -1302, z: -410, y: WEST_HARBOR_CENTER.y },
@@ -1282,9 +1636,8 @@ export function createIslandModel(): IslandModel {
     eastVillageNS,
     eastLighthouseRoad,
     quarryGravelRoad,
-    northTunnelRoad,
+    tunnelExitRoad,
     forestLoopRoad,
-    forestSpurRoad,
     airportRoad,
     westHarborRoad,
   ];
@@ -1467,7 +1820,20 @@ export function createIslandModel(): IslandModel {
     });
   };
 
-  addHighwayTee('mtn_entry', -275, 162, CITY_Y, 1, 0, 15.5, 0, -1, mountainRoad.width, 7.5, 'stop');
+  addHighwayTee(
+    'mtn_entry',
+    mtnEntryPt.x,
+    mtnEntryPt.z,
+    mtnEntryPt.y,
+    mtnEntryPt.tx,
+    mtnEntryPt.tz,
+    15.5,
+    mtnEntryPt.outX,
+    mtnEntryPt.outZ,
+    mountainRoad.width,
+    7.5,
+    'stop'
+  );
   addHighwayTee('ev_south_entry', VILLAGE_CENTER_X, 146, VILLAGE_Y, 1, 0, 15.5, 0, -1, VILLAGE_ROAD_W, 7.0, 'stop');
   addHighwayTee('ev_north_entry', VILLAGE_CENTER_X, -152, VILLAGE_Y, -1, 0, 15.5, 0, 1, VILLAGE_ROAD_W, 7.0, 'stop');
   addHighwayTee('ev_lighthouse_tee', VILLAGE_CENTER_X, LIGHTHOUSE_STREET_Z, VILLAGE_Y, 0, 1, VILLAGE_ROAD_W, 1, 0, VILLAGE_ROAD_W, 5.5, 'yield');
@@ -1483,6 +1849,7 @@ export function createIslandModel(): IslandModel {
   let gridSegX = 0;
   let gridSegZ = 0;
   let gridHeights: Float32Array | null = null;
+  const gridSampleScratch = { y: 0, nx: 0, ny: 1, nz: 0 };
 
   const sampleGridHeightAndNormal = (
     x: number,
@@ -1518,7 +1885,11 @@ export function createIslandModel(): IslandModel {
       dhdz = (hC - hD) / cellD;
     }
     const len = Math.hypot(dhdx, 1, dhdz) || 1;
-    return { y, nx: -dhdx / len, ny: 1 / len, nz: -dhdz / len };
+    gridSampleScratch.y = y;
+    gridSampleScratch.nx = -dhdx / len;
+    gridSampleScratch.ny = 1 / len;
+    gridSampleScratch.nz = -dhdz / len;
+    return gridSampleScratch;
   };
 
   const terrainHeightAt = (x: number, z: number): number => {
@@ -1550,38 +1921,39 @@ export function createIslandModel(): IslandModel {
       for (let i = 0; i < cands.length; i++) {
         const c = cands[i];
         const s = roads[c.roadIdx].samples[c.sampleIdx];
-        // Never carve/flatten the mountain ridge above the tunnel or beneath bridges!
+        // Never carve/flatten the mountain ridge above any tunnel bore or beneath bridges!
         if (s.isBridge || s.kind === 'tunnel') continue;
-        // Do not let approach roads flatten the mountain ridge inside the tunnel footprint!
+        // Do not let approach roads flatten the alpine mountain directly over either tunnel bore!
         let tunnelApproachFade = 1;
-        if (
-          (s.kind === 'gravel' || s.kind === 'forest') &&
-          Math.abs(z - NORTH_TUNNEL.z) < 52 &&
-          x > NORTH_TUNNEL.minX + 0.5 &&
-          x < NORTH_TUNNEL.maxX - 0.5
-        ) {
-          const edgeDist = Math.min(x - (NORTH_TUNNEL.minX + 0.5), NORTH_TUNNEL.maxX - 0.5 - x);
-          tunnelApproachFade = 1 - smoothstep(0, 6, edgeDist);
-          if (tunnelApproachFade <= 0.001) continue;
+        if (s.kind === 'gravel' || s.kind === 'forest' || s.kind === 'highway') {
+          if (isOverAnyTunnelBore(x, z, 32, -2)) {
+            tunnelApproachFade = 0;
+            continue;
+          }
+          if (isOverAnyTunnelBore(x, z, 44, -10)) {
+            tunnelApproachFade = 0.22;
+          }
         }
         const dist = Math.hypot(x - s.x, z - s.z);
         // Keep >= 1 full 10m terrain grid cell cleared outside road edges on hilly roads so slope triangles never poke onto asphalt
         const innerR =
           s.kind === 'gravel'
-            ? s.width * 0.5 + 13.5
+            ? s.width * 0.5 + 12.0
             : s.kind === 'forest'
-              ? s.width * 0.5 + 12.5
+              ? s.width * 0.5 + 10.5
               : s.kind === 'mountain' || s.kind === 'highway'
-                ? s.width * 0.5 + 14.5
+                ? s.width * 0.5 + 12.5
                 : s.width * 0.5 + 3.8;
         const outerR =
-          s.kind === 'mountain' || s.kind === 'gravel'
-            ? s.width * 0.5 + 50.0
-            : s.kind === 'highway'
-              ? s.width * 0.5 + 40.0
-              : s.kind === 'forest'
-                ? s.width * 0.5 + 30.0
-                : s.width * 0.5 + 20.0;
+          s.kind === 'mountain'
+            ? s.width * 0.5 + 26.0
+            : s.kind === 'gravel'
+              ? s.width * 0.5 + 42.0
+              : s.kind === 'highway'
+                ? s.width * 0.5 + 36.0
+                : s.kind === 'forest'
+                  ? s.width * 0.5 + 26.0
+                  : s.width * 0.5 + 20.0;
         if (dist < outerR) {
           const w = (1 - smoothstep(innerR, outerR, dist)) * tunnelApproachFade;
           const effectiveW = s.kind === 'mountain' || s.kind === 'gravel' || s.kind === 'forest' ? w : Math.max(w, plateauW);
@@ -1641,10 +2013,34 @@ export function createIslandModel(): IslandModel {
     gridHeights = heights;
   };
 
+  const hasTerrainGrid = (): boolean => gridHeights !== null;
+
   const getTerrainNormal = (x: number, z: number): THREE.Vector3 => {
-    const gridSample = sampleGridHeightAndNormal(x, z);
-    if (gridSample) {
-      return new THREE.Vector3(gridSample.nx, gridSample.ny, gridSample.nz);
+    if (gridHeights) {
+      const cellW = gridW / gridSegX;
+      const cellD = gridD / gridSegZ;
+      const stride = gridSegX + 1;
+      const fx = clamp((x + gridW * 0.5) / cellW, 0, gridSegX);
+      const fz = clamp((z + gridD * 0.5) / cellD, 0, gridSegZ);
+      const ix = Math.min(gridSegX, Math.max(0, Math.round(fx)));
+      const iz = Math.min(gridSegZ, Math.max(0, Math.round(fz)));
+      if (Math.abs(fx - ix) < 0.01 && Math.abs(fz - iz) < 0.01) {
+        const ixL = ix > 0 ? ix - 1 : 0;
+        const ixR = ix < gridSegX ? ix + 1 : gridSegX;
+        const izD = iz > 0 ? iz - 1 : 0;
+        const izU = iz < gridSegZ ? iz + 1 : gridSegZ;
+        const hL = gridHeights[iz * stride + ixL];
+        const hR = gridHeights[iz * stride + ixR];
+        const hD = gridHeights[izD * stride + ix];
+        const hU = gridHeights[izU * stride + ix];
+        const dxSpan = (ixR - ixL) * cellW || cellW;
+        const dzSpan = (izU - izD) * cellD || cellD;
+        return new THREE.Vector3((hL - hR) / dxSpan, 1, (hD - hU) / dzSpan).normalize();
+      }
+      const gridSample = sampleGridHeightAndNormal(x, z);
+      if (gridSample) {
+        return new THREE.Vector3(gridSample.nx, gridSample.ny, gridSample.nz);
+      }
     }
     const eps = 2.0;
     const hL = analyticalTerrainHeightAt(x - eps, z);
@@ -1655,27 +2051,31 @@ export function createIslandModel(): IslandModel {
   };
 
   const getDriveSurface = (x: number, z: number, prevY = CITY_Y): DriveSurface => {
-    // 0. Illuminated Mountain Tunnel interior (car drives cleanly THROUGH the ridge, never snapping onto the roof!)
-    if (
-      x >= NORTH_TUNNEL.minX - 2 &&
-      x <= NORTH_TUNNEL.maxX + 2 &&
-      Math.abs(z - NORTH_TUNNEL.z) <= NORTH_TUNNEL.halfW + 0.6 &&
-      prevY < NORTH_TUNNEL.roofY + 2.5
-    ) {
-      return {
-        y: NORTH_TUNNEL.floorY + 0.06,
-        nx: 0,
-        ny: 1,
-        nz: 0,
-        onRoad: true,
-        roadKind: 'tunnel',
-        isBridge: false,
-        inTunnel: true,
-        tunnelRoofY: NORTH_TUNNEL.roofY,
-        distFromCenter: Math.abs(z - NORTH_TUNNEL.z),
-        roadHalfW: NORTH_TUNNEL.halfW,
-        roadSample: null,
-      };
+    // 0. Illuminated Y-Tunnel interior (both main highway bore & north exit ramp!)
+    for (const t of TUNNEL_BRANCHES) {
+      const tp = projectOntoTunnel(t, x, z);
+      if (
+        tp.along >= -2.5 &&
+        tp.along <= tp.frame.length + 2.5 &&
+        Math.abs(tp.side) <= t.halfW + 0.8 &&
+        prevY < tp.roofY + 2.8
+      ) {
+        const slopeLen = Math.hypot(1, tp.frame.fy) || 1;
+        return {
+          y: tp.floorY + 0.06,
+          nx: (-tp.frame.fx * tp.frame.fy) / slopeLen,
+          ny: 1 / slopeLen,
+          nz: (-tp.frame.fz * tp.frame.fy) / slopeLen,
+          onRoad: true,
+          roadKind: 'tunnel',
+          isBridge: false,
+          inTunnel: true,
+          tunnelRoofY: tp.roofY,
+          distFromCenter: Math.abs(tp.side),
+          roadHalfW: t.halfW,
+          roadSample: null,
+        };
+      }
     }
 
     // 1. Solid drivable Harbor Wharf concrete deck
@@ -1789,8 +2189,9 @@ export function createIslandModel(): IslandModel {
         const d = Math.hypot(x - s.x, z - s.z);
         const halfW = s.width * 0.5 + 1.4;
         if (d <= halfW) {
-          // Height guard prevents snapping vertically onto a bridge OR higher mountain switchback from below!
+          // Height guard prevents snapping vertically onto a bridge/mountain from below OR an underground tunnel from above!
           if ((s.isBridge || s.kind === 'mountain') && prevY < s.y - 5.5 && prevY > -2.0) continue;
+          if (s.kind === 'tunnel' && prevY > s.y + 11.2) continue;
           if (d < bestDist) {
             bestDist = d;
             bestSample = s;
@@ -1875,6 +2276,22 @@ export function createIslandModel(): IslandModel {
       };
     }
 
+    const gridSample = sampleGridHeightAndNormal(x, z);
+    if (gridSample) {
+      return {
+        y: gridSample.y,
+        nx: gridSample.nx,
+        ny: gridSample.ny,
+        nz: gridSample.nz,
+        onRoad: false,
+        roadKind: null,
+        isBridge: false,
+        distFromCenter: Infinity,
+        roadHalfW: 0,
+        roadSample: null,
+      };
+    }
+
     const ty = terrainHeightAt(x, z);
     const n = getTerrainNormal(x, z);
     return {
@@ -1906,6 +2323,22 @@ export function createIslandModel(): IslandModel {
       { x: -162, z: -164 },
     ],
   ];
+
+  // Bake exact 10m terrain lattice matching chunk LOD0 so runtime queries & chunk streaming run in O(1)
+  const BAKED_STEP = 10;
+  const BAKED_SEG_X = TERRAIN_WORLD_W / BAKED_STEP;
+  const BAKED_SEG_Z = TERRAIN_WORLD_D / BAKED_STEP;
+  const bakedHeights = new Float32Array((BAKED_SEG_X + 1) * (BAKED_SEG_Z + 1));
+  const bakedStartX = -TERRAIN_WORLD_W * 0.5;
+  const bakedStartZ = -TERRAIN_WORLD_D * 0.5;
+  for (let iz = 0; iz <= BAKED_SEG_Z; iz++) {
+    const wz = bakedStartZ + iz * BAKED_STEP;
+    const rowOff = iz * (BAKED_SEG_X + 1);
+    for (let ix = 0; ix <= BAKED_SEG_X; ix++) {
+      bakedHeights[rowOff + ix] = analyticalTerrainHeightAt(bakedStartX + ix * BAKED_STEP, wz);
+    }
+  }
+  bindTerrainGrid(TERRAIN_WORLD_W, TERRAIN_WORLD_D, BAKED_SEG_X, BAKED_SEG_Z, bakedHeights);
 
   // Spawn backed into Stall 4 (east-most free stall, clear of the keeper's cottage) of the Lighthouse parking lot
   const spawnX = LIGHTHOUSE_PARKING.x - 11.5 + 2.3 + 4 * 4.6;
@@ -1972,6 +2405,7 @@ export function createIslandModel(): IslandModel {
     getTerrainNormal,
     isInsidePlayableLand,
     bindTerrainGrid,
+    hasTerrainGrid,
     findNearestRoadPoint,
   };
 }

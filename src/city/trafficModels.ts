@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { CityTextureAtlas } from './textures';
+import { ConformingGrid, createConformingQuadGrid } from './groundLightProjection';
 
 export type VehicleArchetype = 'sedan' | 'coupe' | 'suv' | 'van' | 'compact' | 'tractor' | 'truck';
 
@@ -9,6 +10,8 @@ export interface VehicleLightRefs {
   blinkerLeftMat: THREE.MeshBasicMaterial;
   blinkerRightMat: THREE.MeshBasicMaterial;
   hlPool: THREE.Mesh;
+  hlPoolGrid: ConformingGrid;
+  hlPoolSpec: { width: number; zStart: number; zEnd: number };
   beaconGroup?: THREE.Group;
   beaconGlowMat?: THREE.MeshBasicMaterial;
   /** Trailer rear light refs (tractor only) */
@@ -41,6 +44,10 @@ export interface SharedTrafficAssets {
   tractorGreenMat: THREE.MeshStandardMaterial;
   tractorRedMat: THREE.MeshStandardMaterial;
   tractorChassisMat: THREE.MeshStandardMaterial;
+  getBoxGeo: (w: number, h: number, d: number) => THREE.BoxGeometry;
+  getCylGeo: (rt: number, rb: number, h: number, segs: number, rotZ?: number) => THREE.CylinderGeometry;
+  getPlaneGeo: (w: number, d: number) => THREE.PlaneGeometry;
+  getPaintMat: (hex: number, roughness: number, metalness: number) => THREE.MeshStandardMaterial;
   dispose: () => void;
 }
 
@@ -51,6 +58,52 @@ export function createSharedTrafficAssets(
   const disposables: Array<{ dispose: () => void }> = [];
   const track = <T extends THREE.Material>(m: T): T => {
     disposables.push(m);
+    return m;
+  };
+  const boxCache = new Map<string, THREE.BoxGeometry>();
+  const cylCache = new Map<string, THREE.CylinderGeometry>();
+  const planeCache = new Map<string, THREE.PlaneGeometry>();
+  const paintCache = new Map<string, THREE.MeshStandardMaterial>();
+
+  const getBoxGeo = (w: number, h: number, d: number): THREE.BoxGeometry => {
+    const key = `${w}|${h}|${d}`;
+    let g = boxCache.get(key);
+    if (!g) {
+      g = new THREE.BoxGeometry(w, h, d);
+      boxCache.set(key, g);
+      disposables.push(g);
+    }
+    return g;
+  };
+  const getCylGeo = (rt: number, rb: number, h: number, segs: number, rotZ = 0): THREE.CylinderGeometry => {
+    const key = `${rt}|${rb}|${h}|${segs}|${rotZ}`;
+    let g = cylCache.get(key);
+    if (!g) {
+      g = new THREE.CylinderGeometry(rt, rb, h, segs);
+      if (rotZ !== 0) g.rotateZ(rotZ);
+      cylCache.set(key, g);
+      disposables.push(g);
+    }
+    return g;
+  };
+  const getPlaneGeo = (w: number, d: number): THREE.PlaneGeometry => {
+    const key = `${w}|${d}`;
+    let g = planeCache.get(key);
+    if (!g) {
+      g = new THREE.PlaneGeometry(w, d);
+      planeCache.set(key, g);
+      disposables.push(g);
+    }
+    return g;
+  };
+  const getPaintMat = (hex: number, roughness: number, metalness: number): THREE.MeshStandardMaterial => {
+    const key = `${hex}|${roughness}|${metalness}`;
+    let m = paintCache.get(key);
+    if (!m) {
+      m = new THREE.MeshStandardMaterial({ color: hex, roughness, metalness });
+      paintCache.set(key, m);
+      disposables.push(m);
+    }
     return m;
   };
 
@@ -97,9 +150,10 @@ export function createSharedTrafficAssets(
         opacity: lightsInitiallyOn ? 0.34 : 0,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
+        vertexColors: true,
         polygonOffset: true,
-        polygonOffsetFactor: -1,
-        polygonOffsetUnits: -1,
+        polygonOffsetFactor: -3,
+        polygonOffsetUnits: -3,
       })
     ),
     shadowMat: track(
@@ -159,6 +213,10 @@ export function createSharedTrafficAssets(
         metalness: 0.55,
       })
     ),
+    getBoxGeo,
+    getCylGeo,
+    getPlaneGeo,
+    getPaintMat,
     dispose: () => {
       for (const d of disposables) d.dispose();
     },
@@ -270,12 +328,10 @@ export function buildNpcCarModel(
   const d = CAR_DIMS[archetype];
   const group = new THREE.Group();
 
-  const paintMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: paintHex,
-      roughness: archetype === 'coupe' ? 0.24 : 0.34,
-      metalness: archetype === 'van' ? 0.3 : 0.58,
-    })
+  const paintMat = shared.getPaintMat(
+    paintHex,
+    archetype === 'coupe' ? 0.24 : 0.34,
+    archetype === 'van' ? 0.3 : 0.58
   );
 
   // Per-vehicle dynamic light materials (brake lights + individual L/R blinkers!)
@@ -290,7 +346,7 @@ export function buildNpcCarModel(
 
   // 1. Primary body
   const body = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(d.bodyW, d.bodyH, d.bodyL)),
+    shared.getBoxGeo(d.bodyW, d.bodyH, d.bodyL),
     paintMat
   );
   body.position.y = d.bodyY;
@@ -299,7 +355,7 @@ export function buildNpcCarModel(
 
   // Lower dark bumper / skirt trim
   const trim = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(d.bodyW + 0.05, 0.16, d.bodyL + 0.06)),
+    shared.getBoxGeo(d.bodyW + 0.05, 0.16, d.bodyL + 0.06),
     shared.darkTrimMat
   );
   trim.position.y = d.wheelR - 0.01;
@@ -307,14 +363,14 @@ export function buildNpcCarModel(
 
   // 2. Cabin greenhouse glass + painted roof cap
   const cabin = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(d.cabinW, d.cabinH, d.cabinL)),
+    shared.getBoxGeo(d.cabinW, d.cabinH, d.cabinL),
     shared.glassMat
   );
   cabin.position.set(0, d.bodyY + d.bodyH * 0.5 + d.cabinH * 0.45, d.cabinZ);
   group.add(cabin);
 
   const roofCap = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(d.cabinW - 0.08, 0.1, d.roofL)),
+    shared.getBoxGeo(d.cabinW - 0.08, 0.1, d.roofL),
     paintMat
   );
   roofCap.position.set(0, d.bodyY + d.bodyH * 0.5 + d.cabinH * 0.9 + 0.02, d.cabinZ + 0.02);
@@ -323,13 +379,13 @@ export function buildNpcCarModel(
   // Optional sport rear lip on coupe or roof rails on SUV
   if (archetype === 'coupe') {
     const lip = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(d.bodyW * 0.82, 0.08, 0.24)),
+      shared.getBoxGeo(d.bodyW * 0.82, 0.08, 0.24),
       shared.darkTrimMat
     );
     lip.position.set(0, d.bodyY + d.bodyH * 0.5 + 0.12, d.bodyL * 0.5 - 0.18);
     group.add(lip);
   } else if (archetype === 'suv') {
-    const railGeo = trackGeo(new THREE.BoxGeometry(0.08, 0.08, d.roofL * 0.86));
+    const railGeo = shared.getBoxGeo(0.08, 0.08, d.roofL * 0.86);
     for (const sx of [-d.cabinW * 0.38, d.cabinW * 0.38]) {
       const rail = new THREE.Mesh(railGeo, shared.chromeMat);
       rail.position.set(sx, d.bodyY + d.bodyH * 0.5 + d.cabinH * 0.9 + 0.1, d.cabinZ + 0.02);
@@ -339,14 +395,14 @@ export function buildNpcCarModel(
 
   // Front grille accent
   const grille = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(d.bodyW * 0.44, 0.2, 0.06)),
+    shared.getBoxGeo(d.bodyW * 0.44, 0.2, 0.06),
     shared.darkTrimMat
   );
   grille.position.set(0, d.bodyY - 0.08, -d.bodyL * 0.5 - 0.01);
   group.add(grille);
 
   // Wing mirrors
-  const mirrorGeo = trackGeo(new THREE.BoxGeometry(0.22, 0.11, 0.14));
+  const mirrorGeo = shared.getBoxGeo(0.22, 0.11, 0.14);
   for (const sx of [-(d.bodyW * 0.5 + 0.06), d.bodyW * 0.5 + 0.06]) {
     const mir = new THREE.Mesh(mirrorGeo, paintMat);
     mir.position.set(sx, d.bodyY + d.bodyH * 0.45, -d.bodyL * 0.16);
@@ -354,10 +410,8 @@ export function buildNpcCarModel(
   }
 
   // 3. Articulated wheels (tire + metallic rim)
-  const tireGeo = trackGeo(new THREE.CylinderGeometry(d.wheelR, d.wheelR, d.wheelW, 14));
-  tireGeo.rotateZ(Math.PI / 2);
-  const rimGeo = trackGeo(new THREE.CylinderGeometry(d.wheelR * 0.58, d.wheelR * 0.58, d.wheelW + 0.02, 10));
-  rimGeo.rotateZ(Math.PI / 2);
+  const tireGeo = shared.getCylGeo(d.wheelR, d.wheelR, d.wheelW, 14, Math.PI / 2);
+  const rimGeo = shared.getCylGeo(d.wheelR * 0.58, d.wheelR * 0.58, d.wheelW + 0.02, 10, Math.PI / 2);
 
   const wheels: THREE.Object3D[] = [];
   const frontSteerPivots: THREE.Group[] = [];
@@ -381,7 +435,7 @@ export function buildNpcCarModel(
   }
 
   // 4. Headlights & Taillights
-  const hlGeo = trackGeo(new THREE.BoxGeometry(0.36, 0.14, 0.08));
+  const hlGeo = shared.getBoxGeo(0.36, 0.14, 0.08);
   const frontZ = -d.bodyL * 0.5 - 0.015;
   const rearZ = d.bodyL * 0.5 + 0.015;
 
@@ -392,14 +446,14 @@ export function buildNpcCarModel(
   }
 
   const tlBar = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(d.bodyW * 0.62, 0.14, 0.08)),
+    shared.getBoxGeo(d.bodyW * 0.62, 0.14, 0.08),
     tlMat
   );
   tlBar.position.set(0, d.bodyY + 0.12, rearZ);
   group.add(tlBar);
 
   // 5. Crisp wraparound amber turn signal blinkers (visible from front, rear & side!)
-  const blinkGeo = trackGeo(new THREE.BoxGeometry(0.24, 0.15, 0.24));
+  const blinkGeo = shared.getBoxGeo(0.24, 0.15, 0.24);
   const blX = d.bodyW * 0.5 - 0.05;
   const blY = d.bodyY + 0.1;
 
@@ -414,17 +468,17 @@ export function buildNpcCarModel(
   rrBlink.position.set(blX, blY, rearZ - 0.08);
   group.add(flBlink, rlBlink, frBlink, rrBlink);
 
-  // 6. Headlight road glow pool + soft contact shadow
-  const hlPool = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(8.8, 13.5)),
-    shared.hlPoolMat
-  );
-  hlPool.rotation.x = -Math.PI / 2;
-  hlPool.position.set(0, 0.05, -d.bodyL * 0.5 - 6.7);
+  // 6. Headlight road glow pool (conforming grid) + soft contact shadow
+  const hlZStart = d.bodyL * 0.5 - 0.05;
+  const hlZEnd = hlZStart + 13.5;
+  const hlPoolGrid = createConformingQuadGrid(3, 5, 8.8, hlZStart, hlZEnd, 0.055);
+  trackGeo(hlPoolGrid.geometry);
+  const hlPool = new THREE.Mesh(hlPoolGrid.geometry, shared.hlPoolMat);
+  hlPool.frustumCulled = false;
   group.add(hlPool);
 
   const shadow = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(d.bodyW + 0.9, d.bodyL + 1.0)),
+    shared.getPlaneGeo(d.bodyW + 0.9, d.bodyL + 1.0),
     shared.shadowMat
   );
   shadow.rotation.x = -Math.PI / 2;
@@ -441,6 +495,8 @@ export function buildNpcCarModel(
       blinkerLeftMat,
       blinkerRightMat,
       hlPool,
+      hlPoolGrid,
+      hlPoolSpec: { width: 8.8, zStart: hlZStart, zEnd: hlZEnd },
     },
     halfLength: d.bodyL * 0.5,
     halfWidth: d.bodyW * 0.5,
@@ -475,7 +531,7 @@ export function buildTractorModel(
 
   // 1. Dark steel underframe chassis
   const frame = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.18, 0.42, 3.65)),
+    shared.getBoxGeo(1.18, 0.42, 3.65),
     shared.tractorChassisMat
   );
   frame.position.set(0, 0.85, -0.05);
@@ -484,7 +540,7 @@ export function buildTractorModel(
 
   // Front weight bumper block
   const weight = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.0, 0.48, 0.42)),
+    shared.getBoxGeo(1.0, 0.48, 0.42),
     shared.tractorChassisMat
   );
   weight.position.set(0, 0.72, -2.02);
@@ -493,7 +549,7 @@ export function buildTractorModel(
 
   // 2. Sculpted engine hood (tapered forward green silhouette!)
   const hood = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.08, 0.78, 1.98)),
+    shared.getBoxGeo(1.08, 0.78, 1.98),
     bodyMat
   );
   hood.position.set(0, 1.4, -0.88);
@@ -502,7 +558,7 @@ export function buildTractorModel(
 
   // Radiator grille & side vents
   const grille = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(0.92, 0.62, 0.08)),
+    shared.getBoxGeo(0.92, 0.62, 0.08),
     shared.darkTrimMat
   );
   grille.position.set(0, 1.38, -1.89);
@@ -510,7 +566,7 @@ export function buildTractorModel(
 
   // Yellow racing stripe along tractor hood
   const stripe = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.11, 0.1, 1.88)),
+    shared.getBoxGeo(1.11, 0.1, 1.88),
     shared.yellowRimMat
   );
   stripe.position.set(0, 1.48, -0.88);
@@ -518,7 +574,7 @@ export function buildTractorModel(
 
   // Tall vertical exhaust stack pipe
   const pipe = new THREE.Mesh(
-    trackGeo(new THREE.CylinderGeometry(0.06, 0.07, 1.35, 8)),
+    shared.getCylGeo(0.06, 0.07, 1.35, 8),
     shared.darkTrimMat
   );
   pipe.position.set(0.46, 2.28, -1.18);
@@ -527,21 +583,21 @@ export function buildTractorModel(
 
   // 3. Elevated glazed operator cab + green overhanging roof
   const cabFloor = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.52, 0.18, 1.56)),
+    shared.getBoxGeo(1.52, 0.18, 1.56),
     shared.tractorChassisMat
   );
   cabFloor.position.set(0, 1.24, 0.86);
   group.add(cabFloor);
 
   const cabGlass = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.4, 1.32, 1.38)),
+    shared.getBoxGeo(1.4, 1.32, 1.38),
     shared.glassMat
   );
   cabGlass.position.set(0, 1.98, 0.86);
   group.add(cabGlass);
 
   // Cab corner pillars
-  const pillarGeo = trackGeo(new THREE.BoxGeometry(0.11, 1.38, 0.11));
+  const pillarGeo = shared.getBoxGeo(0.11, 1.38, 0.11);
   for (const sx of [-0.69, 0.69]) {
     for (const sz of [0.18, 1.54]) {
       const p = new THREE.Mesh(pillarGeo, shared.tractorChassisMat);
@@ -551,7 +607,7 @@ export function buildTractorModel(
   }
 
   const cabRoof = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.66, 0.18, 1.72)),
+    shared.getBoxGeo(1.66, 0.18, 1.72),
     bodyMat
   );
   cabRoof.position.set(0, 2.74, 0.86);
@@ -559,7 +615,7 @@ export function buildTractorModel(
   group.add(cabRoof);
 
   // Rear wheel mudguard fenders (curved box arches over giant rear tires)
-  const fenderGeo = trackGeo(new THREE.BoxGeometry(0.56, 0.16, 1.45));
+  const fenderGeo = shared.getBoxGeo(0.56, 0.16, 1.45);
   for (const sx of [-0.92, 0.92]) {
     const f = new THREE.Mesh(fenderGeo, bodyMat);
     f.position.set(sx, 1.78, 0.98);
@@ -570,12 +626,12 @@ export function buildTractorModel(
   const beaconGroup = new THREE.Group();
   beaconGroup.position.set(0.45, 2.95, 0.86);
   const beaconBase = new THREE.Mesh(
-    trackGeo(new THREE.CylinderGeometry(0.12, 0.14, 0.14, 10)),
+    shared.getCylGeo(0.12, 0.14, 0.14, 10),
     shared.darkTrimMat
   );
   beaconBase.position.y = -0.05;
   const beaconLamp = new THREE.Mesh(
-    trackGeo(new THREE.CylinderGeometry(0.11, 0.11, 0.24, 10)),
+    shared.getCylGeo(0.11, 0.11, 0.24, 10),
     beaconGlowMat
   );
   beaconLamp.position.y = 0.12;
@@ -583,10 +639,8 @@ export function buildTractorModel(
   group.add(beaconGroup);
 
   // 5. Giant Rear Wheels (r = 0.86) + Smaller Steerable Front Wheels (r = 0.52)
-  const rearTireGeo = trackGeo(new THREE.CylinderGeometry(0.86, 0.86, 0.52, 18));
-  rearTireGeo.rotateZ(Math.PI / 2);
-  const rearRimGeo = trackGeo(new THREE.CylinderGeometry(0.48, 0.48, 0.55, 12));
-  rearRimGeo.rotateZ(Math.PI / 2);
+  const rearTireGeo = shared.getCylGeo(0.86, 0.86, 0.52, 18, Math.PI / 2);
+  const rearRimGeo = shared.getCylGeo(0.48, 0.48, 0.55, 12, Math.PI / 2);
 
   for (const sx of [-0.96, 0.96]) {
     const roller = new THREE.Group();
@@ -597,10 +651,8 @@ export function buildTractorModel(
     wheels.push(roller);
   }
 
-  const frontTireGeo = trackGeo(new THREE.CylinderGeometry(0.52, 0.52, 0.34, 16));
-  frontTireGeo.rotateZ(Math.PI / 2);
-  const frontRimGeo = trackGeo(new THREE.CylinderGeometry(0.28, 0.28, 0.36, 10));
-  frontRimGeo.rotateZ(Math.PI / 2);
+  const frontTireGeo = shared.getCylGeo(0.52, 0.52, 0.34, 16, Math.PI / 2);
+  const frontRimGeo = shared.getCylGeo(0.28, 0.28, 0.36, 10, Math.PI / 2);
 
   for (const sx of [-0.84, 0.84]) {
     const pivot = new THREE.Group();
@@ -615,19 +667,19 @@ export function buildTractorModel(
   }
 
   // 6. Headlights, Taillights, & Wraparound Amber Blinkers
-  const hlGeo = trackGeo(new THREE.BoxGeometry(0.22, 0.16, 0.08));
+  const hlGeo = shared.getBoxGeo(0.22, 0.16, 0.08);
   for (const sx of [-0.36, 0.36]) {
     const hl = new THREE.Mesh(hlGeo, hlMat);
     hl.position.set(sx, 1.48, -1.91);
     group.add(hl);
   }
-  const tlGeo = trackGeo(new THREE.BoxGeometry(0.28, 0.14, 0.08));
+  const tlGeo = shared.getBoxGeo(0.28, 0.14, 0.08);
   for (const sx of [-0.72, 0.72]) {
     const tl = new THREE.Mesh(tlGeo, tlMat);
     tl.position.set(sx, 1.66, 1.66);
     group.add(tl);
   }
-  const blGeo = trackGeo(new THREE.BoxGeometry(0.2, 0.16, 0.18));
+  const blGeo = shared.getBoxGeo(0.2, 0.16, 0.18);
   for (const zPos of [-1.85, 1.62]) {
     const blL = new THREE.Mesh(blGeo, blinkerLeftMat);
     blL.position.set(-0.88, 1.56, zPos);
@@ -636,16 +688,14 @@ export function buildTractorModel(
     group.add(blL, blR);
   }
 
-  const hlPool = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(8.5, 12.0)),
-    shared.hlPoolMat
-  );
-  hlPool.rotation.x = -Math.PI / 2;
-  hlPool.position.set(0, 0.05, -7.8);
+  const hlPoolGrid = createConformingQuadGrid(3, 5, 8.5, 1.8, 13.8, 0.055);
+  trackGeo(hlPoolGrid.geometry);
+  const hlPool = new THREE.Mesh(hlPoolGrid.geometry, shared.hlPoolMat);
+  hlPool.frustumCulled = false;
   group.add(hlPool);
 
   const shadow = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(3.2, 4.9)),
+    shared.getPlaneGeo(3.2, 4.9),
     shared.shadowMat
   );
   shadow.rotation.x = -Math.PI / 2;
@@ -658,7 +708,7 @@ export function buildTractorModel(
 
   // Steel drawbar hitch tongue reaching forward to tractor rear
   const drawbar = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(0.18, 0.14, 2.2)),
+    shared.getBoxGeo(0.18, 0.14, 2.2),
     shared.tractorChassisMat
   );
   drawbar.position.set(0, 0.56, -2.55);
@@ -666,7 +716,7 @@ export function buildTractorModel(
 
   // Wooden flatbed deck
   const deck = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.18, 0.22, 4.2)),
+    shared.getBoxGeo(2.18, 0.22, 4.2),
     shared.woodMat
   );
   deck.position.set(0, 0.92, 0.35);
@@ -674,14 +724,14 @@ export function buildTractorModel(
   trailerGroup.add(deck);
 
   // Low timber side slats
-  const railGeo = trackGeo(new THREE.BoxGeometry(0.12, 0.58, 4.2));
+  const railGeo = shared.getBoxGeo(0.12, 0.58, 4.2);
   for (const sx of [-1.03, 1.03]) {
     const r = new THREE.Mesh(railGeo, shared.woodMat);
     r.position.set(sx, 1.32, 0.35);
     trailerGroup.add(r);
   }
   const frontWall = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.18, 0.58, 0.12)),
+    shared.getBoxGeo(2.18, 0.58, 0.12),
     shared.woodMat
   );
   frontWall.position.set(0, 1.32, -1.7);
@@ -691,8 +741,7 @@ export function buildTractorModel(
   trailerGroup.add(rearWall);
 
   // Three golden cylindrical hay bales strapped cleanly onto the flatbed!
-  const baleGeo = trackGeo(new THREE.CylinderGeometry(0.68, 0.68, 1.72, 16));
-  baleGeo.rotateZ(Math.PI / 2);
+  const baleGeo = shared.getCylGeo(0.68, 0.68, 1.72, 16, Math.PI / 2);
   const twineGeo = trackGeo(new THREE.TorusGeometry(0.69, 0.03, 6, 16));
   twineGeo.rotateY(Math.PI / 2);
   for (const [by, bz] of [
@@ -712,10 +761,8 @@ export function buildTractorModel(
   }
 
   // Trailer wheels
-  const tTireGeo = trackGeo(new THREE.CylinderGeometry(0.46, 0.46, 0.34, 14));
-  tTireGeo.rotateZ(Math.PI / 2);
-  const tRimGeo = trackGeo(new THREE.CylinderGeometry(0.26, 0.26, 0.36, 10));
-  tRimGeo.rotateZ(Math.PI / 2);
+  const tTireGeo = shared.getCylGeo(0.46, 0.46, 0.34, 14, Math.PI / 2);
+  const tRimGeo = shared.getCylGeo(0.26, 0.26, 0.36, 10, Math.PI / 2);
   for (const sx of [-0.94, 0.94]) {
     const tw = new THREE.Group();
     tw.position.set(sx, 0.46, 0.55);
@@ -727,7 +774,7 @@ export function buildTractorModel(
 
   // Trailer rear taillights & blinkers so following drivers clearly see the tractor signaling!
   const tRearTl = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(0.32, 0.14, 0.08)),
+    shared.getBoxGeo(0.32, 0.14, 0.08),
     tlMat
   );
   tRearTl.position.set(-0.62, 0.78, 2.48);
@@ -736,19 +783,19 @@ export function buildTractorModel(
   trailerGroup.add(tRearTl, tRearTl2);
 
   const tBlL = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(0.22, 0.15, 0.1)),
+    shared.getBoxGeo(0.22, 0.15, 0.1),
     blinkerLeftMat
   );
   tBlL.position.set(-0.92, 0.78, 2.48);
   const tBlR = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(0.22, 0.15, 0.1)),
+    shared.getBoxGeo(0.22, 0.15, 0.1),
     blinkerRightMat
   );
   tBlR.position.set(0.92, 0.78, 2.48);
   trailerGroup.add(tBlL, tBlR);
 
   const tShadow = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(2.9, 5.2)),
+    shared.getPlaneGeo(2.9, 5.2),
     shared.shadowMat
   );
   tShadow.rotation.x = -Math.PI / 2;
@@ -765,6 +812,8 @@ export function buildTractorModel(
       blinkerLeftMat,
       blinkerRightMat,
       hlPool,
+      hlPoolGrid,
+      hlPoolSpec: { width: 8.5, zStart: 1.8, zEnd: 13.8 },
       beaconGroup,
       beaconGlowMat,
       trailerGroup,
@@ -791,27 +840,9 @@ export function buildTruckModel(
   const wheels: THREE.Object3D[] = [];
   const frontSteerPivots: THREE.Group[] = [];
 
-  const cabMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: cabColorHex,
-      roughness: 0.32,
-      metalness: 0.55,
-    })
-  );
-  const cargoBoxMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xe6ebf0,
-      roughness: 0.58,
-      metalness: 0.14,
-    })
-  );
-  const stripeMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: cabColorHex,
-      roughness: 0.42,
-      metalness: 0.38,
-    })
-  );
+  const cabMat = shared.getPaintMat(cabColorHex, 0.32, 0.55);
+  const cargoBoxMat = shared.getPaintMat(0xe6ebf0, 0.58, 0.14);
+  const stripeMat = shared.getPaintMat(cabColorHex, 0.42, 0.38);
 
   const hlMat = trackMat(new THREE.MeshBasicMaterial({ color: lightsInitiallyOn ? 0xfff3d1 : 0x8a929e }));
   const tlMat = trackMat(new THREE.MeshBasicMaterial({ color: lightsInitiallyOn ? 0xb52424 : 0x5c1818 }));
@@ -821,7 +852,7 @@ export function buildTruckModel(
 
   // 1. Heavy steel chassis frame rails & bumpers
   const chassis = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.76, 0.34, 7.05)),
+    shared.getBoxGeo(1.76, 0.34, 7.05),
     shared.tractorChassisMat
   );
   chassis.position.set(0, 0.64, 0.05);
@@ -829,32 +860,30 @@ export function buildTruckModel(
   group.add(chassis);
 
   const frontBumper = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.34, 0.42, 0.32)),
+    shared.getBoxGeo(2.34, 0.42, 0.32),
     shared.darkTrimMat
   );
   frontBumper.position.set(0, 0.64, -3.52);
   group.add(frontBumper);
 
   const rearBar = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.26, 0.24, 0.2)),
+    shared.getBoxGeo(2.26, 0.24, 0.2),
     shared.darkTrimMat
   );
   rearBar.position.set(0, 0.56, 3.62);
   group.add(rearBar);
 
   // Side fuel tanks / toolboxes tucked cleanly between front & rear axles
+  const tankGeo = shared.getBoxGeo(0.38, 0.44, 1.45);
   for (const sx of [-0.94, 0.94]) {
-    const tank = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.38, 0.44, 1.45)),
-      shared.chromeMat
-    );
+    const tank = new THREE.Mesh(tankGeo, shared.chromeMat);
     tank.position.set(sx, 0.66, -0.35);
     group.add(tank);
   }
 
   // 2. Forward Cab-Over Driver Cabin
   const cabBody = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.32, 2.15, 1.95)),
+    shared.getBoxGeo(2.32, 2.15, 1.95),
     cabMat
   );
   cabBody.position.set(0, 1.85, -2.55);
@@ -864,7 +893,7 @@ export function buildTruckModel(
 
   // Aerodynamic roof spoiler fairing tapering toward cargo box
   const fairing = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.22, 0.58, 1.45)),
+    shared.getBoxGeo(2.22, 0.58, 1.45),
     cabMat
   );
   fairing.position.set(0, 3.16, -2.25);
@@ -874,46 +903,43 @@ export function buildTruckModel(
 
   // Panoramic windshield + cab side windows
   const windshield = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.12, 0.92, 0.08)),
+    shared.getBoxGeo(2.12, 0.92, 0.08),
     shared.glassMat
   );
   windshield.position.set(0, 2.32, -3.51);
   group.add(windshield);
 
+  const sideWinGeo = shared.getBoxGeo(0.08, 0.78, 1.25);
+  const truckMirrorGeo = shared.getBoxGeo(0.14, 0.44, 0.16);
   for (const sx of [-1.14, 1.14]) {
-    const sideWin = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.08, 0.78, 1.25)),
-      shared.glassMat
-    );
+    const sideWin = new THREE.Mesh(sideWinGeo, shared.glassMat);
     sideWin.position.set(sx, 2.32, -2.62);
     group.add(sideWin);
 
     // Tall wing mirror arm
-    const mirror = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.14, 0.44, 0.16)),
-      shared.darkTrimMat
-    );
+    const mirror = new THREE.Mesh(truckMirrorGeo, shared.darkTrimMat);
     mirror.position.set(sx * 1.12, 2.25, -3.28);
     group.add(mirror);
   }
 
   // Front radiator grille + sun visor
   const grille = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(1.64, 0.68, 0.08)),
+    shared.getBoxGeo(1.64, 0.68, 0.08),
     shared.darkTrimMat
   );
   grille.position.set(0, 1.32, -3.52);
   group.add(grille);
 
   const visor = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(2.28, 0.14, 0.3)),
+    shared.getBoxGeo(2.28, 0.14, 0.3),
     shared.darkTrimMat
   );
   visor.position.set(0, 2.94, -3.6);
   group.add(visor);
 
+  const markerGeo = shared.getBoxGeo(0.16, 0.1, 0.1);
   for (const mx of [-0.72, 0, 0.72]) {
-    const mk = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.16, 0.1, 0.1)), markerMat);
+    const mk = new THREE.Mesh(markerGeo, markerMat);
     mk.position.set(mx, 3.04, -3.48);
     group.add(mk);
   }
@@ -924,7 +950,7 @@ export function buildTruckModel(
   const boxH = 2.52;
   const boxZ = 1.12;
   const cargoBox = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(boxW, boxH, boxLen)),
+    shared.getBoxGeo(boxW, boxH, boxLen),
     cargoBoxMat
   );
   cargoBox.position.set(0, 2.1, boxZ);
@@ -933,14 +959,14 @@ export function buildTruckModel(
   group.add(cargoBox);
 
   const liveryStripe = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(boxW + 0.04, 0.46, boxLen - 0.12)),
+    shared.getBoxGeo(boxW + 0.04, 0.46, boxLen - 0.12),
     stripeMat
   );
   liveryStripe.position.set(0, 2.08, boxZ);
   group.add(liveryStripe);
 
   const rearDoor = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(boxW - 0.24, boxH - 0.24, 0.08)),
+    shared.getBoxGeo(boxW - 0.24, boxH - 0.24, 0.08),
     shared.rimMat
   );
   rearDoor.position.set(0, 2.1, boxZ + boxLen * 0.5 + 0.02);
@@ -948,10 +974,8 @@ export function buildTruckModel(
 
   // 4. Heavy Duty Wheels (1 Steerable Front Axle + Tandem Dual-Rear Axles)
   const wheelR = 0.5;
-  const tireGeo = trackGeo(new THREE.CylinderGeometry(wheelR, wheelR, 0.34, 16));
-  tireGeo.rotateZ(Math.PI / 2);
-  const rimGeo = trackGeo(new THREE.CylinderGeometry(0.28, 0.28, 0.36, 10));
-  rimGeo.rotateZ(Math.PI / 2);
+  const tireGeo = shared.getCylGeo(wheelR, wheelR, 0.34, 16, Math.PI / 2);
+  const rimGeo = shared.getCylGeo(0.28, 0.28, 0.36, 10, Math.PI / 2);
 
   for (const sx of [-1.06, 1.06]) {
     const pivot = new THREE.Group();
@@ -977,9 +1001,9 @@ export function buildTruckModel(
   }
 
   // 5. Headlights, Taillights, Amber Blinkers & Ground Pools
-  const hlGeo = trackGeo(new THREE.BoxGeometry(0.32, 0.16, 0.08));
-  const tlGeo = trackGeo(new THREE.BoxGeometry(0.34, 0.14, 0.08));
-  const blGeo = trackGeo(new THREE.BoxGeometry(0.18, 0.14, 0.12));
+  const hlGeo = shared.getBoxGeo(0.32, 0.16, 0.08);
+  const tlGeo = shared.getBoxGeo(0.34, 0.14, 0.08);
+  const blGeo = shared.getBoxGeo(0.18, 0.14, 0.12);
 
   for (const sx of [-0.88, 0.88]) {
     const hl = new THREE.Mesh(hlGeo, hlMat);
@@ -998,16 +1022,14 @@ export function buildTruckModel(
     group.add(blL, blR);
   }
 
-  const hlPool = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(9.6, 13.5)),
-    shared.hlPoolMat
-  );
-  hlPool.rotation.x = -Math.PI / 2;
-  hlPool.position.set(0, 0.05, -9.8);
+  const hlPoolGrid = createConformingQuadGrid(3, 5, 9.6, 3.05, 16.55, 0.055);
+  trackGeo(hlPoolGrid.geometry);
+  const hlPool = new THREE.Mesh(hlPoolGrid.geometry, shared.hlPoolMat);
+  hlPool.frustumCulled = false;
   group.add(hlPool);
 
   const shadow = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(3.4, 8.2)),
+    shared.getPlaneGeo(3.4, 8.2),
     shared.shadowMat
   );
   shadow.rotation.x = -Math.PI / 2;
@@ -1024,6 +1046,8 @@ export function buildTruckModel(
       blinkerLeftMat,
       blinkerRightMat,
       hlPool,
+      hlPoolGrid,
+      hlPoolSpec: { width: 9.6, zStart: 3.05, zEnd: 16.55 },
     },
     halfLength: 3.6,
     halfWidth: 1.22,

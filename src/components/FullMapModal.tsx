@@ -331,7 +331,15 @@ export function FullMapModal({
               </text>
             )}
             {data?.tunnel && (
-              <text x={sx((data.tunnel.x0 + data.tunnel.x1) * 0.5)} y={sz(data.tunnel.z0 - 55)} textAnchor="middle" fill="#bae6fd" fontSize="10" fontFamily="Plus Jakarta Sans, sans-serif" fontWeight="600">
+              <text
+                x={sx((data.tunnel.x0 + data.tunnel.x1) * 0.5)}
+                y={sz((data.tunnel.z0 + data.tunnel.z1) * 0.5 - 42)}
+                textAnchor="middle"
+                fill="#bae6fd"
+                fontSize="10"
+                fontFamily="Plus Jakarta Sans, sans-serif"
+                fontWeight="600"
+              >
                 {data.tunnel.label}
               </text>
             )}

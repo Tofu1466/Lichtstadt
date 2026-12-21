@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { RotateCcw, X } from 'lucide-react';
 import {
   DEFAULT_KEYBINDS,
@@ -23,12 +23,19 @@ const GROUPS: Array<'Fahren' | 'Ansicht & Karte' | 'Fahrzeug & HUD'> = [
 
 export function KeybindsModal({ open, onClose, keybinds, onChange }: KeybindsModalProps) {
   const [listeningAction, setListeningAction] = useState<KeybindAction | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
 
   useEffect(() => {
     if (!open) {
-      setListeningAction(null);
-      return;
+      setListeningAction((prev) => (prev === null ? prev : null));
     }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (listeningAction) {
@@ -48,20 +55,20 @@ export function KeybindsModal({ open, onClose, keybinds, onChange }: KeybindsMod
           next[prevAction] = next[listeningAction];
         }
         next[listeningAction] = nextCode;
-        onChange(next);
+        onChangeRef.current(next);
         setListeningAction(null);
         return;
       }
 
       if (e.code === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
 
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, listeningAction, keybinds, onChange, onClose]);
+  }, [open, listeningAction, keybinds]);
 
   if (!open) return null;
 

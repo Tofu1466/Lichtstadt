@@ -15,8 +15,8 @@ import {
   JunctionSpec,
   LIGHTHOUSE_POS,
   MOUNTAIN_PEAK,
-  NORTH_TUNNEL,
   QUARRY_CENTER,
+  TUNNEL_MAIN,
   RoadDefinition,
   RoadSample,
   ROUNDABOUT_CENTER,
@@ -24,6 +24,8 @@ import {
   SUMMIT_TURNAROUND_R,
   WEST_HARBOR_CENTER,
   hasMountainGuardrail,
+  isNearAnyOpenPortal,
+  projectOntoTunnel,
 } from './islandTerrain';
 import { buildIslandNature } from './natureBuilder';
 import { buildWorldLandmarks } from './worldLandmarks';
@@ -40,6 +42,10 @@ import {
   TrafficLane,
 } from './types';
 import { createVolumetricConeMaterial } from './volumetricLight';
+import {
+  buildConformingLampPoolsGeometry,
+  StreetLampPoolSpec,
+} from './groundLightProjection';
 
 export interface GeneratedWorld {
   group: THREE.Group;
@@ -455,7 +461,7 @@ export function generateIslandWorld(
   const zebraMatrices: THREE.Matrix4[] = [];
   const lampBasePositions: Array<{ x: number; y: number; z: number; yaw: number }> = [];
   const lampBulbPositions: THREE.Vector3[] = [];
-  const lampPoolPositions: THREE.Vector3[] = [];
+  const lampPoolSpecs: StreetLampPoolSpec[] = [];
 
   const _m = new THREE.Matrix4();
   const _q = new THREE.Quaternion();
@@ -518,6 +524,12 @@ export function generateIslandWorld(
         ) {
           continue;
         }
+        if (road.id === 'tunnel_exit') {
+          const tpMain = projectOntoTunnel(TUNNEL_MAIN, sp.x, sp.z);
+          if (sp.s < 24 || Math.abs(tpMain.side) < TUNNEL_MAIN.halfW + 1.8) {
+            continue;
+          }
+        }
 
         _fwd.set(sp.tx, sp.ty, sp.tz).normalize();
         _right.set(sp.rx, 0, sp.rz).normalize();
@@ -552,6 +564,16 @@ export function generateIslandWorld(
           const mz = (az + bz) * 0.5;
 
           if (isInsideTeeOpening(mx, mz, road.id)) continue;
+          if (isMainHw && side === 1 && TUNNEL_MAIN.junctionGap) {
+            const tp = projectOntoTunnel(TUNNEL_MAIN, mx, mz);
+            if (
+              tp.along >= TUNNEL_MAIN.junctionGap.startAlong - 4 &&
+              tp.along <= TUNNEL_MAIN.junctionGap.endAlong + 4 &&
+              Math.abs(tp.side) < TUNNEL_MAIN.halfW + 3
+            ) {
+              continue;
+            }
+          }
           if (isMountain && (isInsideAnyJunction(mx, mz, 1.8) || isNearSummit(mx, mz, 0.8))) continue;
 
           _fwd.set(bx - ax, b.y - a.y, bz - az).normalize();
@@ -575,10 +597,11 @@ export function generateIslandWorld(
     const lampEvery = road.kind === 'city' ? (isEastVillage ? 5 : 6) : road.kind === 'highway' ? 9 : 11;
     for (let i = 2; i < n - 1; i += lampEvery) {
       const sp = samples[i];
-      if (sp.isBridge) continue;
+      if (sp.isBridge || sp.kind === 'tunnel') continue;
       if (
         isInsideAnyJunction(sp.x, sp.z, 3.0) ||
         isNearRoundabout(sp.x, sp.z, 4.0) ||
+        isNearAnyOpenPortal(sp.x, sp.z, 26, 14) ||
         (isMountain && isNearSummit(sp.x, sp.z, 3.5))
       ) continue;
 
@@ -589,6 +612,7 @@ export function generateIslandWorld(
       if (
         isInsideAnyJunction(lx, lz, 2.2) ||
         isNearRoundabout(lx, lz, 2.5) ||
+        isNearAnyOpenPortal(lx, lz, 26, 14) ||
         (isMountain && isNearSummit(lx, lz, 3.0))
       ) continue;
 
@@ -599,7 +623,16 @@ export function generateIslandWorld(
       const bx = lx - sp.rx * side * 2.0;
       const bz = lz - sp.rz * side * 2.0;
       lampBulbPositions.push(new THREE.Vector3(bx, ly + 6.9, bz));
-      lampPoolPositions.push(new THREE.Vector3(bx, sp.y + 0.09, bz));
+      lampPoolSpecs.push({
+        x: bx,
+        y: sp.y + 0.06,
+        z: bz,
+        tx: sp.tx,
+        tz: sp.tz,
+        rx: sp.rx,
+        rz: sp.rz,
+        isBridge: sp.isBridge,
+      });
     }
   }
 
@@ -660,10 +693,10 @@ export function generateIslandWorld(
   // Solid grounded summit turnaround plaza (deep masonry retaining base + flush asphalt top — zero floating edge!)
   {
     const baseGeo = trackGeo(
-      new THREE.CylinderGeometry(SUMMIT_TURNAROUND_R + 0.65, SUMMIT_TURNAROUND_R + 5.2, 12.0, 40)
+      new THREE.CylinderGeometry(SUMMIT_TURNAROUND_R + 0.65, SUMMIT_TURNAROUND_R + 8.5, 26.0, 40)
     );
     const baseMesh = new THREE.Mesh(baseGeo, concreteMat);
-    baseMesh.position.set(MOUNTAIN_PEAK.x, MOUNTAIN_PEAK.y - 5.99, MOUNTAIN_PEAK.z);
+    baseMesh.position.set(MOUNTAIN_PEAK.x, MOUNTAIN_PEAK.y - 12.99, MOUNTAIN_PEAK.z);
     baseMesh.receiveShadow = true;
     baseMesh.castShadow = true;
     group.add(baseMesh);
@@ -888,8 +921,19 @@ export function generateIslandWorld(
         const lz = sp.z + sp.rz * side * off;
         const yaw = Math.atan2(-sp.rx * side, -sp.rz * side);
         lampBasePositions.push({ x: lx, y: sp.y + 0.1, z: lz, yaw });
-        lampBulbPositions.push(new THREE.Vector3(lx - sp.rx * side * 2.0, sp.y + 7.0, lz - sp.rz * side * 2.0));
-        lampPoolPositions.push(new THREE.Vector3(lx - sp.rx * side * 2.0, sp.y + 0.08, lz - sp.rz * side * 2.0));
+        const bx = lx - sp.rx * side * 2.0;
+        const bz = lz - sp.rz * side * 2.0;
+        lampBulbPositions.push(new THREE.Vector3(bx, sp.y + 7.0, bz));
+        lampPoolSpecs.push({
+          x: bx,
+          y: sp.y + 0.06,
+          z: bz,
+          tx: sp.tx,
+          tz: sp.tz,
+          rx: sp.rx,
+          rz: sp.rz,
+          isBridge: true,
+        });
       }
     }
   }
@@ -932,8 +976,19 @@ export function generateIslandWorld(
       const lz = sp.z + sp.rz * side * off;
       const yaw = Math.atan2(-sp.rx * side, -sp.rz * side);
       lampBasePositions.push({ x: lx, y: sp.y + 0.1, z: lz, yaw });
-      lampBulbPositions.push(new THREE.Vector3(lx - sp.rx * side * 2.0, sp.y + 7.0, lz - sp.rz * side * 2.0));
-      lampPoolPositions.push(new THREE.Vector3(lx - sp.rx * side * 2.0, sp.y + 0.08, lz - sp.rz * side * 2.0));
+      const bx = lx - sp.rx * side * 2.0;
+      const bz = lz - sp.rz * side * 2.0;
+      lampBulbPositions.push(new THREE.Vector3(bx, sp.y + 7.0, bz));
+      lampPoolSpecs.push({
+        x: bx,
+        y: sp.y + 0.06,
+        z: bz,
+        tx: sp.tx,
+        tz: sp.tz,
+        rx: sp.rx,
+        rz: sp.rz,
+        isBridge: true,
+      });
     }
   }
   batchStaticMeshes(bridgeGroup, { cellSize: 0, disposables });
@@ -983,10 +1038,10 @@ export function generateIslandWorld(
       opacity: initialMood.lampConeOpacity * 2.2,
       edgePower: 2.5,
       falloff: 1.9,
+      endSoft: 0.34,
     })
   );
 
-  const lampPoolGeo = trackGeo(new THREE.PlaneGeometry(9.2, 9.2));
   const lampPoolMat = trackMat(
     new THREE.MeshBasicMaterial({
       map: atlas.lampPoolMap,
@@ -995,9 +1050,10 @@ export function generateIslandWorld(
       opacity: Math.min(0.28, initialMood.streetLampIntensity * 0.24),
       depthWrite: false,
       blending: THREE.AdditiveBlending,
+      vertexColors: true,
       polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
     })
   );
 
@@ -1006,7 +1062,6 @@ export function generateIslandWorld(
     const instArms = new THREE.InstancedMesh(armGeo, poleMat, lampBasePositions.length);
     const instBulbs = new THREE.InstancedMesh(bulbGeo, bulbMat, lampBulbPositions.length);
     const instCones = new THREE.InstancedMesh(lampConeGeo, lampConeMat, lampBulbPositions.length);
-    const instPools = new THREE.InstancedMesh(lampPoolGeo, lampPoolMat, lampPoolPositions.length);
 
     const _e = new THREE.Euler();
     for (let i = 0; i < lampBasePositions.length; i++) {
@@ -1027,23 +1082,16 @@ export function generateIslandWorld(
       _p.set(lampBulbPositions[i].x, lampBulbPositions[i].y - 0.09, lampBulbPositions[i].z);
       _m.compose(_p, _q, _s);
       instCones.setMatrixAt(i, _m);
-
-      _e.set(-Math.PI / 2, 0, 0);
-      _q.setFromEuler(_e);
-      _m.compose(lampPoolPositions[i], _q, _s);
-      instPools.setMatrixAt(i, _m);
     }
     instPoles.instanceMatrix.needsUpdate = true;
     instArms.instanceMatrix.needsUpdate = true;
     instBulbs.instanceMatrix.needsUpdate = true;
     instCones.instanceMatrix.needsUpdate = true;
-    instPools.instanceMatrix.needsUpdate = true;
     instPoles.computeBoundingSphere();
     instArms.computeBoundingSphere();
     instBulbs.computeBoundingSphere();
     instCones.computeBoundingSphere();
-    instPools.computeBoundingSphere();
-    group.add(instPoles, instArms, instBulbs, instCones, instPools);
+    group.add(instPoles, instArms, instBulbs, instCones);
   }
 
   // --- 8. Nature, World Landmarks & Expanded Architecture ---
@@ -1051,7 +1099,7 @@ export function generateIslandWorld(
   group.add(nature.group);
   colliders.push(...nature.colliders);
 
-  const landmarks = buildWorldLandmarks(island);
+  const landmarks = buildWorldLandmarks(island, atlas);
   group.add(landmarks.group);
   colliders.push(...landmarks.colliders);
 
@@ -1063,6 +1111,17 @@ export function generateIslandWorld(
   const beach = buildBeachArea(island, initialMood);
   group.add(beach.group);
   colliders.push(...beach.colliders);
+
+  // Build surface-conforming streetlamp light pools across sloped roads, bridges, sidewalks & terrain
+  if (lampPoolSpecs.length > 0) {
+    const getExtraWalkY = (x: number, z: number) => arch.getExtraWalkY(x, z) ?? beach.getSurfaceY(x, z);
+    const conformingPoolsGeo = trackGeo(
+      buildConformingLampPoolsGeometry(island, getExtraWalkY, lampPoolSpecs, 9.2, 6)
+    );
+    const lampPoolsMesh = new THREE.Mesh(conformingPoolsGeo, lampPoolMat);
+    lampPoolsMesh.frustumCulled = false;
+    group.add(lampPoolsMesh);
+  }
 
   // Walking & sitting ambient pedestrians across beach, pier, roundabout plaza & village
   const pedestrians = createPedestrianSystem(beach.benches, beach.walkZone);
@@ -1135,10 +1194,10 @@ export function generateIslandWorld(
     quarry: { x: QUARRY_CENTER.x, z: QUARRY_CENTER.z, label: QUARRY_CENTER.label },
     forestLabel: { x: FOREST_CLEARING.x, z: FOREST_CLEARING.z, label: FOREST_CLEARING.label },
     tunnel: {
-      x0: NORTH_TUNNEL.minX,
-      z0: NORTH_TUNNEL.z,
-      x1: NORTH_TUNNEL.maxX,
-      z1: NORTH_TUNNEL.z,
+      x0: TUNNEL_MAIN.x0,
+      z0: TUNNEL_MAIN.z0,
+      x1: TUNNEL_MAIN.x1,
+      z1: TUNNEL_MAIN.z1,
       label: 'Tunnel',
     },
     westHarbor: {

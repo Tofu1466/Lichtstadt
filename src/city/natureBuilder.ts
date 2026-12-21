@@ -8,13 +8,13 @@ import {
   IslandModel,
   LIGHTHOUSE_POS,
   MOUNTAIN_PEAK,
-  NORTH_TUNNEL,
   QUARRY_CENTER,
   ROUNDABOUT_CENTER,
   ROUNDABOUT_OUTER_R,
   TERRAIN_CHUNK_SIZE,
   WATER_LEVEL,
   WEST_HARBOR_CENTER,
+  isNearAnyOpenPortal,
 } from './islandTerrain';
 import { CityTextureAtlas } from './textures';
 import { CityCollider, LightingMood } from './types';
@@ -36,6 +36,8 @@ interface NatureChunkEntry {
   worldZ: number;
   treeGroup: THREE.Group;
   shrubGroup: THREE.Group;
+  shadowMeshes: THREE.InstancedMesh[];
+  castingShadow: boolean;
 }
 
 function createCurvedTrunkGeo(
@@ -589,14 +591,12 @@ export function buildIslandNature(
     if (Math.hypot(x - QUARRY_CENTER.x, z - QUARRY_CENTER.z) < QUARRY_CENTER.radius * 0.82) return false;
     // Keep forest timber clearing & shelter hut open
     if (Math.hypot(x - FOREST_CLEARING.x, z - FOREST_CLEARING.z) < 42) return false;
-    // Keep north mountain tunnel approaches & portals unobstructed
-    if (
-      x > NORTH_TUNNEL.minX - 65 &&
-      x < NORTH_TUNNEL.maxX + 65 &&
-      Math.abs(z - NORTH_TUNNEL.z) < NORTH_TUNNEL.halfW + 20
-    ) {
+    // Keep all 3 open alpine tunnel portal approaches & mouths unobstructed
+    if (isNearAnyOpenPortal(x, z, 65, 22)) {
       return false;
     }
+    // Natural alpine treeline — keep high craggy rock peaks & snow ridges bare
+    if (island.terrainHeightAt(x, z) > 106.0) return false;
     // Keep restored SW sandy beach, boardwalk & pier clear
     if (x > -660 && x < -325 && z > 175 && z < 320) return false;
     return true;
@@ -882,6 +882,7 @@ export function buildIslandNature(
   for (const b of buckets.values()) {
     const treeGroup = new THREE.Group();
     const shrubGroup = new THREE.Group();
+    const shadowMeshes: THREE.InstancedMesh[] = [];
     let hasTrees = false;
     let hasShrubs = false;
 
@@ -892,9 +893,10 @@ export function buildIslandNature(
       const instL1 = new THREE.InstancedMesh(limbGeo, barkMat, count);
       const instL2 = new THREE.InstancedMesh(limb2Geo, barkMat, count);
       const instC = new THREE.InstancedMesh(crownGeo, broadleafMat, count);
-      instT.castShadow = true;
-      instC.castShadow = true;
+      instT.castShadow = false;
+      instC.castShadow = false;
       instC.receiveShadow = true;
+      shadowMeshes.push(instT, instC);
       for (let i = 0; i < count; i++) {
         instT.setMatrixAt(i, b.broadleafMats[i]);
         instL1.setMatrixAt(i, b.broadleafMats[i]);
@@ -919,9 +921,10 @@ export function buildIslandNature(
       const count = b.pineMats.length;
       const instPT = new THREE.InstancedMesh(pTrunkGeo, barkMat, count);
       const instPC = new THREE.InstancedMesh(pCrownGeo, pineLeafMat, count);
-      instPT.castShadow = true;
-      instPC.castShadow = true;
+      instPT.castShadow = false;
+      instPC.castShadow = false;
       instPC.receiveShadow = true;
+      shadowMeshes.push(instPT, instPC);
       for (let i = 0; i < count; i++) {
         instPT.setMatrixAt(i, b.pineMats[i]);
         instPC.setMatrixAt(i, b.pineMats[i]);
@@ -985,8 +988,9 @@ export function buildIslandNature(
       const count = b.palmMats.length;
       const instPaT = new THREE.InstancedMesh(palmTrunkGeo, barkMat, count);
       const instPaC = new THREE.InstancedMesh(palmCrownGeo, palmLeafMat, count);
-      instPaT.castShadow = true;
-      instPaC.castShadow = true;
+      instPaT.castShadow = false;
+      instPaC.castShadow = false;
+      shadowMeshes.push(instPaT, instPaC);
       for (let i = 0; i < count; i++) {
         instPaT.setMatrixAt(i, b.palmMats[i]);
         instPaC.setMatrixAt(i, b.palmMats[i]);
@@ -1004,8 +1008,9 @@ export function buildIslandNature(
       hasTrees = true;
       const count = b.boulderMats.length;
       const instB = new THREE.InstancedMesh(bGeo, boulderMat, count);
-      instB.castShadow = true;
+      instB.castShadow = false;
       instB.receiveShadow = true;
+      shadowMeshes.push(instB);
       for (let i = 0; i < count; i++) {
         instB.setMatrixAt(i, b.boulderMats[i]);
         instB.setColorAt(i, b.boulderColors[i]);
@@ -1036,7 +1041,7 @@ export function buildIslandNature(
       const worldZ = (b.cz + 0.5) * TERRAIN_CHUNK_SIZE;
       if (hasTrees) group.add(treeGroup);
       if (hasShrubs) group.add(shrubGroup);
-      chunks.push({ worldX, worldZ, treeGroup, shrubGroup });
+      chunks.push({ worldX, worldZ, treeGroup, shrubGroup, shadowMeshes, castingShadow: false });
     }
   }
 
@@ -1065,14 +1070,37 @@ export function buildIslandNature(
     oceanUniforms.uTime.value = elapsed;
   };
 
+  const TREE_HIDE_DIST_SQ = TREE_HIDE_DIST * TREE_HIDE_DIST;
+  const SHRUB_HIDE_DIST_SQ = SHRUB_HIDE_DIST * SHRUB_HIDE_DIST;
+  // Shadow camera frustum is ±145m; keep chunk castShadow enabled only within 420m center distance
+  const SHADOW_DIST_SQ = 420 * 420;
+  let lastVisX = Number.NaN;
+  let lastVisZ = Number.NaN;
+
   const updateVisibility = (focusX: number, focusZ: number) => {
+    if (!Number.isNaN(lastVisX)) {
+      const mx = focusX - lastVisX;
+      const mz = focusZ - lastVisZ;
+      if (mx * mx + mz * mz < 20 * 20) return;
+    }
+    lastVisX = focusX;
+    lastVisZ = focusZ;
     for (let i = 0; i < chunks.length; i++) {
       const ch = chunks[i];
-      const dist = Math.hypot(ch.worldX - focusX, ch.worldZ - focusZ);
-      const showTrees = dist <= TREE_HIDE_DIST;
-      const showShrubs = dist <= SHRUB_HIDE_DIST;
+      const dx = ch.worldX - focusX;
+      const dz = ch.worldZ - focusZ;
+      const d2 = dx * dx + dz * dz;
+      const showTrees = d2 <= TREE_HIDE_DIST_SQ;
+      const showShrubs = d2 <= SHRUB_HIDE_DIST_SQ;
+      const castSh = showTrees && d2 <= SHADOW_DIST_SQ;
       if (ch.treeGroup.visible !== showTrees) ch.treeGroup.visible = showTrees;
       if (ch.shrubGroup.visible !== showShrubs) ch.shrubGroup.visible = showShrubs;
+      if (ch.castingShadow !== castSh) {
+        ch.castingShadow = castSh;
+        for (let m = 0; m < ch.shadowMeshes.length; m++) {
+          ch.shadowMeshes[m].castShadow = castSh;
+        }
+      }
     }
   };
 

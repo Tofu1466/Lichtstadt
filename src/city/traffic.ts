@@ -18,6 +18,7 @@ import {
   TrafficNetwork,
 } from './trafficNetwork';
 import { NpcAudioSource } from './audio';
+import { updateConformingLocalPatch } from './groundLightProjection';
 import { TrafficDensity, TrafficLane } from './types';
 
 type BlinkerState = 'none' | 'left' | 'right' | 'hazard';
@@ -92,6 +93,11 @@ interface TrafficVehicle {
   trailerY: number;
   trailerZ: number;
   trailerHeadingRad: number;
+  /** Cached pose for conforming headlight road patch */
+  hlLastX: number;
+  hlLastY: number;
+  hlLastZ: number;
+  hlLastH: number;
 }
 
 export interface TrafficSystem {
@@ -330,6 +336,9 @@ export function createTrafficSystem(
   let headlightsGlobalOn = lightsInitiallyOn;
   let nextId = 1;
   let currentDensity: TrafficDensity = initialDensity;
+  let frameIdx = 0;
+  const audioSourcePool: NpcAudioSource[] = [];
+  const mapDotsPool: Array<{ x: number; z: number }> = [];
 
   const pickArchetype = () => {
     let total = 0;
@@ -526,6 +535,10 @@ export function createTrafficSystem(
       trailerY: pt.y,
       trailerZ: pt.z - pt.tz * 5.0,
       trailerHeadingRad: Math.atan2(-pt.tx, -pt.tz),
+      hlLastX: Number.NaN,
+      hlLastY: 0,
+      hlLastZ: 0,
+      hlLastH: 0,
     };
 
     applyPoseToMesh(v, pt.x, pt.y, pt.z, pt.tx, pt.ty, pt.tz);
@@ -706,6 +719,10 @@ export function createTrafficSystem(
         trailerY: 0,
         trailerZ: 0,
         trailerHeadingRad: 0,
+        hlLastX: Number.NaN,
+        hlLastY: 0,
+        hlLastZ: 0,
+        hlLastH: 0,
       };
       stallReservedBy[stallIdx] = v.id;
       applyFlatPose(v, stall.x, stall.y, stall.z, stall.headingRad);
@@ -822,8 +839,13 @@ export function createTrafficSystem(
     const free: number[] = [];
     for (const stall of network.parkingStalls) {
       if (stallReservedBy[stall.index] !== -1) continue;
-      // Don't park on top of the player!
-      if (Math.hypot(playerX - stall.x, playerZ - stall.z) < 3.6) continue;
+      // Don't park on top of the player (check both distance and stall bay box!)
+      if (
+        Math.hypot(playerX - stall.x, playerZ - stall.z) < 4.5 ||
+        (Math.abs(playerX - stall.x) < 3.1 && playerZ > 2.2 && playerZ < 12.6)
+      ) {
+        continue;
+      }
       free.push(stall.index);
     }
     if (free.length === 0) return -1;
@@ -908,6 +930,7 @@ export function createTrafficSystem(
       if (Math.abs(v.y - oy) > 2.8) return;
       const dx = ox - v.x;
       const dz = oz - v.z;
+      if (dx * dx + dz * dz > 72 * 72) return;
       const along = dx * v.fx + dz * v.fz;
       if (along <= 0.1 || along > 68) return;
       const latDiff = Math.abs(dx * v.rx + dz * v.rz);
@@ -1271,7 +1294,9 @@ export function createTrafficSystem(
       const checkPoint = (ox: number, oz: number, ofx: number, ofz: number, ospeed: number) => {
         const dx = ox - jx;
         const dz = oz - jz;
-        const dist = Math.hypot(dx, dz);
+        const dSq = dx * dx + dz * dz;
+        if (dSq >= crossLookDist * crossLookDist) return true;
+        const dist = Math.sqrt(dSq);
         // Someone physically occupying the junction right now!
         if (dist < 13.5) {
           const dotMine = v.fx * ofx + v.fz * ofz;
@@ -1280,7 +1305,7 @@ export function createTrafficSystem(
           return false;
         }
         // Someone fast approaching on a crossing or oncoming road
-        if (dist < crossLookDist && ospeed > 2.2) {
+        if (ospeed > 2.2) {
           const toJx = -dx / dist;
           const toJz = -dz / dist;
           const closing = ofx * toJx + ofz * toJz;
@@ -1345,16 +1370,14 @@ export function createTrafficSystem(
       if (!inConflictZone) continue;
       const dxEnd = o.x - endPt.x;
       const dzEnd = o.z - endPt.z;
-      const distEnd = Math.hypot(dxEnd, dzEnd);
-      if (distEnd < 22.5) {
+      if (dxEnd * dxEnd + dzEnd * dzEnd < 22.5 * 22.5) {
         // Ignore a ring car that has already safely driven far past our entry point
         const oMovingToward = -(dxEnd * o.fx + dzEnd * o.fz) > -6.5;
         if (oMovingToward) return true;
       }
       const dx = o.x - v.x;
       const dz = o.z - v.z;
-      const dist = Math.hypot(dx, dz);
-      if (dist < 17.5) {
+      if (dx * dx + dz * dz < 17.5 * 17.5) {
         const along = dx * v.fx + dz * v.fz;
         if (along > -1 && along < 16) return true;
       }
@@ -1394,14 +1417,204 @@ export function createTrafficSystem(
     l.blinkerRightMat.color.setHex(rightActive ? 0xffb300 : 0x3f2a08);
   };
 
+  const isLotPathBlocked = (
+    v: TrafficVehicle,
+    dirSign: 1 | -1,
+    lookAhead: number,
+    latPad: number,
+    playerX: number,
+    playerY: number,
+    playerZ: number
+  ): boolean => {
+    const mx = v.fx * dirSign;
+    const mz = v.fz * dirSign;
+    for (const o of vehicles) {
+      if (o.id === v.id) continue;
+      if (Math.abs(v.y - o.y) > 2.6) continue;
+      const dx = o.x - v.x;
+      const dz = o.z - v.z;
+      const along = dx * mx + dz * mz;
+      const lat = Math.abs(dx * v.rx + dz * v.rz);
+      if (
+        along > 0.15 &&
+        along < v.model.halfLength + o.model.halfLength + lookAhead &&
+        lat < v.model.halfWidth + o.model.halfWidth + latPad
+      ) {
+        return true;
+      }
+    }
+    if (Math.abs(v.y - playerY) <= 2.8) {
+      const pdx = playerX - v.x;
+      const pdz = playerZ - v.z;
+      const pAlong = pdx * mx + pdz * mz;
+      const pLat = Math.abs(pdx * v.rx + pdz * v.rz);
+      if (
+        pAlong > 0.45 &&
+        pAlong < v.model.halfLength + 2.2 + lookAhead &&
+        pLat < v.model.halfWidth + 1.2 + latPad
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isLotZoneOccupied = (
+    excludeId: number,
+    minX: number,
+    maxX: number,
+    minZ: number,
+    maxZ: number,
+    refY: number,
+    playerX: number,
+    playerY: number,
+    playerZ: number,
+    ignoreParked: boolean
+  ): boolean => {
+    if (
+      Math.abs(refY - playerY) <= 2.8 &&
+      playerX >= minX &&
+      playerX <= maxX &&
+      playerZ >= minZ &&
+      playerZ <= maxZ
+    ) {
+      return true;
+    }
+    for (const o of vehicles) {
+      if (o.id === excludeId) continue;
+      if (ignoreParked && o.parkState === 'parked') continue;
+      if (Math.abs(refY - o.y) > 2.6) continue;
+      if (o.x >= minX && o.x <= maxX && o.z >= minZ && o.z <= maxZ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const evalParkingInPose = (
+    stallX: number,
+    stallZ: number,
+    aisleTurnZ: number,
+    inRadius: number,
+    dist: number
+  ): { x: number; z: number; heading: number; steer: number; inArc: boolean } => {
+    const arcLen = inRadius * (Math.PI * 0.5);
+    if (dist <= arcLen) {
+      const u = Math.max(0, Math.min(1, dist / arcLen));
+      const heading = -Math.PI * 0.5 - u * (Math.PI * 0.5);
+      return {
+        x: stallX - inRadius - inRadius * Math.cos(heading),
+        z: aisleTurnZ + inRadius + inRadius * Math.sin(heading),
+        heading,
+        steer: u > 0.9 ? 0 : -0.36,
+        inArc: true,
+      };
+    }
+    const lin = dist - arcLen;
+    return {
+      x: stallX,
+      z: Math.min(stallZ, aisleTurnZ + inRadius + lin),
+      heading: Math.PI,
+      steer: 0,
+      inArc: false,
+    };
+  };
+
+  const evalBackingOutPose = (
+    stallX: number,
+    stallZ: number,
+    outRadius: number,
+    zArcStart: number,
+    straightDist: number,
+    arcDist: number,
+    dist: number,
+    inGearPause: boolean
+  ): { x: number; z: number; heading: number; steer: number } => {
+    if (dist <= straightDist) {
+      return {
+        x: stallX,
+        z: stallZ - dist,
+        heading: Math.PI,
+        steer: 0,
+      };
+    }
+    const arcS = Math.min(arcDist, dist - straightDist);
+    const u = Math.max(0, Math.min(1, arcS / arcDist));
+    const heading = Math.PI - u * (Math.PI * 0.5);
+    return {
+      x: stallX + outRadius * (1 + Math.cos(heading)),
+      z: zArcStart - outRadius * Math.sin(heading),
+      heading,
+      steer: inGearPause || u > 0.9 ? 0 : 0.4,
+    };
+  };
+
+  const isFootprintClearAt = (
+    v: TrafficVehicle,
+    px: number,
+    py: number,
+    pz: number,
+    heading: number,
+    pad: number,
+    playerX: number,
+    playerY: number,
+    playerZ: number
+  ): boolean => {
+    const fx = -Math.sin(heading);
+    const fz = -Math.cos(heading);
+    const vAxOffset = Math.max(0, v.model.halfLength - v.model.halfWidth * 0.72);
+    const vr = v.model.halfWidth + pad;
+    const vx1 = px + fx * vAxOffset;
+    const vz1 = pz + fz * vAxOffset;
+    const vx2 = px - fx * vAxOffset;
+    const vz2 = pz - fz * vAxOffset;
+
+    for (const o of vehicles) {
+      if (o.id === v.id) continue;
+      if (Math.abs(py - o.y) > 2.6) continue;
+      const oAxOffset = Math.max(0, o.model.halfLength - o.model.halfWidth * 0.72);
+      const minSep = vr + o.model.halfWidth;
+      const minSepSq = minSep * minSep;
+      const ox1 = o.x + o.fx * oAxOffset;
+      const oz1 = o.z + o.fz * oAxOffset;
+      const ox2 = o.x - o.fx * oAxOffset;
+      const oz2 = o.z - o.fz * oAxOffset;
+      if (
+        (vx1 - ox1) * (vx1 - ox1) + (vz1 - oz1) * (vz1 - oz1) < minSepSq ||
+        (vx1 - ox2) * (vx1 - ox2) + (vz1 - oz2) * (vz1 - oz2) < minSepSq ||
+        (vx2 - ox1) * (vx2 - ox1) + (vz2 - oz1) * (vz2 - oz1) < minSepSq ||
+        (vx2 - ox2) * (vx2 - ox2) + (vz2 - oz2) * (vz2 - oz2) < minSepSq
+      ) {
+        return false;
+      }
+    }
+
+    if (Math.abs(py - playerY) <= 2.8) {
+      const pMinSep = vr + 1.45;
+      const pMinSepSq = pMinSep * pMinSep;
+      if (
+        (vx1 - playerX) * (vx1 - playerX) + (vz1 - playerZ) * (vz1 - playerZ) < pMinSepSq ||
+        (vx2 - playerX) * (vx2 - playerX) + (vz2 - playerZ) * (vz2 - playerZ) < pMinSepSq
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   const updateParkingLotBehavior = (
     v: TrafficVehicle,
     dt: number,
     playerX: number,
-    playerZ: number
+    playerY: number,
+    playerZ: number,
+    playerVx: number,
+    _playerVz: number
   ) => {
     const pkY = LIGHTHOUSE_Y + 0.055;
     const lotEntryX = LIGHTHOUSE_PARKING.x - 16; // 808
+    const aisleTurnZ = 1.6;
+    const inRadius = 3.4;
 
     if (v.parkState === 'entering_lot') {
       const stall = network.parkingStalls[v.parkStallIdx];
@@ -1410,19 +1623,57 @@ export function createTrafficSystem(
         v.parkProgress = 0;
         return;
       }
-      // Drive East along aisle (z = 1.4) until x = stall.aisleX - 2.6
-      const targetX = stall.aisleX - 2.4;
-      const dist = targetX - v.x;
-      v.braking = dist < 6.0;
+      // If the player occupied our chosen stall before we turned in, switch to another free stall or U-turn!
+      const playerInMyStall =
+        Math.abs(playerY - pkY) <= 2.8 &&
+        Math.abs(playerX - stall.x) < 2.9 &&
+        playerZ > 2.2 &&
+        playerZ < 12.6;
+      if (playerInMyStall) {
+        if (stallReservedBy[v.parkStallIdx] === v.id) {
+          stallReservedBy[v.parkStallIdx] = -1;
+        }
+        const altIdx = findFreeStall(playerX, playerZ);
+        if (altIdx !== -1 && network.parkingStalls[altIdx].aisleX - inRadius >= v.x - 1.5) {
+          stallReservedBy[altIdx] = v.id;
+          v.parkStallIdx = altIdx;
+        } else {
+          v.parkStallIdx = -1;
+          v.parkState = 'lot_uturn';
+          v.parkProgress = Math.max(0, Math.min(0.32, ((v.x - lotEntryX) / 14.5) * 0.35));
+        }
+        return;
+      }
+
+      const targetX = stall.aisleX - inRadius;
+      const dist = Math.max(0, targetX - v.x);
+      const pathBlocked =
+        isLotPathBlocked(v, 1, 3.8, 0.45, playerX, playerY, playerZ) ||
+        vehicles.some(
+          (o) =>
+            o.id !== v.id &&
+            (o.parkState === 'backing_out' ||
+              (o.parkState === 'parking_in' && o.x >= v.x - 2.0))
+        );
+
+      if (pathBlocked) {
+        v.speed = THREE.MathUtils.damp(v.speed, 0, 12, dt);
+        if (v.speed < 0.15) v.speed = 0;
+        v.braking = true;
+      } else {
+        const targetSpeed = Math.max(2.2, Math.min(5.6, dist * 0.95 + 1.4));
+        v.speed = THREE.MathUtils.damp(v.speed, targetSpeed, 5.0, dt);
+        v.braking = dist < 5.0;
+      }
       v.blinker = dist < 11.5 ? 'right' : 'none';
-      const targetSpeed = Math.max(2.6, Math.min(6.2, dist * 0.9));
-      v.speed = THREE.MathUtils.damp(v.speed, targetSpeed, 4.5, dt);
-      const nextX = v.x + v.speed * dt;
-      const nextZ = THREE.MathUtils.damp(v.z, stall.aisleZ, 4.0, dt);
+      const nextX = Math.min(targetX, v.x + v.speed * dt);
+      const nextZ = v.speed > 0.1 ? THREE.MathUtils.damp(v.z, aisleTurnZ, 4.5, dt) : v.z;
+      v.steerVisual = THREE.MathUtils.damp(v.steerVisual, 0, 8, dt);
+      for (const p of v.model.frontSteerPivots) p.rotation.y = v.steerVisual;
       applyFlatPose(v, nextX, pkY, nextZ, -Math.PI / 2); // Heading East (+X)
       v.wheelSpin -= (v.speed / v.model.wheelRadius) * dt;
       for (const w of v.model.wheels) w.rotation.x = v.wheelSpin;
-      if (nextX >= targetX) {
+      if (nextX >= targetX - 0.05) {
         v.parkState = 'parking_in';
         v.parkProgress = 0;
       }
@@ -1431,30 +1682,61 @@ export function createTrafficSystem(
 
     if (v.parkState === 'parking_in') {
       const stall = network.parkingStalls[v.parkStallIdx];
-      v.parkProgress = Math.min(1, v.parkProgress + dt * 0.42);
-      const t = v.parkProgress;
-      const omt = 1 - t;
-      // Smooth quadratic curve into the parking stall nose-first facing South (+Z)
-      const p0x = stall.aisleX - 2.4;
-      const p0z = stall.aisleZ;
-      const cpx = stall.x;
-      const cpz = stall.aisleZ + 0.5;
-      const p1x = stall.x;
-      const p1z = stall.z;
-      const nx = omt * omt * p0x + 2 * omt * t * cpx + t * t * p1x;
-      const nz = omt * omt * p0z + 2 * omt * t * cpz + t * t * p1z;
-      const dx = 2 * omt * (cpx - p0x) + 2 * t * (p1x - cpx);
-      const dz = 2 * omt * (cpz - p0z) + 2 * t * (p1z - cpz);
-      const heading = Math.atan2(-dx, -dz);
-      v.blinker = 'right';
-      v.braking = t > 0.72;
-      v.speed = (1 - t * 0.65) * 3.5;
-      v.steerVisual = THREE.MathUtils.damp(v.steerVisual, -0.35 * (1 - t), 6, dt);
+      if (!stall) {
+        v.parkState = 'lot_uturn';
+        v.parkProgress = 0;
+        return;
+      }
+      const arcLen = inRadius * (Math.PI * 0.5);
+      const straightIn = Math.max(0.5, stall.z - (aisleTurnZ + inRadius));
+      const totalDist = arcLen + straightIn;
+
+      // Sample strictly along the car's REAL curved path ahead (never straight-ray across neighbor stalls!)
+      let blocked = false;
+      for (let ahead = 0.7; ahead <= 3.1; ahead += 0.8) {
+        const probeD = Math.min(totalDist, v.parkProgress + ahead);
+        const probe = evalParkingInPose(stall.x, stall.z, aisleTurnZ, inRadius, probeD);
+        if (
+          !isFootprintClearAt(
+            v,
+            probe.x,
+            pkY,
+            probe.z,
+            probe.heading,
+            0.28,
+            playerX,
+            playerY,
+            playerZ
+          )
+        ) {
+          blocked = true;
+          break;
+        }
+        if (probeD >= totalDist) break;
+      }
+
+      const remaining = totalDist - v.parkProgress;
+      if (blocked) {
+        v.speed = THREE.MathUtils.damp(v.speed, 0, 12, dt);
+        if (v.speed < 0.12) v.speed = 0;
+        v.braking = true;
+      } else {
+        const wantSpeed = remaining < 1.8 ? Math.max(1.4, remaining * 1.4) : 3.2;
+        v.speed = THREE.MathUtils.damp(v.speed, wantSpeed, 5.5, dt);
+        v.braking = remaining < 2.2;
+      }
+
+      v.parkProgress = Math.min(totalDist, v.parkProgress + v.speed * dt);
+      const pose = evalParkingInPose(stall.x, stall.z, aisleTurnZ, inRadius, v.parkProgress);
+
+      v.blinker = pose.inArc ? 'right' : 'none';
+      v.steerVisual = THREE.MathUtils.damp(v.steerVisual, pose.steer, 8, dt);
       for (const p of v.model.frontSteerPivots) p.rotation.y = v.steerVisual;
-      applyFlatPose(v, nx, pkY, nz, heading);
+      applyFlatPose(v, pose.x, pkY, pose.z, pose.heading);
       v.wheelSpin -= (v.speed / v.model.wheelRadius) * dt;
       for (const w of v.model.wheels) w.rotation.x = v.wheelSpin;
-      if (v.parkProgress >= 1) {
+      if (v.parkProgress >= totalDist - 0.02) {
+        applyFlatPose(v, stall.x, pkY, stall.z, stall.headingRad);
         v.parkState = 'parked';
         v.parkTimer = randRange(rng, 14, 28);
         v.speed = 0;
@@ -1472,20 +1754,45 @@ export function createTrafficSystem(
       v.blinker = 'none';
       v.parkTimer -= dt;
       if (v.parkTimer <= 0) {
-        // Wait if player is blocking right behind the parked car!
-        const blocked =
-          Math.hypot(playerX - v.x, playerZ - (v.z - 5.2)) < 4.5 ||
-          vehicles.some(
-            (o) =>
-              o.id !== v.id &&
-              o.parkState !== 'parked' &&
-              Math.hypot(o.x - v.x, o.z - (v.z - 4.2)) < 4.5
-          );
-        if (!blocked) {
+        const stall = network.parkingStalls[v.parkStallIdx];
+        if (!stall) return;
+        const maxAllowR = LIGHTHOUSE_PARKING.x + 15.05 - v.model.halfLength - stall.x;
+        const outRadius = Math.min(4.45, Math.max(3.25, maxAllowR));
+
+        // Only one vehicle maneuvers in the lot at a time, and rear/exit corridor must be clear!
+        const anotherManeuvering = vehicles.some(
+          (o) =>
+            o.id !== v.id &&
+            (o.parkState === 'backing_out' ||
+              o.parkState === 'parking_in' ||
+              o.parkState === 'lot_uturn' ||
+              (o.parkState === 'entering_lot' && o.x >= stall.x - 12))
+        );
+        const corridorOccupied = isLotZoneOccupied(
+          v.id,
+          stall.x - 4.5,
+          stall.x + outRadius + 4.2,
+          -5.0,
+          stall.z - 2.3,
+          pkY,
+          playerX,
+          playerY,
+          playerZ,
+          false
+        );
+        const playerEnteringLot =
+          Math.abs(pkY - playerY) <= 2.8 &&
+          playerX >= 786 &&
+          playerX <= 814 &&
+          playerZ >= -4.8 &&
+          playerZ <= 5.2 &&
+          playerVx > 1.2;
+
+        if (!anotherManeuvering && !corridorOccupied && !playerEnteringLot) {
           v.parkState = 'backing_out';
           v.parkProgress = 0;
         } else {
-          v.parkTimer = 1.8;
+          v.parkTimer = 0.85;
         }
       }
       return;
@@ -1493,27 +1800,111 @@ export function createTrafficSystem(
 
     if (v.parkState === 'backing_out') {
       const stall = network.parkingStalls[v.parkStallIdx];
-      v.parkProgress = Math.min(1, v.parkProgress + dt * 0.36);
-      const t = v.parkProgress;
-      const omt = 1 - t;
-      // Back north out of stall and swing rear toward east so nose ends up facing West (-X)
-      const p0x = stall.x;
-      const p0z = stall.z;
-      const cpx = stall.x + 1.0;
-      const cpz = -1.8;
-      const p1x = stall.x - 3.6;
-      const p1z = -2.45;
-      const nx = omt * omt * p0x + 2 * omt * t * cpx + t * t * p1x;
-      const nz = omt * omt * p0z + 2 * omt * t * cpz + t * t * p1z;
-      // Interpolate heading smoothly from South (PI) to West (+PI/2)
-      const heading = lerpAngle(Math.PI, Math.PI / 2, t * t * (3 - 2 * t));
-      v.blinker = 'hazard';
-      v.braking = t > 0.8;
-      v.speed = 2.6;
-      applyFlatPose(v, nx, pkY, nz, heading);
-      v.wheelSpin += (v.speed / v.model.wheelRadius) * dt;
-      for (const w of v.model.wheels) w.rotation.x = v.wheelSpin;
-      if (v.parkProgress >= 1) {
+      if (!stall) {
+        v.parkState = 'exiting_lot';
+        return;
+      }
+      const exitZ = -2.45;
+      const maxAllowR = LIGHTHOUSE_PARKING.x + 15.05 - v.model.halfLength - stall.x;
+      const outRadius = Math.min(4.45, Math.max(3.25, maxAllowR));
+      const zArcStart = exitZ + outRadius;
+      const straightDist = Math.max(0, stall.z - zArcStart);
+      const arcDist = outRadius * (Math.PI * 0.5);
+      const totalReverseDist = straightDist + arcDist;
+      const gearShiftHoldSpan = 0.9; // ~0.38s pause in gear-shift before rolling forward
+
+      const dist = Math.min(v.parkProgress, totalReverseDist);
+      const inGearPause = v.parkProgress >= totalReverseDist;
+
+      let blocked = false;
+      if (!inGearPause) {
+        for (let ahead = 0.7; ahead <= 3.5; ahead += 0.8) {
+          const probeD = Math.min(totalReverseDist, dist + ahead);
+          const probe = evalBackingOutPose(
+            stall.x,
+            stall.z,
+            outRadius,
+            zArcStart,
+            straightDist,
+            arcDist,
+            probeD,
+            false
+          );
+          if (
+            !isFootprintClearAt(
+              v,
+              probe.x,
+              pkY,
+              probe.z,
+              probe.heading,
+              0.3,
+              playerX,
+              playerY,
+              playerZ
+            )
+          ) {
+            blocked = true;
+            break;
+          }
+          if (probeD >= totalReverseDist) break;
+        }
+        if (!blocked && dist >= straightDist - 1.35) {
+          // Ensure exit aisle ahead/west is clear before finishing swing onto exit lane
+          blocked = isLotZoneOccupied(
+            v.id,
+            Math.min(v.x, stall.x) - 2.4,
+            stall.x + outRadius + 3.8,
+            -5.0,
+            zArcStart - 0.6,
+            pkY,
+            playerX,
+            playerY,
+            playerZ,
+            false
+          );
+        }
+      }
+
+      if (inGearPause) {
+        v.speed = 0;
+        v.braking = true;
+        v.blinker = 'none';
+        v.parkProgress += dt * 2.4;
+      } else if (blocked) {
+        v.speed = THREE.MathUtils.damp(v.speed, 0, 14, dt);
+        if (v.speed < 0.1) v.speed = 0;
+        v.braking = true;
+        v.blinker = 'hazard';
+      } else {
+        const rem = totalReverseDist - dist;
+        const targetSpeed = rem < 1.6 ? Math.max(1.2, rem * 1.15 + 0.4) : 2.4;
+        v.speed = THREE.MathUtils.damp(v.speed, targetSpeed, 5.5, dt);
+        v.braking = rem < 1.1;
+        v.blinker = 'hazard';
+        v.parkProgress = Math.min(totalReverseDist, v.parkProgress + v.speed * dt);
+      }
+
+      const clampedDist = Math.min(v.parkProgress, totalReverseDist);
+      const pose = evalBackingOutPose(
+        stall.x,
+        stall.z,
+        outRadius,
+        zArcStart,
+        straightDist,
+        arcDist,
+        clampedDist,
+        inGearPause
+      );
+
+      v.steerVisual = THREE.MathUtils.damp(v.steerVisual, pose.steer, 8.5, dt);
+      for (const p of v.model.frontSteerPivots) p.rotation.y = v.steerVisual;
+      applyFlatPose(v, pose.x, pkY, pose.z, pose.heading);
+      if (!inGearPause) {
+        v.wheelSpin += (v.speed / v.model.wheelRadius) * dt;
+        for (const w of v.model.wheels) w.rotation.x = v.wheelSpin;
+      }
+
+      if (v.parkProgress >= totalReverseDist + gearShiftHoldSpan) {
         if (v.parkStallIdx >= 0 && stallReservedBy[v.parkStallIdx] === v.id) {
           stallReservedBy[v.parkStallIdx] = -1;
         }
@@ -1524,11 +1915,28 @@ export function createTrafficSystem(
     }
 
     if (v.parkState === 'exiting_lot') {
+      const blocked =
+        isLotPathBlocked(v, 1, 5.8, 0.55, playerX, playerY, playerZ) ||
+        vehicles.some(
+          (o) =>
+            o.id !== v.id &&
+            o.parkState === 'driving' &&
+            o.edge.id === network.lotExitEdgeId &&
+            o.s < 11.5
+        );
       v.blinker = 'none';
-      v.braking = false;
-      v.speed = THREE.MathUtils.damp(v.speed, 6.2, 4.0, dt);
+      if (blocked) {
+        v.speed = THREE.MathUtils.damp(v.speed, 0, 12, dt);
+        if (v.speed < 0.12) v.speed = 0;
+        v.braking = true;
+      } else {
+        v.braking = false;
+        v.speed = THREE.MathUtils.damp(v.speed, 5.8, 4.2, dt);
+      }
+      v.steerVisual = THREE.MathUtils.damp(v.steerVisual, 0, 8, dt);
+      for (const p of v.model.frontSteerPivots) p.rotation.y = v.steerVisual;
       const nextX = v.x - v.speed * dt;
-      const nextZ = THREE.MathUtils.damp(v.z, -2.45, 5.0, dt);
+      const nextZ = v.speed > 0.1 ? THREE.MathUtils.damp(v.z, -2.45, 5.0, dt) : v.z;
       applyFlatPose(v, nextX, pkY, nextZ, Math.PI / 2); // Heading West (-X)
       v.wheelSpin -= (v.speed / v.model.wheelRadius) * dt;
       for (const w of v.model.wheels) w.rotation.x = v.wheelSpin;
@@ -1544,16 +1952,27 @@ export function createTrafficSystem(
 
     if (v.parkState === 'lot_uturn') {
       // Smooth wide U-turn inside open northern area of parking lot when all 5 stalls are full!
-      v.parkProgress = Math.min(1, v.parkProgress + dt * 0.26);
+      const blocked = isLotPathBlocked(v, 1, 5.2, 0.5, playerX, playerY, playerZ);
+      if (blocked) {
+        v.speed = THREE.MathUtils.damp(v.speed, 0, 12, dt);
+        if (v.speed < 0.12) v.speed = 0;
+        v.braking = true;
+      } else {
+        v.speed = THREE.MathUtils.damp(v.speed, 5.2, 4.5, dt);
+        v.braking = false;
+        // Total path length ~52m -> scale parkProgress cleanly by actual vehicle speed
+        v.parkProgress = Math.min(1, v.parkProgress + (v.speed / 52) * dt);
+      }
+
       const t = v.parkProgress;
       const cx = LIGHTHOUSE_PARKING.x - 1.5;
       const cz = -2.2;
       const rx = 14.0;
       const rz = 4.6;
-      // Start at (808, +2.45) -> East -> curve North around (836, -2.2) -> West back to (808, -2.45)
       let nx: number;
       let nz: number;
       let heading: number;
+      let targetSteer = 0;
       if (t < 0.35) {
         const f = t / 0.35;
         nx = lotEntryX + f * (cx - lotEntryX);
@@ -1567,6 +1986,7 @@ export function createTrafficSystem(
         const tx = Math.sin(a) * rx;
         const tz = -Math.cos(a) * rz;
         heading = Math.atan2(-tx, -tz);
+        targetSteer = 0.32;
       } else {
         const f = (t - 0.72) / 0.28;
         nx = cx - f * (cx - lotEntryX);
@@ -1574,12 +1994,14 @@ export function createTrafficSystem(
         heading = Math.PI / 2;
       }
       v.blinker = t > 0.2 && t < 0.85 ? 'left' : 'none';
-      v.braking = false;
-      v.speed = 5.4;
+      v.steerVisual = THREE.MathUtils.damp(v.steerVisual, targetSteer, 8, dt);
+      for (const p of v.model.frontSteerPivots) p.rotation.y = v.steerVisual;
       applyFlatPose(v, nx, pkY, nz, heading);
       v.wheelSpin -= (v.speed / v.model.wheelRadius) * dt;
       for (const w of v.model.wheels) w.rotation.x = v.wheelSpin;
       if (v.parkProgress >= 1) {
+        v.steerVisual = 0;
+        for (const p of v.model.frontSteerPivots) p.rotation.y = 0;
         const exitEdge = network.edges.get(network.lotExitEdgeId)!;
         v.edge = exitEdge;
         v.s = 0.2;
@@ -1600,13 +2022,14 @@ export function createTrafficSystem(
       playerVx = 0,
       playerVz = 0
     ) => {
+      frameIdx = (frameIdx + 1) | 0;
       const phases = getTrafficLightPhases(elapsed);
       const blinkOn = Math.floor(elapsed * 2.8) % 2 === 0;
 
       for (const v of vehicles) {
         // Dedicated Lighthouse Village parking lot state machine
         if (v.parkState !== 'driving') {
-          updateParkingLotBehavior(v, dt, playerX, playerZ);
+          updateParkingLotBehavior(v, dt, playerX, playerY, playerZ, playerVx, playerVz);
           updateLightVisuals(v, blinkOn);
           continue;
         }
@@ -2223,8 +2646,9 @@ export function createTrafficSystem(
             if (Math.abs(v.y - o.y) > 2.8) continue;
             const dx = o.x - v.x;
             const dz = o.z - v.z;
-            const dist = Math.hypot(dx, dz);
-            if (dist > 17.5) continue;
+            const dSq = dx * dx + dz * dz;
+            if (dSq > 17.5 * 17.5) continue;
+            const dist = Math.sqrt(dSq);
             const dot = v.fx * o.fx + v.fz * o.fz;
             const latGap = Math.abs(dx * v.rx + dz * v.rz);
             if (dot < -0.35 && dist < 16.5 && latGap < 4.2) {
@@ -2358,15 +2782,44 @@ export function createTrafficSystem(
         }
       }
 
-      // 12. Distance visibility culling (simulation keeps running, rendering skipped beyond 460 m)
+      // 12. Distance visibility culling + conform visible nearby NPC headlight pools to slopes/bridges
       const trafficCullSq = 460 * 460;
+      const hlConformSq = 165 * 165;
       for (let i = 0; i < vehicles.length; i++) {
         const v = vehicles[i];
         const dx = v.x - playerX;
         const dz = v.z - playerZ;
-        const vis = dx * dx + dz * dz < trafficCullSq;
+        const distSq = dx * dx + dz * dz;
+        const vis = distSq < trafficCullSq;
         v.model.group.visible = vis;
         if (v.model.lights.trailerGroup) v.model.lights.trailerGroup.visible = vis;
+
+        if (vis && v.model.lights.hlPool.visible && distSq < hlConformSq) {
+          const moved =
+            Math.abs(v.x - v.hlLastX) >= 0.12 ||
+            Math.abs(v.y - v.hlLastY) >= 0.08 ||
+            Math.abs(v.z - v.hlLastZ) >= 0.12 ||
+            Math.abs(v.headingRad - v.hlLastH) >= 0.015;
+          if (moved && (distSq <= 8100 || (i & 1) === (frameIdx & 1))) {
+            const spec = v.model.lights.hlPoolSpec;
+            updateConformingLocalPatch(
+              v.model.lights.hlPoolGrid,
+              island,
+              null,
+              v.model.group.position,
+              v.model.group.quaternion,
+              v.headingRad,
+              spec.width,
+              spec.zStart,
+              spec.zEnd,
+              0.068
+            );
+            v.hlLastX = v.x;
+            v.hlLastY = v.y;
+            v.hlLastZ = v.z;
+            v.hlLastH = v.headingRad;
+          }
+        }
       }
     },
 
@@ -2435,14 +2888,17 @@ export function createTrafficSystem(
     ) => {
       out.length = 0;
       const maxDist = 68;
+      const maxDistSq = maxDist * maxDist;
+      let poolIdx = 0;
       for (let i = 0; i < vehicles.length; i++) {
         const v = vehicles[i];
         if (v.parkState === 'parked') continue;
         if (Math.abs(v.y - playerY) > 18) continue;
         const dx = v.x - playerX;
         const dz = v.z - playerZ;
-        const dist = Math.hypot(dx, dz);
-        if (dist > maxDist || dist < 0.01) continue;
+        const dSq = dx * dx + dz * dz;
+        if (dSq > maxDistSq || dSq < 0.0001) continue;
+        const dist = Math.sqrt(dSq);
 
         const pan = Math.max(-0.9, Math.min(0.9, (dx * rightX + dz * rightZ) / Math.max(6, dist)));
         // Line-of-sight unit vector from player to NPC
@@ -2453,16 +2909,31 @@ export function createTrafficSystem(
         // Positive closingSpeed = distance shrinking (pitch up), negative = receding (pitch down)
         const closingSpeed = (playerVx - npcVx) * ux + (playerVz - npcVz) * uz;
 
-        out.push({
-          id: v.id,
-          kind: v.kind,
-          archetype: v.archetype,
-          dist,
-          pan,
-          speed: v.speed,
-          closingSpeed,
-          idling: v.speed < 0.8,
-        });
+        let slot = audioSourcePool[poolIdx];
+        if (!slot) {
+          slot = {
+            id: v.id,
+            kind: v.kind,
+            archetype: v.archetype,
+            dist,
+            pan,
+            speed: v.speed,
+            closingSpeed,
+            idling: v.speed < 0.8,
+          };
+          audioSourcePool.push(slot);
+        } else {
+          slot.id = v.id;
+          slot.kind = v.kind;
+          slot.archetype = v.archetype;
+          slot.dist = dist;
+          slot.pan = pan;
+          slot.speed = v.speed;
+          slot.closingSpeed = closingSpeed;
+          slot.idling = v.speed < 0.8;
+        }
+        poolIdx++;
+        out.push(slot);
       }
       if (out.length > 1) {
         out.sort((a, b) => a.dist - b.dist);
@@ -2471,12 +2942,22 @@ export function createTrafficSystem(
     },
 
     getMapDots: () => {
-      const dots: Array<{ x: number; z: number }> = [];
-      for (let i = 0; i < vehicles.length; i++) {
-        const v = vehicles[i];
-        dots.push({ x: Math.round(v.x), z: Math.round(v.z) });
+      const n = vehicles.length;
+      if (mapDotsPool.length > n) {
+        mapDotsPool.length = n;
       }
-      return dots;
+      for (let i = 0; i < n; i++) {
+        const v = vehicles[i];
+        const rx = Math.round(v.x);
+        const rz = Math.round(v.z);
+        if (i < mapDotsPool.length) {
+          mapDotsPool[i].x = rx;
+          mapDotsPool[i].z = rz;
+        } else {
+          mapDotsPool.push({ x: rx, z: rz });
+        }
+      }
+      return mapDotsPool.slice();
     },
 
     dispose: () => {

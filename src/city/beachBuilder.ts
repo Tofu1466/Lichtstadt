@@ -1051,6 +1051,25 @@ export function buildBeachArea(
     { i: nLen * 0.37, d: 24 },
     { i: nLen * 0.58, d: 26 },
   ];
+  const canopyMatCache = new Map<number, THREE.MeshStandardMaterial>();
+  const towelMatCache = new Map<number, THREE.MeshStandardMaterial>();
+  const getCanopyMat = (hex: number) => {
+    let m = canopyMatCache.get(hex);
+    if (!m) {
+      m = trackMat(new THREE.MeshStandardMaterial({ color: hex, roughness: 0.82 }));
+      canopyMatCache.set(hex, m);
+    }
+    return m;
+  };
+  const getTowelMat = (hex: number) => {
+    let m = towelMatCache.get(hex);
+    if (!m) {
+      m = trackMat(new THREE.MeshStandardMaterial({ color: hex, roughness: 0.9 }));
+      towelMatCache.set(hex, m);
+    }
+    return m;
+  };
+
   umbrellaSpots.forEach((spot, idx) => {
     const pt = sampleBeachWorld(spot.i, spot.d);
     const pdx = pt.x - pierAnchor.x;
@@ -1062,10 +1081,10 @@ export function buildBeachArea(
     const towelCol = umbrellaPalette[(idx + 2) % umbrellaPalette.length];
     const uGroup = buildUmbrellaAndLounger(
       trackGeo,
-      trackMat(new THREE.MeshStandardMaterial({ color: col, roughness: 0.82 })),
+      getCanopyMat(col),
       whiteMat,
       poleMat,
-      trackMat(new THREE.MeshStandardMaterial({ color: towelCol, roughness: 0.9 }))
+      getTowelMat(towelCol)
     );
     uGroup.position.set(pt.x, pt.y - 0.03, pt.z);
     uGroup.rotation.y = Math.atan2(pt.ox, pt.oz) + ((idx % 3) - 1) * 0.28;
@@ -1074,10 +1093,11 @@ export function buildBeachArea(
 
   // Colorful surfboards planted upright near the lifeguard tower
   const surfCols = [0x38bdf8, 0xfb7185, 0xfacc15];
+  const surfboardGeo = trackGeo(new THREE.BoxGeometry(0.55, 2.35, 0.12));
   surfCols.forEach((col, k) => {
     const sPt = sampleBeachWorld(nLen * 0.59 + k * 0.3, 30.5);
     const board = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.55, 2.35, 0.12)),
+      surfboardGeo,
       trackMat(new THREE.MeshStandardMaterial({ color: col, roughness: 0.35, metalness: 0.1 }))
     );
     board.position.set(sPt.x, sPt.y + 0.95, sPt.z);
@@ -1319,9 +1339,9 @@ export function buildBeachArea(
   addBench(
     'lighthouse_1',
     'Leuchtturm',
-    LIGHTHOUSE_POS.x + 11.5,
-    LIGHTHOUSE_Y + 0.02,
-    LIGHTHOUSE_POS.z + 10.5,
+    LIGHTHOUSE_POS.x + 10.2,
+    LIGHTHOUSE_Y + 0.28,
+    LIGHTHOUSE_POS.z + 8.8,
     Math.atan2(-1, 0),
     11.0,
     false,
@@ -1330,9 +1350,9 @@ export function buildBeachArea(
   addBench(
     'lighthouse_2',
     'Leuchtturm',
-    LIGHTHOUSE_POS.x + 11.5,
-    LIGHTHOUSE_Y + 0.02,
-    LIGHTHOUSE_POS.z - 10.5,
+    LIGHTHOUSE_POS.x + 10.2,
+    LIGHTHOUSE_Y + 0.28,
+    LIGHTHOUSE_POS.z - 8.8,
     Math.atan2(-1, 0),
     11.0,
     false,

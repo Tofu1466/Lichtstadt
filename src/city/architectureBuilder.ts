@@ -2283,7 +2283,7 @@ export function buildIslandArchitecture(
     const deckX = mx + SUMMIT_TURNAROUND_R + deckW * 0.5 - 1.4;
     const deckZ = mz;
     const deckTopY = my + 0.24;
-    const deckH = 14.0;
+    const deckH = 28.0;
 
     const deckBase = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(deckW, deckH, deckD)),
@@ -2419,10 +2419,10 @@ export function buildIslandArchitecture(
     pav.position.set(px, py, pz);
 
     const terrace = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(8.2, 10.6, 14.0, 8)),
+      trackGeo(new THREE.CylinderGeometry(8.2, 12.6, 26.0, 8)),
       stoneBaseMat
     );
-    terrace.position.y = -6.9;
+    terrace.position.y = -12.9;
     terrace.receiveShadow = true;
     terrace.castShadow = true;
     pav.add(terrace);
@@ -2467,7 +2467,7 @@ export function buildIslandArchitecture(
     });
 
     // C. Low curved perimeter stone bollards around the circular turnaround edge (open gap for incoming mountain road & East viewing deck!)
-    const entryAngle = Math.atan2(8 - mz, -532 - mx); // direction toward incoming mountain_pass (~+1.82 rad)
+    const entryAngle = Math.atan2(35 - mz, -476 - mx); // direction toward incoming mountain_pass waypoint
     const rimR = SUMMIT_TURNAROUND_R + 0.1;
     const rimCount = 28;
     const rimGeo = trackGeo(new THREE.CylinderGeometry(0.24, 0.3, 0.85, 8));
@@ -2545,7 +2545,7 @@ export function buildIslandArchitecture(
       }
     }
 
-    // Low stone border curb around N, S & E edges (leaving West road entry completely wide open!)
+    // Low stone border curb around N, S & E edges (leaving West road entry wide open AND a centered promenade passage on the East!)
     const addLotCurb = (cx: number, cz: number, w: number, d: number) => {
       const curb = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w, 0.5, d)), stoneBaseMat);
       curb.position.set(cx, pkY + 0.25, cz);
@@ -2555,13 +2555,41 @@ export function buildIslandArchitecture(
     };
     addLotCurb(pkX, pkZ - pkD * 0.5 + 0.4, pkW, 0.8);
     addLotCurb(pkX, pkZ + pkD * 0.5 - 0.4, pkW, 0.8);
-    addLotCurb(pkX + pkW * 0.5 - 0.4, pkZ, 0.8, pkD);
+    const eastCurbX = pkX + pkW * 0.5 - 0.4;
+    addLotCurb(eastCurbX, pkZ - 8.1, 0.8, 9.8);
+    addLotCurb(eastCurbX, pkZ + 8.1, 0.8, 9.8);
 
-    // Wide flat stone promenade connecting parking lot east edge straight to lighthouse plaza
+    // Pedestrian-friendly stone bollards across the promenade opening (keep cars off walkway, pedestrians stroll freely)
+    const bollardGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.22, 0.78, 10));
+    for (const bz of [-1.45, 1.45]) {
+      const post = new THREE.Mesh(bollardGeo, stoneBaseMat);
+      post.position.set(eastCurbX, pkY + 0.39, pkZ + bz);
+      post.castShadow = true;
+      group.add(post);
+      colliders.push({
+        minX: eastCurbX - 0.24,
+        maxX: eastCurbX + 0.24,
+        minZ: pkZ + bz - 0.24,
+        maxZ: pkZ + bz + 0.24,
+        cx: eastCurbX,
+        cz: pkZ + bz,
+        radius: 0.22,
+        kind: 'pylon',
+        baseY: pkY,
+        maxY: pkY + 0.85,
+      });
+    }
+
+    // Wide flat stone promenade connecting parking lot east edge straight to lighthouse plaza + gentle step up
     const path = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(10.5, 2.8, 6.4)), sidewalkMat);
     path.position.set(pkX + pkW * 0.5 + 4.4, ly - 1.24, lz);
     path.receiveShadow = true;
     group.add(path);
+
+    const stepSlab = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.6, 0.2, 6.4)), sidewalkMat);
+    stepSlab.position.set(lx - 15.6, ly + 0.12, lz);
+    stepSlab.receiveShadow = true;
+    group.add(stepSlab);
 
     const lh = new THREE.Group();
     lh.position.set(lx, ly, lz);
@@ -2577,7 +2605,7 @@ export function buildIslandArchitecture(
     lh.add(wall);
 
     const plaza = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(15.0, 15.0, 0.14, 32)),
+      trackGeo(new THREE.CylinderGeometry(15.4, 15.4, 0.14, 32)),
       sidewalkMat
     );
     plaza.position.y = 0.21; // top flush at ly + 0.28, nested cleanly inside retaining rim
@@ -2625,7 +2653,23 @@ export function buildIslandArchitecture(
     lh.add(beam);
 
     group.add(lh);
-    // Low plaza retaining collar (cars stay off the terrace) + narrow tall lighthouse tower shaft
+
+    // Register promenade, step, circular stone terrace & pedestal in walkSurfaces so player walks flush on the platform!
+    walkSurfaces.push((x: number, z: number) => {
+      const dist = Math.hypot(x - lx, z - lz);
+      if (dist <= 5.25) return ly + 0.5;
+      if (dist <= 15.85) return ly + 0.28;
+      if (
+        x >= pkX + pkW * 0.5 - 0.6 &&
+        x <= lx - 14.3 &&
+        Math.abs(z - lz) <= 3.25
+      ) {
+        return x >= lx - 16.9 ? ly + 0.22 : ly + 0.16;
+      }
+      return null;
+    });
+
+    // Low plaza retaining collar (cars stay off the terrace, pedestrians walk freely onto it!) + solid tower shaft
     colliders.push({
       minX: lx - 16.0,
       maxX: lx + 16.0,
@@ -2637,6 +2681,7 @@ export function buildIslandArchitecture(
       kind: 'kiosk',
       baseY: ly - 0.5,
       maxY: ly + 0.7,
+      carOnly: true,
     });
     colliders.push({
       minX: lx - 4.6,
@@ -2653,8 +2698,8 @@ export function buildIslandArchitecture(
 
     // Keeper's cottage seated flush right beside the parking lot facing North onto it!
     addTownhouse(pkX, pkZ + 20.5, 10.5, 8.0, 7.2, Math.PI, 1, true, ly + 0.04);
-    addSidewalkTree(lx - 11.5, lz - 10.5, ly + 0.22, 0.88);
-    addSidewalkTree(lx + 10.5, lz - 9.5, ly + 0.22, 0.82);
+    addSidewalkTree(lx - 11.2, lz - 10.8, ly + 0.24, 0.88);
+    addSidewalkTree(lx - 11.2, lz + 10.8, ly + 0.24, 0.82);
   }
 
   const lighthouseBeam = group.getObjectByName('lighthouseBeam') as THREE.Mesh | undefined;

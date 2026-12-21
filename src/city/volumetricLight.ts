@@ -7,6 +7,8 @@ export interface VolumetricConeOptions {
   edgePower?: number;
   /** Higher value = faster fade away from bulb / headlight */
   falloff?: number;
+  /** Fraction from base (0) upward that smoothly fades out before ground intersection */
+  endSoft?: number;
 }
 
 const VERTEX_SHADER = /* glsl */ `
@@ -37,6 +39,7 @@ const FRAGMENT_SHADER = /* glsl */ `
   uniform float uOpacity;
   uniform float uEdgePower;
   uniform float uFalloff;
+  uniform float uEndSoft;
 
   varying vec2 vUv;
   varying vec3 vViewNormal;
@@ -49,7 +52,7 @@ const FRAGMENT_SHADER = /* glsl */ `
     // Smooth entry just under bulb + quadratic decay before hitting the ground
     float startFade = smoothstep(0.0, 0.08, distT);
     float lengthFade = pow(max(0.0, 1.0 - distT), uFalloff);
-    float endSoft = smoothstep(0.0, 0.22, vUv.y);
+    float endSoft = smoothstep(0.0, uEndSoft, vUv.y);
 
     // Fresnel edge fade completely hides polygon silhouette edges from any camera angle
     float ndotv = abs(dot(normalize(vViewNormal), normalize(vViewDir)));
@@ -70,6 +73,7 @@ export function createVolumetricConeMaterial(options: VolumetricConeOptions): TH
       uOpacity: { value: options.opacity },
       uEdgePower: { value: options.edgePower ?? 2.3 },
       uFalloff: { value: options.falloff ?? 1.8 },
+      uEndSoft: { value: options.endSoft ?? 0.22 },
     },
     vertexShader: VERTEX_SHADER,
     fragmentShader: FRAGMENT_SHADER,

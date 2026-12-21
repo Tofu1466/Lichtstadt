@@ -64,7 +64,8 @@ export class SpatialColliderGrid {
     bodyMinY: number,
     bodyMaxY: number,
     defaultBaseY: number | undefined,
-    onHit: (hit: SpatialHit) => void
+    onHit: (hit: SpatialHit) => void,
+    ignoreCarOnly = false
   ): void {
     const minCX = Math.floor((x - radius) / this.cellSize);
     const maxCX = Math.floor((x + radius) / this.cellSize);
@@ -82,6 +83,7 @@ export class SpatialColliderGrid {
           this.visitedStamp[idx] = currentStamp;
 
           const c = this.colliders[idx];
+          if (ignoreCarOnly && c.carOnly) continue;
           if (
             x + radius < c.minX ||
             x - radius > c.maxX ||
@@ -121,8 +123,9 @@ export class SpatialColliderGrid {
             c.halfD !== undefined
           ) {
             const rot = c.rotY ?? 0;
-            const cosR = Math.cos(-rot);
-            const sinR = Math.sin(-rot);
+            // Matches Three.js rotation.y = rot (world = R_y(rot) * local, local = R_y(-rot) * world)
+            const cosR = Math.cos(rot);
+            const sinR = Math.sin(rot);
             const relX = x - c.cx;
             const relZ = z - c.cz;
             const lx = relX * cosR - relZ * sinR;
@@ -153,10 +156,8 @@ export class SpatialColliderGrid {
                   push = oz + radius;
                 }
               }
-              const cosW = Math.cos(rot);
-              const sinW = Math.sin(rot);
-              const nx = lnx * cosW - lnz * sinW;
-              const nz = lnx * sinW + lnz * cosW;
+              const nx = lnx * cosR + lnz * sinR;
+              const nz = -lnx * sinR + lnz * cosR;
               onHit({ collider: c, nx, nz, penetration: push });
             }
           }

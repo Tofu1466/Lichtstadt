@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { CityTextureAtlas } from './textures';
+import { ConformingGrid, createConformingQuadGrid } from './groundLightProjection';
 
 export interface PlayerPlane {
   root: THREE.Group;
@@ -7,6 +8,8 @@ export interface PlayerPlane {
   propeller: THREE.Group;
   propBlur: THREE.Mesh;
   shadow: THREE.Mesh;
+  landingPool: THREE.Mesh;
+  landingPoolGrid: ConformingGrid;
   setLights: (on: boolean) => void;
   updateVisuals: (propAngle: number, rpmNorm: number, elapsed: number, aglHeight: number) => void;
   dispose: () => void;
@@ -117,6 +120,10 @@ export function createPlayerPlane(atlas: CityTextureAtlas, lightsInitiallyOn: bo
       opacity: lightsInitiallyOn ? 0.36 : 0,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
+      vertexColors: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
     })
   );
 
@@ -297,9 +304,10 @@ export function createPlayerPlane(atlas: CityTextureAtlas, lightsInitiallyOn: bo
   noseLamp.position.set(0, 0.92, -3.06);
   bodyPivot.add(noseLamp);
 
-  const landingPool = new THREE.Mesh(track(new THREE.PlaneGeometry(11, 20)), landingPoolMat);
-  landingPool.rotation.x = -Math.PI / 2;
-  landingPool.position.set(0, 0.06, -12.5);
+  const landingPoolGrid = createConformingQuadGrid(5, 8, 11, 2.5, 22.5, 0.06);
+  track(landingPoolGrid.geometry);
+  const landingPool = new THREE.Mesh(landingPoolGrid.geometry, landingPoolMat);
+  landingPool.frustumCulled = false;
   root.add(landingPool);
 
   // Ground contact shadow projected smoothly below aircraft
@@ -316,13 +324,18 @@ export function createPlayerPlane(atlas: CityTextureAtlas, lightsInitiallyOn: bo
   shadow.position.set(0, 0.04, 0.2);
   root.add(shadow);
 
+  let lightsOnState = lightsInitiallyOn;
+
   return {
     root,
     bodyPivot,
     propeller,
     propBlur,
     shadow,
+    landingPool,
+    landingPoolGrid,
     setLights: (on: boolean) => {
+      lightsOnState = on;
       landingLightMat.color.setHex(on ? 0xfff5d6 : 0x8a95a3);
       landingPoolMat.opacity = on ? 0.36 : 0;
       landingPool.visible = on;
@@ -348,6 +361,10 @@ export function createPlayerPlane(atlas: CityTextureAtlas, lightsInitiallyOn: bo
       const altScale = 1 + Math.min(1.2, aglHeight * 0.025);
       shadow.scale.set(altScale, altScale, 1);
       shadow.visible = altFade > 0.03;
+
+      const landingFade = Math.max(0, 1 - aglHeight / 13);
+      landingPool.visible = lightsOnState && landingFade > 0.02;
+      landingPoolMat.opacity = lightsOnState ? 0.36 * landingFade : 0;
     },
     dispose: () => {
       for (const d of disposables) d.dispose();

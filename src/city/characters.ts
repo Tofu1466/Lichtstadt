@@ -47,49 +47,88 @@ const NPC_PALETTES: CharacterPalette[] = [
   { skin: 0xf4d2b4, hair: 0x8f6736, shirt: 0xff8c42, pants: 0x354354, shoes: 0xfafafa },
 ];
 
+let sharedCharGeos: {
+  torso: THREE.BoxGeometry;
+  head: THREE.BoxGeometry;
+  hair: THREE.BoxGeometry;
+  hairBack: THREE.BoxGeometry;
+  sleeve: THREE.BoxGeometry;
+  forearm: THREE.BoxGeometry;
+  leg: THREE.BoxGeometry;
+  shoe: THREE.BoxGeometry;
+} | null = null;
+
+function getSharedCharGeos() {
+  if (!sharedCharGeos) {
+    sharedCharGeos = {
+      torso: new THREE.BoxGeometry(0.46, 0.56, 0.25),
+      head: new THREE.BoxGeometry(0.36, 0.36, 0.34),
+      hair: new THREE.BoxGeometry(0.39, 0.14, 0.38),
+      hairBack: new THREE.BoxGeometry(0.38, 0.2, 0.1),
+      sleeve: new THREE.BoxGeometry(0.15, 0.26, 0.15),
+      forearm: new THREE.BoxGeometry(0.13, 0.3, 0.13),
+      leg: new THREE.BoxGeometry(0.19, 0.66, 0.19),
+      shoe: new THREE.BoxGeometry(0.2, 0.14, 0.29),
+    };
+  }
+  return sharedCharGeos;
+}
+
+const sharedCharMatCache = new Map<string, THREE.MeshStandardMaterial>();
+function getSharedCharMat(color: number, roughness: number): THREE.MeshStandardMaterial {
+  const key = `${color}|${roughness}`;
+  let mat = sharedCharMatCache.get(key);
+  if (!mat) {
+    mat = new THREE.MeshStandardMaterial({ color, roughness });
+    sharedCharMatCache.set(key, mat);
+  }
+  return mat;
+}
+
 export function buildCharacterMesh(
   palette: CharacterPalette,
-  trackGeo: <T extends THREE.BufferGeometry>(g: T) => T,
-  trackMat: <T extends THREE.Material>(m: T) => T
+  _trackGeo: <T extends THREE.BufferGeometry>(g: T) => T,
+  _trackMat: <T extends THREE.Material>(m: T) => T
 ): CharacterRig {
   const root = new THREE.Group();
   const bodyPivot = new THREE.Group();
   root.add(bodyPivot);
 
-  const skinMat = trackMat(new THREE.MeshStandardMaterial({ color: palette.skin, roughness: 0.72 }));
-  const hairMat = trackMat(new THREE.MeshStandardMaterial({ color: palette.hair, roughness: 0.85 }));
-  const shirtMat = trackMat(new THREE.MeshStandardMaterial({ color: palette.shirt, roughness: 0.78 }));
-  const pantsMat = trackMat(new THREE.MeshStandardMaterial({ color: palette.pants, roughness: 0.82 }));
-  const shoeMat = trackMat(new THREE.MeshStandardMaterial({ color: palette.shoes, roughness: 0.65 }));
+  const geos = getSharedCharGeos();
+  const skinMat = getSharedCharMat(palette.skin, 0.72);
+  const hairMat = getSharedCharMat(palette.hair, 0.85);
+  const shirtMat = getSharedCharMat(palette.shirt, 0.78);
+  const pantsMat = getSharedCharMat(palette.pants, 0.82);
+  const shoeMat = getSharedCharMat(palette.shoes, 0.65);
 
   // Forward direction is -Z (matches car heading convention in Lichtstadt!)
-  const torso = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.46, 0.56, 0.25)), shirtMat);
+  const torso = new THREE.Mesh(geos.torso, shirtMat);
   torso.position.set(0, 1.07, 0);
   torso.castShadow = true;
   torso.receiveShadow = true;
   bodyPivot.add(torso);
 
-  const head = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.36, 0.36, 0.34)), skinMat);
+  const head = new THREE.Mesh(geos.head, skinMat);
   head.position.set(0, 1.56, 0);
   head.castShadow = true;
   bodyPivot.add(head);
 
   // Stylized swept hair cap
-  const hair = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.39, 0.14, 0.38)), hairMat);
+  const hair = new THREE.Mesh(geos.hair, hairMat);
   hair.position.set(0, 0.14, 0.01);
   head.add(hair);
-  const hairBack = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.38, 0.2, 0.1)), hairMat);
+  const hairBack = new THREE.Mesh(geos.hairBack, hairMat);
   hairBack.position.set(0, 0.03, 0.14);
   head.add(hairBack);
 
   const makeArm = (side: number) => {
     const pivot = new THREE.Group();
     pivot.position.set(side * 0.31, 1.32, 0);
-    const sleeve = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.15, 0.26, 0.15)), shirtMat);
+    const sleeve = new THREE.Mesh(geos.sleeve, shirtMat);
     sleeve.position.set(0, -0.12, 0);
     sleeve.castShadow = true;
     pivot.add(sleeve);
-    const forearm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.13, 0.3, 0.13)), skinMat);
+    const forearm = new THREE.Mesh(geos.forearm, skinMat);
     forearm.position.set(0, -0.37, 0);
     forearm.castShadow = true;
     pivot.add(forearm);
@@ -99,12 +138,12 @@ export function buildCharacterMesh(
   const makeLeg = (side: number) => {
     const pivot = new THREE.Group();
     pivot.position.set(side * 0.12, 0.78, 0);
-    const legMesh = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.19, 0.66, 0.19)), pantsMat);
+    const legMesh = new THREE.Mesh(geos.leg, pantsMat);
     legMesh.position.set(0, -0.33, 0);
     legMesh.castShadow = true;
     legMesh.receiveShadow = true;
     pivot.add(legMesh);
-    const shoe = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.2, 0.14, 0.29)), shoeMat);
+    const shoe = new THREE.Mesh(geos.shoe, shoeMat);
     shoe.position.set(0, -0.71, -0.05);
     shoe.castShadow = true;
     pivot.add(shoe);
@@ -357,6 +396,7 @@ export function createPedestrianSystem(
   }
 
   const PED_VIEW_DIST_SQ = 185 * 185;
+  const SIT_ANIM_DIST_SQ = 85 * 85;
 
   const update = (elapsed: number, dt: number, playerX: number, playerZ: number) => {
     for (let i = 0; i < agents.length; i++) {
@@ -364,9 +404,10 @@ export function createPedestrianSystem(
       if (a.kind === 'sit') {
         const dx = a.rig.root.position.x - playerX;
         const dz = a.rig.root.position.z - playerZ;
-        const vis = dx * dx + dz * dz < PED_VIEW_DIST_SQ;
+        const dSq = dx * dx + dz * dz;
+        const vis = dSq < PED_VIEW_DIST_SQ;
         a.rig.root.visible = vis;
-        if (!vis) continue;
+        if (!vis || dSq > SIT_ANIM_DIST_SQ) continue;
         a.phase += dt;
         animateCharacter(a.rig, 'sit', a.phase + elapsed * 0.1);
         continue;

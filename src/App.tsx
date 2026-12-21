@@ -122,7 +122,7 @@ function TouchButton({
     } catch {
       // Ignore
     }
-    setPressed(false);
+    setPressed((prev) => (prev ? false : prev));
     onChange(control, false);
   };
 
@@ -139,8 +139,10 @@ function TouchButton({
       onPointerUp={release}
       onPointerCancel={release}
       onLostPointerCapture={() => {
-        setPressed(false);
-        onChange(control, false);
+        setPressed((prev) => {
+          if (prev) onChange(control, false);
+          return false;
+        });
       }}
       className={`touch-control-btn hud-surface flex items-center justify-center rounded-2xl border transition-transform duration-75 ${
         pressed ? activeClassName : 'text-white/90'
@@ -187,8 +189,9 @@ function TouchJoystick({
   };
 
   const reset = () => {
+    if (activeIdRef.current === null) return;
     activeIdRef.current = null;
-    setThumb({ x: 0, y: 0 });
+    setThumb((prev) => (prev.x === 0 && prev.y === 0 ? prev : { x: 0, y: 0 }));
     onMove(0, 0);
   };
 
@@ -640,6 +643,32 @@ export default function App() {
     }
   }, []);
 
+  const handleClosePause = useCallback(() => setPauseOpen(false), []);
+  const handleReturnToTitle = useCallback(() => {
+    setPauseOpen(false);
+    setGameState('title');
+  }, []);
+  const handleOpenKeybinds = useCallback(() => setKeybindsOpen(true), []);
+  const handleCloseKeybinds = useCallback(() => setKeybindsOpen(false), []);
+  const handleCloseMap = useCallback(() => setMapOpen(false), []);
+  const handleClosePerf = useCallback(() => setPerfOpen(false), []);
+  const handleTogglePerf = useCallback(() => setPerfOpen((prev) => !prev), []);
+  const handleToggleTouch = useCallback(() => setShowTouch((prev) => !prev), []);
+  const handleToggleBloom = useCallback(
+    (on: boolean) => setGraphics((g) => ({ ...g, bloomEnabled: on })),
+    []
+  );
+  const handleToggleShadows = useCallback(
+    (on: boolean) => setGraphics((g) => ({ ...g, shadowsEnabled: on })),
+    []
+  );
+  const handleToggleLowDpr = useCallback((on: boolean) => {
+    engineRef.current?.setLowDpr(on);
+  }, []);
+  const handleFullscreenClick = useCallback(() => {
+    void handleToggleFullscreen();
+  }, [handleToggleFullscreen]);
+
   // App-level customizable shortcuts (map, camera, lights, reset, hud, music)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1067,17 +1096,19 @@ export default function App() {
             className="fixed bottom-5 right-4 z-30 flex flex-col items-end gap-2 sm:bottom-6 sm:right-6 sm:gap-2.5"
             onContextMenu={(e) => e.preventDefault()}
           >
-            {hud.canExitCar && (
-              <button
-                type="button"
-                onClick={handleExitCar}
-                aria-label="Aussteigen"
-                className="touch-control-btn hud-surface flex h-10 items-center gap-1.5 rounded-xl border border-amber-300/45 px-3 text-[11px] font-semibold text-amber-100 active:scale-95"
-              >
-                <Footprints className="h-3.5 w-3.5" />
-                <span>Aussteigen</span>
-              </button>
-            )}
+            <div className="h-10 flex items-center justify-end">
+              {hud.canExitCar && (
+                <button
+                  type="button"
+                  onClick={handleExitCar}
+                  aria-label="Aussteigen"
+                  className="touch-control-btn hud-surface flex h-10 items-center gap-1.5 rounded-xl border border-amber-300/45 px-3 text-[11px] font-semibold text-amber-100 active:scale-95"
+                >
+                  <Footprints className="h-3.5 w-3.5" />
+                  <span>Aussteigen</span>
+                </button>
+              )}
+            </div>
             <div className="flex gap-2">
               <TouchButton
                 label="Drift"
@@ -1586,15 +1617,12 @@ export default function App() {
         isTitleMode={gameState === 'title'}
         tab={pauseTab}
         onTabChange={setPauseTab}
-        onClose={() => setPauseOpen(false)}
-        onReturnToTitle={() => {
-          setPauseOpen(false);
-          setGameState('title');
-        }}
+        onClose={handleClosePause}
+        onReturnToTitle={handleReturnToTitle}
         onResetPosition={handleResetPosition}
-        onOpenKeybinds={() => setKeybindsOpen(true)}
+        onOpenKeybinds={handleOpenKeybinds}
         perfOpen={perfOpen}
-        onTogglePerf={() => setPerfOpen((prev) => !prev)}
+        onTogglePerf={handleTogglePerf}
         moodId={moodId}
         onMoodChange={handleMoodChange}
         dayCycleMode={dayCycleMode}
@@ -1604,10 +1632,10 @@ export default function App() {
         carColorId={carColorId}
         onColorChange={handleColorChange}
         showTouch={showTouch}
-        onToggleTouch={() => setShowTouch((prev) => !prev)}
+        onToggleTouch={handleToggleTouch}
         isFullscreen={isFullscreen}
         fullscreenSupported={fullscreenSupported}
-        onToggleFullscreen={() => void handleToggleFullscreen()}
+        onToggleFullscreen={handleFullscreenClick}
         graphics={graphics}
         onGraphicsChange={setGraphics}
       />
@@ -1624,7 +1652,7 @@ export default function App() {
       {/* Expandable Island Map Modal */}
       <FullMapModal
         open={mapOpen}
-        onClose={() => setMapOpen(false)}
+        onClose={handleCloseMap}
         data={miniMapData}
         carX={hud.carX}
         carZ={hud.carZ}
@@ -1640,7 +1668,7 @@ export default function App() {
       {/* Custom Keyboard Keybinds Modal */}
       <KeybindsModal
         open={keybindsOpen}
-        onClose={() => setKeybindsOpen(false)}
+        onClose={handleCloseKeybinds}
         keybinds={keybinds}
         onChange={setKeybinds}
       />
@@ -1649,12 +1677,10 @@ export default function App() {
       {perfOpen && (
         <PerfOverlay
           stats={perfStats}
-          onClose={() => setPerfOpen(false)}
-          onToggleBloom={(on) => setGraphics((g) => ({ ...g, bloomEnabled: on }))}
-          onToggleShadows={(on) => setGraphics((g) => ({ ...g, shadowsEnabled: on }))}
-          onToggleLowDpr={(on) => {
-            engineRef.current?.setLowDpr(on);
-          }}
+          onClose={handleClosePerf}
+          onToggleBloom={handleToggleBloom}
+          onToggleShadows={handleToggleShadows}
+          onToggleLowDpr={handleToggleLowDpr}
         />
       )}
     </div>

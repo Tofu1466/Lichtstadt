@@ -17,13 +17,20 @@ import {
 import { GeneratedWorld, generateIslandWorld } from './cityGenerator';
 import { SpatialColliderGrid } from './colliderSpatial';
 import {
+  updateConformingLocalPatch,
+  updateHeadlightProjectionGrid,
+} from './groundLightProjection';
+import {
   AIRPORT_PLANE_SPAWN,
+  DriveSurface,
   HARBOR_PIER_CENTER,
   LIGHTHOUSE_POS,
   ROUNDABOUT_CENTER,
+  TUNNEL_BRANCHES,
   VILLAGE_CENTER_X,
   WATER_LEVEL,
   hasMountainGuardrail,
+  projectOntoTunnel,
 } from './islandTerrain';
 import {
   DEFAULT_KEYBINDS,
@@ -98,6 +105,9 @@ const _carUp = new THREE.Vector3();
 const _basisMat = new THREE.Matrix4();
 const _targetQuat = new THREE.Quaternion();
 const _negFwd = new THREE.Vector3();
+const _headlampWorldPos = new THREE.Vector3();
+const _beamWorldFwd = new THREE.Vector3();
+const _beamWorldUp = new THREE.Vector3();
 const _titleFocus = new THREE.Vector3(ROUNDABOUT_CENTER.x, 22, ROUNDABOUT_CENTER.z);
 
 const GEAR_BANDS_KMH: ReadonlyArray<{
@@ -221,6 +231,8 @@ export class CityDriveEngine {
   private wheelSpin = 0;
   private camFov = 58;
   private cinemaOrbit = 0;
+  private cinemaFollowHeading = 0;
+  private cinemaTunnelBlend = 0;
   private smoothRpm = 0.1;
   private currentRpm = 850;
   private currentGear = 'N';
@@ -317,6 +329,34 @@ export class CityDriveEngine {
   private cachedTrafficDots: Array<{ x: number; z: number }> = [];
   private disposed = false;
 
+  // Performance caches for ground lights, car support sampling, audio probes & sun updates
+  private glCacheX = Number.NaN;
+  private glCacheY = 0;
+  private glCacheZ = 0;
+  private glCacheHeading = 0;
+  private glCachePitch = 0;
+  private glCacheRoll = 0;
+  private glCacheHeadlights = false;
+  private supportPrevScratch: DriveSurface = {
+    y: 0, nx: 0, ny: 1, nz: 0, onRoad: false, roadKind: null, isBridge: false, distFromCenter: Infinity, roadHalfW: 0, roadSample: null,
+  };
+  private supportCurrScratch: DriveSurface = {
+    y: 0, nx: 0, ny: 1, nz: 0, onRoad: false, roadKind: null, isBridge: false, distFromCenter: Infinity, roadHalfW: 0, roadSample: null,
+  };
+  private supportFinalScratch: DriveSurface = {
+    y: 0, nx: 0, ny: 1, nz: 0, onRoad: false, roadKind: null, isBridge: false, distFromCenter: Infinity, roadHalfW: 0, roadSample: null,
+  };
+  private lastWaterProbeX = Number.NaN;
+  private lastWaterProbeZ = 0;
+  private cachedWaterHits = 0;
+  private lastSunX = Number.NaN;
+  private lastSunY = 0;
+  private lastSunZ = 0;
+  private lastSunDirX = 0;
+  private lastSunDirY = 0;
+  private lastSunDirZ = 0;
+  private lastHudIdleKey = '';
+
   // Toggleable live performance profiler (zero overhead when closed)
   private perfEnabled = false;
   private bloomEnabled = true;
@@ -390,7 +430,7 @@ export class CityDriveEngine {
       container.clientHeight || window.innerHeight
     );
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
@@ -626,6 +666,82 @@ export class CityDriveEngine {
     _surfNormal.set(0, 1, 0);
     this.car.root.position.set(this.carX, this.carY, this.carZ);
     this.car.root.rotation.set(0, this.carHeading, 0);
+    this.car.bodyPivot.rotation.set(0, 0, 0);
+    this.updateCarGroundLights(true);
+  }
+
+  private updateCarGroundLights(force = false) {
+    const rootY = this.car.root.position.y;
+    if (
+      !force &&
+      !Number.isNaN(this.glCacheX) &&
+      Math.abs(this.carX - this.glCacheX) < 0.004 &&
+      Math.abs(rootY - this.glCacheY) < 0.004 &&
+      Math.abs(this.carZ - this.glCacheZ) < 0.004 &&
+      Math.abs(this.carHeading - this.glCacheHeading) < 0.0015 &&
+      Math.abs(this.bodyPitch - this.glCachePitch) < 0.002 &&
+      Math.abs(this.bodyRoll - this.glCacheRoll) < 0.002 &&
+      this.glCacheHeadlights === this.headlightsOn
+    ) {
+      return;
+    }
+    this.glCacheX = this.carX;
+    this.glCacheY = rootY;
+    this.glCacheZ = this.carZ;
+    this.glCacheHeading = this.carHeading;
+    this.glCachePitch = this.bodyPitch;
+    this.glCacheRoll = this.bodyRoll;
+    this.glCacheHeadlights = this.headlightsOn;
+
+    this.car.root.updateMatrixWorld(true);
+    const m = this.car.bodyPivot.matrixWorld;
+    _beamWorldFwd.setFromMatrixColumn(m, 2).negate().normalize();
+    _beamWorldUp.setFromMatrixColumn(m, 1).normalize();
+    _headlampWorldPos.set(0, 0.58, -2.28).applyMatrix4(m);
+
+    if (this.headlightsOn) {
+      updateHeadlightProjectionGrid(
+        this.car.headlightGrid,
+        this.world.island,
+        this.world.getExtraWalkY,
+        this.car.root.position,
+        this.car.root.quaternion,
+        this.carHeading,
+        _headlampWorldPos,
+        _beamWorldFwd,
+        _beamWorldUp,
+        11.0,
+        1.9,
+        31.9,
+        0.072
+      );
+    }
+
+    updateConformingLocalPatch(
+      this.car.brakeGlowGrid,
+      this.world.island,
+      this.world.getExtraWalkY,
+      this.car.root.position,
+      this.car.root.quaternion,
+      this.carHeading,
+      4.2,
+      -4.9,
+      -1.3,
+      0.072
+    );
+
+    updateConformingLocalPatch(
+      this.car.contactShadowGrid,
+      this.world.island,
+      this.world.getExtraWalkY,
+      this.car.root.position,
+      this.car.root.quaternion,
+      this.carHeading,
+      3.4,
+      -3.1,
+      3.1,
+      0.036
+    );
   }
 
   private resetCarToSpawn() {
@@ -657,6 +773,20 @@ export class CityDriveEngine {
     this.plane.root.rotation.set(0, this.planeHeading, 0);
     this.plane.bodyPivot.rotation.set(0, 0, 0);
     this.plane.updateVisuals(this.propAngle, 0, this.elapsed, 0);
+    if (this.headlightsOn) {
+      updateConformingLocalPatch(
+        this.plane.landingPoolGrid,
+        this.world.island,
+        this.world.getExtraWalkY,
+        this.plane.root.position,
+        this.plane.root.quaternion,
+        this.planeHeading,
+        11,
+        2.5,
+        22.5,
+        0.068
+      );
+    }
   }
 
   private collectTitleShots(benches: BenchSpot[]): BenchCameraShot[] {
@@ -706,7 +836,7 @@ export class CityDriveEngine {
     );
   }
 
-  private updateSunPosition() {
+  private updateSunPosition(force = false) {
     const px = this.titleScreenMode
       ? _titleFocus.x
       : this.playerMode === 'car'
@@ -728,7 +858,27 @@ export class CityDriveEngine {
         : this.playerMode === 'plane'
           ? this.planeZ
           : this.charZ;
-    _sunPos.set(...this.mood.sunDirection).normalize().multiplyScalar(185);
+    const [sdx, sdy, sdz] = this.mood.sunDirection;
+    if (
+      !force &&
+      !Number.isNaN(this.lastSunX) &&
+      Math.abs(px - this.lastSunX) < 0.25 &&
+      Math.abs(py - this.lastSunY) < 0.25 &&
+      Math.abs(pz - this.lastSunZ) < 0.25 &&
+      Math.abs(sdx - this.lastSunDirX) < 0.0005 &&
+      Math.abs(sdy - this.lastSunDirY) < 0.0005 &&
+      Math.abs(sdz - this.lastSunDirZ) < 0.0005
+    ) {
+      return;
+    }
+    this.lastSunX = px;
+    this.lastSunY = py;
+    this.lastSunZ = pz;
+    this.lastSunDirX = sdx;
+    this.lastSunDirY = sdy;
+    this.lastSunDirZ = sdz;
+
+    _sunPos.set(sdx, sdy, sdz).normalize().multiplyScalar(185);
     this.sunLight.position.set(
       px + _sunPos.x,
       py + Math.max(18, _sunPos.y),
@@ -773,13 +923,14 @@ export class CityDriveEngine {
       this.car.setHeadlights(this.headlightsOn);
       this.plane.setLights(this.headlightsOn);
       this.traffic.setLightsIntensity(this.headlightsOn);
+      if (this.headlightsOn) this.updateCarGroundLights(true);
       this.callbacks.onHeadlightsChange(this.headlightsOn);
     }
     if (this.lastMoodAudioId !== next.id) {
       this.lastMoodAudioId = next.id;
       this.audio.setMood(next.id);
     }
-    this.updateSunPosition();
+    this.updateSunPosition(true);
   }
 
   public setLightingMood(moodId: LightingMoodId) {
@@ -793,6 +944,7 @@ export class CityDriveEngine {
     this.car.setHeadlights(this.headlightsOn);
     this.plane.setLights(this.headlightsOn);
     this.traffic.setLightsIntensity(this.headlightsOn);
+    if (this.headlightsOn) this.updateCarGroundLights(true);
     this.callbacks.onHeadlightsChange(this.headlightsOn);
   }
 
@@ -826,6 +978,10 @@ export class CityDriveEngine {
 
   public setCameraMode(mode: CameraMode) {
     this.cameraMode = mode;
+    if (mode === 'cinema') {
+      this.cinemaFollowHeading = this.carHeading;
+      this.cinemaTunnelBlend = this.inTunnelNow ? 1 : 0;
+    }
   }
 
   public setCarColor(hex: number) {
@@ -838,6 +994,7 @@ export class CityDriveEngine {
     this.car.setHeadlights(this.headlightsOn);
     this.plane.setLights(this.headlightsOn);
     this.traffic.setLightsIntensity(this.headlightsOn);
+    if (this.headlightsOn) this.updateCarGroundLights(true);
     this.callbacks.onHeadlightsChange(this.headlightsOn);
     return this.headlightsOn;
   }
@@ -1413,7 +1570,7 @@ export class CityDriveEngine {
     }
   }
 
-  private sampleCarSupport(cx: number, cz: number, heading: number, refY: number) {
+  private sampleCarSupport(cx: number, cz: number, heading: number, refY: number, out: DriveSurface): DriveSurface {
     const island = this.world.island;
     const fx = -Math.sin(heading);
     const fz = -Math.cos(heading);
@@ -1429,14 +1586,22 @@ export class CityDriveEngine {
     const rl = island.getDriveSurface(cx - fx * hl - rx * hw, cz - fz * hl - rz * hw, refY);
     const rr = island.getDriveSurface(cx - fx * hl + rx * hw, cz - fz * hl + rz * hw, refY);
 
-    // Compute exact ground plane normal across the 4 wheels
-    const avgFront = (fl.y + fr.y) * 0.5;
-    const avgRear = (rl.y + rr.y) * 0.5;
-    const avgRight = (fr.y + rr.y) * 0.5;
-    const avgLeft = (fl.y + rl.y) * 0.5;
+    // Compute exact ground plane normal across the 4 wheels (ignore steep cliff drop on a stray outer verge wheel while center is on-road)
+    const cOnRoad = centerSurf.onRoad;
+    const cy = centerSurf.y;
+    const flY = cOnRoad && !fl.onRoad && Math.abs(fl.y - cy) > 0.65 ? cy : fl.y;
+    const frY = cOnRoad && !fr.onRoad && Math.abs(fr.y - cy) > 0.65 ? cy : fr.y;
+    const rlY = cOnRoad && !rl.onRoad && Math.abs(rl.y - cy) > 0.65 ? cy : rl.y;
+    const rrY = cOnRoad && !rr.onRoad && Math.abs(rr.y - cy) > 0.65 ? cy : rr.y;
 
-    const pitchSlope = (avgFront - avgRear) / (hl * 2);
-    const rollSlope = (avgRight - avgLeft) / (hw * 2);
+    const avgFront = (flY + frY) * 0.5;
+    const avgRear = (rlY + rrY) * 0.5;
+    const avgRight = (frY + rrY) * 0.5;
+    const avgLeft = (flY + rlY) * 0.5;
+
+    const maxSlope = cOnRoad ? 0.55 : 1.05;
+    const pitchSlope = THREE.MathUtils.clamp((avgFront - avgRear) / (hl * 2), -maxSlope, maxSlope);
+    const rollSlope = THREE.MathUtils.clamp((avgRight - avgLeft) / (hw * 2), -maxSlope, maxSlope);
 
     let nx = -rx * rollSlope - fx * pitchSlope;
     let ny = 1;
@@ -1447,19 +1612,19 @@ export class CityDriveEngine {
     nz /= nLen;
 
     // Anti-clip guarantee: never sit below center, wheel plane, OR beach/boardwalk/pier deck!
-    const avgWheelY = (fl.y + fr.y + rl.y + rr.y) * 0.25;
-    const maxCornerY = Math.max(fl.y, fr.y, rl.y, rr.y);
+    const avgWheelY = (flY + frY + rlY + rrY) * 0.25;
+    const maxCornerY = Math.max(flY, frY, rlY, rrY);
     const extraY = this.world.getExtraWalkY(cx, cz);
     const supportY = Math.max(
-      centerSurf.y,
+      cy,
       avgWheelY,
       maxCornerY - 0.14,
       extraY ?? -999
     );
-    const onExtraSurface = extraY !== null && extraY >= centerSurf.y - 0.12;
+    const onExtraSurface = extraY !== null && extraY >= cy - 0.12;
 
     // Blend normal smoothly with center terrain normal on extreme ridges
-    if (!centerSurf.onRoad) {
+    if (!cOnRoad) {
       nx = nx * 0.72 + centerSurf.nx * 0.28;
       ny = ny * 0.72 + centerSurf.ny * 0.28;
       nz = nz * 0.72 + centerSurf.nz * 0.28;
@@ -1469,13 +1634,19 @@ export class CityDriveEngine {
       nz /= len2;
     }
 
-    return {
-      ...centerSurf,
-      y: supportY,
-      nx: onExtraSurface ? 0 : nx,
-      ny: onExtraSurface ? 1 : ny,
-      nz: onExtraSurface ? 0 : nz,
-    };
+    out.y = supportY;
+    out.nx = onExtraSurface ? 0 : nx;
+    out.ny = onExtraSurface ? 1 : ny;
+    out.nz = onExtraSurface ? 0 : nz;
+    out.onRoad = centerSurf.onRoad;
+    out.roadKind = centerSurf.roadKind;
+    out.isBridge = centerSurf.isBridge;
+    out.inTunnel = centerSurf.inTunnel;
+    out.tunnelRoofY = centerSurf.tunnelRoofY;
+    out.distFromCenter = centerSurf.distFromCenter;
+    out.roadHalfW = centerSurf.roadHalfW;
+    out.roadSample = centerSurf.roadSample;
+    return out;
   }
 
   private stepPhysics(dt: number) {
@@ -1492,6 +1663,7 @@ export class CityDriveEngine {
     const boosting = (this.keys.boost || this.touchControls.boost) && fwdInput > 0;
 
     // Forward & right unit vectors (heading=0 faces -Z)
+    const startHeading = this.carHeading;
     const fx = -Math.sin(this.carHeading);
     const fz = -Math.cos(this.carHeading);
     const rx = Math.cos(this.carHeading);
@@ -1502,7 +1674,7 @@ export class CityDriveEngine {
     let travelSpeed = Math.hypot(this.carVx, this.carVz);
 
     // Smoothly track surface kind (road / tunnel / gravel / forest / offroad)
-    const prevSurf = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY);
+    const prevSurf = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY, this.supportPrevScratch);
     const onGravel = prevSurf.onRoad && prevSurf.roadKind === 'gravel';
     const onForest = prevSurf.onRoad && prevSurf.roadKind === 'forest';
     const inTunnelPrev = Boolean(prevSurf.inTunnel);
@@ -1752,8 +1924,14 @@ export class CityDriveEngine {
     this.carX += this.carVx * dt;
     this.carZ += this.carVz * dt;
 
-    // Sample road / exact terrain triangle surface beneath center & all 4 wheels
-    let surface = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY);
+    // Sample road / exact terrain triangle surface beneath center & all 4 wheels (reuse prevSurf if stationary)
+    const carMoved =
+      Math.abs(this.carX - prevCarX) >= 0.0005 ||
+      Math.abs(this.carZ - prevCarZ) >= 0.0005 ||
+      Math.abs(this.carHeading - startHeading) >= 0.0005;
+    let surface = carMoved
+      ? this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY, this.supportCurrScratch)
+      : prevSurf;
 
     // Realistic steep-slope limit: prevent rocketing straight up near-vertical mountain cliffs!
     if (!surface.onRoad && !surface.isBridge && !surface.inTunnel && !this.airborne) {
@@ -1774,7 +1952,7 @@ export class CityDriveEngine {
           this.carVz -= 1.08 * intoSlope * slopeZ;
           this.carVx *= 0.88;
           this.carVz *= 0.88;
-          surface = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY);
+          surface = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY, this.supportCurrScratch);
         }
       }
     }
@@ -1807,6 +1985,8 @@ export class CityDriveEngine {
     }
 
     // Building, rock, fountain & landmark collisions via unified 3D SpatialColliderGrid
+    const preColX = this.carX;
+    const preColZ = this.carZ;
     const carRadius = 1.42;
     this.colliderGrid.resolveCircle(
       this.carX,
@@ -1828,8 +2008,11 @@ export class CityDriveEngine {
       }
     );
 
-    // Re-sample exact rendered terrain/road height after collisions
-    const finalSurf = this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY);
+    // Re-sample exact rendered terrain/road height only if collision adjusted position
+    const finalSurf =
+      Math.abs(this.carX - preColX) < 0.0005 && Math.abs(this.carZ - preColZ) < 0.0005
+        ? surface
+        : this.sampleCarSupport(this.carX, this.carZ, this.carHeading, this.carY, this.supportFinalScratch);
     const groundY = finalSurf.y;
     this.inTunnelNow = Boolean(finalSurf.inTunnel);
     if (finalSurf.tunnelRoofY !== undefined) {
@@ -2017,6 +2200,7 @@ export class CityDriveEngine {
     const brakingVisual = reverseBraking || (!driftActive && driftHeld && displaySpeedRef <= 3.8);
     this.car.setBraking(brakingVisual);
     this.car.setBoosting(boosting && !isShifting);
+    this.updateCarGroundLights();
 
     const speedAbs = Math.hypot(this.carVx, this.carVz);
     const displaySpeedMs = speedAbs / WORLD_SPEED_FACTOR;
@@ -2098,14 +2282,24 @@ export class CityDriveEngine {
     this.currentRpm = Math.round(this.smoothRpm * 8000);
 
     // Sample spatial audio environment (coast/ocean, downtown city, fountain, harbor ship direction)
-    const rawLand = this.world.island.rawLandHeightAt;
-    let waterHits = 0;
-    const probeR = 62;
-    if (rawLand(this.carX + probeR, this.carZ) < 1.2) waterHits++;
-    if (rawLand(this.carX - probeR, this.carZ) < 1.2) waterHits++;
-    if (rawLand(this.carX, this.carZ + probeR) < 1.2) waterHits++;
-    if (rawLand(this.carX, this.carZ - probeR) < 1.2) waterHits++;
-    if (rawLand(this.carX, this.carZ) < 1.5) waterHits += 2;
+    if (
+      Number.isNaN(this.lastWaterProbeX) ||
+      (this.carX - this.lastWaterProbeX) * (this.carX - this.lastWaterProbeX) +
+        (this.carZ - this.lastWaterProbeZ) * (this.carZ - this.lastWaterProbeZ) >
+        2.25
+    ) {
+      this.lastWaterProbeX = this.carX;
+      this.lastWaterProbeZ = this.carZ;
+      const rawLand = this.world.island.rawLandHeightAt;
+      let waterHits = 0;
+      const probeR = 62;
+      if (rawLand(this.carX + probeR, this.carZ) < 1.2) waterHits++;
+      if (rawLand(this.carX - probeR, this.carZ) < 1.2) waterHits++;
+      if (rawLand(this.carX, this.carZ + probeR) < 1.2) waterHits++;
+      if (rawLand(this.carX, this.carZ - probeR) < 1.2) waterHits++;
+      if (rawLand(this.carX, this.carZ) < 1.5) waterHits += 2;
+      this.cachedWaterHits = waterHits;
+    }
 
     const harborDx = HARBOR_PIER_CENTER.x + 8 - this.carX;
     const harborDz = HARBOR_PIER_CENTER.z + 55 - this.carZ;
@@ -2113,7 +2307,7 @@ export class CityDriveEngine {
     const bayDist = Math.hypot(418 - this.carX, -15 - this.carZ);
     const lhDist = Math.hypot(LIGHTHOUSE_POS.x - this.carX, LIGHTHOUSE_POS.z - this.carZ);
 
-    let oceanProx = Math.min(1, waterHits / 3.5);
+    let oceanProx = Math.min(1, this.cachedWaterHits / 3.5);
     if (finalSurf.isBridge) oceanProx = Math.max(oceanProx, 0.92);
     if (harborDist < 150) oceanProx = Math.max(oceanProx, 1 - harborDist / 150);
     if (lhDist < 150) oceanProx = Math.max(oceanProx, 1 - lhDist / 150);
@@ -2182,16 +2376,21 @@ export class CityDriveEngine {
     }
     this.nearService = hitService;
 
-    // Push throttled HUD updates (smooth needle responsiveness at ~25Hz)
+    // Push throttled HUD updates (25Hz while moving; ~3Hz when parked idle with unchanged telemetry)
     const now = performance.now();
-    if (now - this.lastHudPush > 40) {
+    const camOffsetActive =
+      Math.abs(this.camYawTarget) > 0.04 || Math.abs(this.camPitchTarget) > 0.04;
+    const clockMin = Math.floor(this.dayTimeHours * 60);
+    const idleKey = `${speedKmh}|${this.currentGear}|${Math.round(this.currentRpm / 40)}|${Math.round(this.fuel)}|${clockMin}|${this.nearService?.id ?? ''}|${this.headlightsOn ? 1 : 0}|${camOffsetActive ? 1 : 0}|${this.currentSurfaceKind}|${this.isOffroadNow ? 1 : 0}`;
+    const isMovingHud = speedKmh > 0 || boosting || driftActive || this.airborne || idleKey !== this.lastHudIdleKey;
+    const pushInterval = isMovingHud ? 40 : 320;
+    if (now - this.lastHudPush >= pushInterval) {
       this.lastHudPush = now;
+      this.lastHudIdleKey = idleKey;
       if (now - this.lastTrafficDotsPush > 320) {
         this.lastTrafficDotsPush = now;
         this.cachedTrafficDots = this.traffic.getMapDots();
       }
-      const camOffsetActive =
-        Math.abs(this.camYawTarget) > 0.04 || Math.abs(this.camPitchTarget) > 0.04;
       this.callbacks.onHudUpdate({
         speedKmh,
         gear: this.currentGear,
@@ -2312,7 +2511,8 @@ export class CityDriveEngine {
       (hit) => {
         this.charX += hit.nx * hit.penetration;
         this.charZ += hit.nz * hit.penetration;
-      }
+      },
+      true
     );
 
     // Soft collision against parked player car
@@ -2580,7 +2780,22 @@ export class CityDriveEngine {
     this.plane.root.position.set(this.planeX, this.planeY, this.planeZ);
     this.plane.root.rotation.set(0, this.planeHeading, 0);
     this.plane.bodyPivot.rotation.set(this.planePitch, 0, this.planeRoll);
-    this.plane.updateVisuals(this.propAngle, this.propRpm, this.elapsed, Math.max(0, this.planeY - groundY));
+    const planeAgl = Math.max(0, this.planeY - groundY);
+    this.plane.updateVisuals(this.propAngle, this.propRpm, this.elapsed, planeAgl);
+    if (this.plane.landingPool.visible) {
+      updateConformingLocalPatch(
+        this.plane.landingPoolGrid,
+        this.world.island,
+        this.world.getExtraWalkY,
+        this.plane.root.position,
+        this.plane.root.quaternion,
+        this.planeHeading,
+        11,
+        2.5,
+        22.5,
+        0.068
+      );
+    }
 
     // Spatial audio & propeller sound
     this.spatialEnv.oceanProximity = Math.max(0.12, 1 - Math.max(0, this.planeY - 12) / 140) * 0.35;
@@ -2704,6 +2919,29 @@ export class CityDriveEngine {
     this.camera.lookAt(_lookTarget);
     this.sky.mesh.position.copy(this.camera.position);
     return { idx: shotIdx, timer: shotTimer, cutPending: shotCut };
+  }
+
+  private getTunnelCamCeiling(x: number, z: number, refY: number): number | null {
+    let bestRoof: number | null = null;
+    for (let i = 0; i < TUNNEL_BRANCHES.length; i++) {
+      const t = TUNNEL_BRANCHES[i];
+      const tp = projectOntoTunnel(t, x, z);
+      const padStart = t.openStart ? 16.0 : 2.5;
+      const padEnd = t.openEnd ? 16.0 : 2.5;
+      const nearPortal = tp.along < 16.0 || tp.along > tp.frame.length - 16.0;
+      const sideLimit = t.halfW + (nearPortal ? 8.5 : 3.2);
+      if (
+        tp.along >= -padStart &&
+        tp.along <= tp.frame.length + padEnd &&
+        Math.abs(tp.side) <= sideLimit &&
+        refY < tp.roofY + 2.8
+      ) {
+        if (bestRoof === null || tp.roofY > bestRoof) {
+          bestRoof = tp.roofY;
+        }
+      }
+    }
+    return bestRoof;
   }
 
   private updateCamera(dt: number) {
@@ -2833,7 +3071,12 @@ export class CityDriveEngine {
       const desX = this.charX + Math.sin(yaw) * Math.cos(pitch) * dist;
       const desZ = this.charZ + Math.cos(yaw) * Math.cos(pitch) * dist;
       const groundAtCam = Math.max(WATER_LEVEL + 0.4, this.sampleWalkY(desX, desZ, this.charY));
-      const desY = Math.max(groundAtCam + 1.1, this.charY + 2.55 + Math.sin(pitch) * 3.8);
+      const camTunnelRoof = this.getTunnelCamCeiling(desX, desZ, this.charY);
+      const rawDesY = Math.max(groundAtCam + 1.1, this.charY + 2.55 + Math.sin(pitch) * 3.8);
+      const desY =
+        camTunnelRoof !== null
+          ? Math.min(camTunnelRoof - 0.85, Math.max(this.charY + 1.4, rawDesY))
+          : rawDesY;
       _camDesired.set(desX, desY, desZ);
       _lookTarget.set(this.charX, this.charY + 1.38, this.charZ);
       const lambda = this.isSoftwareGl ? 14 : 10.5;
@@ -2918,11 +3161,23 @@ export class CityDriveEngine {
       const pitchSin = Math.sin(this.camPitchOffset);
       const desX = this.carX - fx * dist * pitchCos;
       const desZ = this.carZ - fz * dist * pitchCos;
-      const groundAtCam = this.world.island.terrainHeightAt(desX, desZ);
+      const camTunnelRoof = this.getTunnelCamCeiling(desX, desZ, this.carY);
+      const effectiveTunnelRoof = this.inTunnelNow
+        ? camTunnelRoof !== null
+          ? Math.min(this.tunnelRoofY, camTunnelRoof)
+          : this.tunnelRoofY
+        : camTunnelRoof;
       const desiredHeight = 3.9 + THREE.MathUtils.clamp(displaySpeed * 0.018, 0, 0.7) + pitchSin * dist * 0.85;
-      const desY = this.inTunnelNow
-        ? Math.min(this.tunnelRoofY - 1.25, Math.max(this.carY + 1.8, this.carY + Math.min(desiredHeight, 3.6)))
-        : Math.max(groundAtCam + 1.6, this.carY + Math.max(1.2, desiredHeight));
+      const desY =
+        effectiveTunnelRoof !== null
+          ? Math.min(
+              effectiveTunnelRoof - 1.25,
+              Math.max(this.carY + 1.8, this.carY + Math.min(desiredHeight, 3.6))
+            )
+          : Math.max(
+              this.world.island.terrainHeightAt(desX, desZ) + 1.6,
+              this.carY + Math.max(1.2, desiredHeight)
+            );
       _camDesired.set(desX, desY, desZ);
       const carFx = -Math.sin(this.carHeading);
       const carFz = -Math.cos(this.carHeading);
@@ -2950,21 +3205,74 @@ export class CityDriveEngine {
       this.camera.position.copy(_camDesired);
       this.camera.lookAt(_lookTarget);
     } else {
-      this.cinemaOrbit += dt * 0.22;
-      const r = 28;
-      const orbitAngle = this.carHeading + this.cinemaOrbit + this.camYawOffset;
-      const desX = this.carX + Math.sin(orbitAngle) * r;
-      const desZ = this.carZ + Math.cos(orbitAngle) * r;
-      const groundAtCam = this.world.island.terrainHeightAt(desX, desZ);
-      _camDesired.set(
-        desX,
-        Math.max(groundAtCam + 3.5, this.carY + 14.5 + Math.sin(this.camPitchOffset) * 12),
-        desZ
+      // Smooth curve-trailing cinema camera: stays wide outdoors (r=28, h=14.5),
+      // swings gently behind turns, settles straight on straightaways, and pulls closer inside tunnels.
+      const quickDiff = (a: number, b: number) => {
+        let d = a - b;
+        while (d > Math.PI) d -= Math.PI * 2;
+        while (d < -Math.PI) d += Math.PI * 2;
+        return d;
+      };
+
+      const tunnelProbeRoof = this.getTunnelCamCeiling(
+        this.carX + Math.sin(this.cinemaFollowHeading + this.camYawOffset) * 11,
+        this.carZ + Math.cos(this.cinemaFollowHeading + this.camYawOffset) * 11,
+        this.carY
       );
-      _camTarget.set(this.carX, this.carY + 2.2, this.carZ);
-      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, 4.5, dt);
-      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, 4.5, dt);
-      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, 4.5, dt);
+      const wantTunnel = this.inTunnelNow || tunnelProbeRoof !== null;
+      this.cinemaTunnelBlend = THREE.MathUtils.damp(
+        this.cinemaTunnelBlend,
+        wantTunnel ? 1 : 0,
+        wantTunnel ? 5.0 : 3.2,
+        dt
+      );
+
+      const maxLag = THREE.MathUtils.lerp(0.62, 0.28, this.cinemaTunnelBlend);
+      let diff = quickDiff(this.carHeading, this.cinemaFollowHeading);
+      if (diff > maxLag) this.cinemaFollowHeading = this.carHeading - maxLag;
+      else if (diff < -maxLag) this.cinemaFollowHeading = this.carHeading + maxLag;
+      diff = quickDiff(this.carHeading, this.cinemaFollowHeading);
+      const followRate = THREE.MathUtils.lerp(1.75, 3.8, this.cinemaTunnelBlend);
+      this.cinemaFollowHeading += diff * (1 - Math.exp(-followRate * Math.max(0.001, dt)));
+
+      const followAngle = this.cinemaFollowHeading + this.camYawOffset;
+      const r = THREE.MathUtils.lerp(28, 10.5, this.cinemaTunnelBlend);
+      const desX = this.carX + Math.sin(followAngle) * r;
+      const desZ = this.carZ + Math.cos(followAngle) * r;
+
+      const camTunnelRoof = this.getTunnelCamCeiling(desX, desZ, this.carY);
+      const effectiveTunnelRoof = this.inTunnelNow
+        ? camTunnelRoof !== null
+          ? Math.min(this.tunnelRoofY, camTunnelRoof)
+          : tunnelProbeRoof !== null
+            ? Math.min(this.tunnelRoofY, tunnelProbeRoof)
+            : this.tunnelRoofY
+        : camTunnelRoof !== null
+          ? camTunnelRoof
+          : tunnelProbeRoof;
+
+      const outdoorY = Math.max(
+        this.world.island.terrainHeightAt(desX, desZ) + 3.5,
+        this.carY + 14.5 + Math.sin(this.camPitchOffset) * 12
+      );
+      const tunnelY =
+        effectiveTunnelRoof !== null
+          ? Math.min(effectiveTunnelRoof - 1.25, Math.max(this.carY + 2.1, this.carY + 3.6))
+          : this.carY + 3.6;
+      const cinemaDesY =
+        effectiveTunnelRoof !== null
+          ? tunnelY
+          : THREE.MathUtils.lerp(outdoorY, tunnelY, this.cinemaTunnelBlend);
+
+      const carFx = -Math.sin(this.carHeading);
+      const carFz = -Math.cos(this.carHeading);
+      const lookAhead = THREE.MathUtils.lerp(2.6, 5.2, this.cinemaTunnelBlend);
+      _camDesired.set(desX, cinemaDesY, desZ);
+      _camTarget.set(this.carX + carFx * lookAhead, this.carY + THREE.MathUtils.lerp(2.2, 1.55, this.cinemaTunnelBlend), this.carZ + carFz * lookAhead);
+      const camLambda = THREE.MathUtils.lerp(4.5, 8.0, this.cinemaTunnelBlend);
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, camLambda, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, camLambda, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, camLambda, dt);
       this.camera.lookAt(_camTarget);
     }
 
@@ -2991,6 +3299,8 @@ export class CityDriveEngine {
     };
     this.frameId = window.setTimeout(poll, 5);
   }
+
+  private readonly perfBufSize = new THREE.Vector2();
 
   private tick = () => {
     if (this.disposed) return;
@@ -3114,7 +3424,7 @@ export class CityDriveEngine {
       if (sincePush >= 300 && this.perfFrames > 0) {
         const inv = 1 / this.perfFrames;
         const avgFrameMs = this.perfAccumMs * inv;
-        const sizeVec = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+        const sizeVec = this.renderer.getDrawingBufferSize(this.perfBufSize);
         this.callbacks.onPerfUpdate?.({
           fps: avgFrameMs > 0.01 ? Math.round(1000 / avgFrameMs) : 0,
           frameMs: avgFrameMs,

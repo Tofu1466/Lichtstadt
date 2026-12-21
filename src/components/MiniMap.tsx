@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import { Maximize2 } from 'lucide-react';
 import { MapTrafficDot, MiniMapData, PlayerMode, Point2D } from '../city/types';
 
@@ -26,7 +27,7 @@ function toPath(
   return closed ? d + ' Z' : d;
 }
 
-export function MiniMap({
+export const MiniMap = memo(function MiniMap({
   data,
   carX,
   carZ,
@@ -47,20 +48,18 @@ export function MiniMap({
   const sx = (x: number) => pad + ((x - centerX + halfX) / (halfX * 2)) * (width - pad * 2);
   const sz = (z: number) => pad + ((z - centerZ + halfZ) / (halfZ * 2)) * (height - pad * 2);
 
-  const px = Math.max(4, Math.min(width - 4, sx(carX)));
-  const py = Math.max(4, Math.min(height - 4, sz(carZ)));
-  const deg = (-headingRad * 180) / Math.PI;
-
-  const content = (
-    <>
-      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="block">
+  const staticBaseSvg = useMemo(() => {
+    const lsx = (x: number) => pad + ((x - centerX + halfX) / (halfX * 2)) * (width - pad * 2);
+    const lsz = (z: number) => pad + ((z - centerZ + halfZ) / (halfZ * 2)) * (height - pad * 2);
+    return (
+      <>
         <rect x={0} y={0} width={width} height={height} fill="#0b1d30" />
 
         {/* Organic Island Coastlines */}
         {data?.islands.map((poly, i) => (
           <path
             key={`isl-${i}`}
-            d={toPath(poly, sx, sz, true)}
+            d={toPath(poly, lsx, lsz, true)}
             fill="#284237"
             stroke="#607a6d"
             strokeWidth="0.9"
@@ -71,7 +70,7 @@ export function MiniMap({
         {data?.cityZones.map((poly, i) => (
           <path
             key={`cz-${i}`}
-            d={toPath(poly, sx, sz, true)}
+            d={toPath(poly, lsx, lsz, true)}
             fill="#3e4b59"
             opacity="0.72"
           />
@@ -80,7 +79,7 @@ export function MiniMap({
         {/* Sandy Beach */}
         {data?.beachPoly && data.beachPoly.length > 2 && (
           <path
-            d={toPath(data.beachPoly, sx, sz, true)}
+            d={toPath(data.beachPoly, lsx, lsz, true)}
             fill="#e5c88e"
             opacity="0.92"
           />
@@ -110,7 +109,7 @@ export function MiniMap({
           return (
             <path
               key={`rd-${i}`}
-              d={toPath(r.points, sx, sz, r.closed ?? r.kind === 'highway')}
+              d={toPath(r.points, lsx, lsz, r.closed ?? r.kind === 'highway')}
               fill="none"
               stroke={strokeColor}
               strokeWidth={strokeW}
@@ -121,21 +120,10 @@ export function MiniMap({
           );
         })}
 
-        {/* Subtle traffic dots */}
-        {trafficDots?.map((d, i) => (
-          <circle
-            key={`tr-${i}`}
-            cx={sx(d.x)}
-            cy={sz(d.z)}
-            r={0.8}
-            fill="rgba(226,232,240,0.55)"
-          />
-        ))}
-
         {/* Quarry Marker */}
         {data?.quarry && (
           <polygon
-            points={`${sx(data.quarry.x)},${sz(data.quarry.z) - 2.3} ${sx(data.quarry.x) + 2.3},${sz(data.quarry.z)} ${sx(data.quarry.x)},${sz(data.quarry.z) + 2.3} ${sx(data.quarry.x) - 2.3},${sz(data.quarry.z)}`}
+            points={`${lsx(data.quarry.x)},${lsz(data.quarry.z) - 2.3} ${lsx(data.quarry.x) + 2.3},${lsz(data.quarry.z)} ${lsx(data.quarry.x)},${lsz(data.quarry.z) + 2.3} ${lsx(data.quarry.x) - 2.3},${lsz(data.quarry.z)}`}
             fill="#d6c3a1"
           />
         )}
@@ -143,7 +131,7 @@ export function MiniMap({
         {/* Mountain Peak Marker */}
         {data && (
           <polygon
-            points={`${sx(data.mountainPeak.x)},${sz(data.mountainPeak.z) - 2.4} ${sx(data.mountainPeak.x) + 2.1},${sz(data.mountainPeak.z) + 1.6} ${sx(data.mountainPeak.x) - 2.1},${sz(data.mountainPeak.z) + 1.6}`}
+            points={`${lsx(data.mountainPeak.x)},${lsz(data.mountainPeak.z) - 2.4} ${lsx(data.mountainPeak.x) + 2.1},${lsz(data.mountainPeak.z) + 1.6} ${lsx(data.mountainPeak.x) - 2.1},${lsz(data.mountainPeak.z) + 1.6}`}
             fill="#d6c5a9"
           />
         )}
@@ -151,8 +139,8 @@ export function MiniMap({
         {/* Lighthouse Marker */}
         {data && (
           <circle
-            cx={sx(data.lighthouse.x)}
-            cy={sz(data.lighthouse.z)}
+            cx={lsx(data.lighthouse.x)}
+            cy={lsz(data.lighthouse.z)}
             r={1.6}
             fill="#fde68a"
           />
@@ -161,8 +149,8 @@ export function MiniMap({
         {/* West Harbor Marker */}
         {data?.westHarbor && (
           <rect
-            x={sx(data.westHarbor.x) - 1.6}
-            y={sz(data.westHarbor.z) - 1.6}
+            x={lsx(data.westHarbor.x) - 1.6}
+            y={lsz(data.westHarbor.z) - 1.6}
             width={3.2}
             height={3.2}
             rx={0.5}
@@ -176,19 +164,19 @@ export function MiniMap({
         {data?.airport && (
           <g>
             <line
-              x1={sx(data.airport.runwayX)}
-              y1={sz(data.airport.runwayZ0)}
-              x2={sx(data.airport.runwayX)}
-              y2={sz(data.airport.runwayZ1)}
+              x1={lsx(data.airport.runwayX)}
+              y1={lsz(data.airport.runwayZ0)}
+              x2={lsx(data.airport.runwayX)}
+              y2={lsz(data.airport.runwayZ1)}
               stroke="#1e293b"
               strokeWidth="2.8"
               strokeLinecap="butt"
             />
             <line
-              x1={sx(data.airport.runwayX)}
-              y1={sz(data.airport.runwayZ0) + 1}
-              x2={sx(data.airport.runwayX)}
-              y2={sz(data.airport.runwayZ1) - 1}
+              x1={lsx(data.airport.runwayX)}
+              y1={lsz(data.airport.runwayZ0) + 1}
+              x2={lsx(data.airport.runwayX)}
+              y2={lsz(data.airport.runwayZ1) - 1}
               stroke="#facc15"
               strokeWidth="0.55"
               strokeDasharray="1.3 1.1"
@@ -200,12 +188,35 @@ export function MiniMap({
         {data?.serviceStations?.map((st) => (
           <rect
             key={st.id}
-            x={sx(st.x) - 1.3}
-            y={sz(st.z) - 1.3}
+            x={lsx(st.x) - 1.3}
+            y={lsz(st.z) - 1.3}
             width={2.6}
             height={2.6}
             rx={0.5}
             fill={st.kind === 'garage' ? '#f59e0b' : '#38bdf8'}
+          />
+        ))}
+      </>
+    );
+  }, [data, halfX, halfZ, centerX, centerZ]);
+
+  const px = Math.max(4, Math.min(width - 4, sx(carX)));
+  const py = Math.max(4, Math.min(height - 4, sz(carZ)));
+  const deg = (-headingRad * 180) / Math.PI;
+
+  const content = (
+    <>
+      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="block">
+        {staticBaseSvg}
+
+        {/* Subtle traffic dots */}
+        {trafficDots?.map((d, i) => (
+          <circle
+            key={`tr-${i}`}
+            cx={sx(d.x)}
+            cy={sz(d.z)}
+            r={0.8}
+            fill="rgba(226,232,240,0.55)"
           />
         ))}
 
@@ -264,4 +275,4 @@ export function MiniMap({
       {content}
     </div>
   );
-}
+});
